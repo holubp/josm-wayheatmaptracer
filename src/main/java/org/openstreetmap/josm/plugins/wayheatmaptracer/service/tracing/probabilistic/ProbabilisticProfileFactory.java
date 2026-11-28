@@ -270,6 +270,10 @@ public final class ProbabilisticProfileFactory {
             List<ProbabilisticProfile> completed = !hasCensoredBand ? reliable
                     : CensoredDirectionReliability.apply(reliable, sharedInterval::observedCensoredBand,
                             cancellation, sharedInterval, reliabilityOwner);
+            if (collector instanceof SourceBandFootprints.Capture capture) {
+                capture.factoryCharges(sharedInterval.queries, sharedInterval.scalarQueries,
+                    sharedInterval.samplingUnits, sharedInterval.featureUnits);
+            }
             // Publication is last: no cancellable or allocating work follows this transfer.
             if (reliabilityOwner != null) reliabilityOwner.transferTo(owner);
             return completed;
@@ -283,9 +287,6 @@ public final class ProbabilisticProfileFactory {
             rawListOwner.close();
             rawOwner.transferTo(owner);
             rawOwner.close();
-        }
-        if (collector instanceof SourceBandFootprints.Capture capture && interval != null) {
-            capture.factoryCharges(interval.queries, interval.scalarQueries, interval.samplingUnits, interval.featureUnits);
         }
         return copied;
         } finally {
@@ -665,6 +666,8 @@ public final class ProbabilisticProfileFactory {
         }
         var cancellation = preparation.cancellation;
         var owner = preparation.owner;
+        org.openstreetmap.josm.plugins.wayheatmaptracer.util.ModernDiagnosticCounters.add(
+            "b.sourceCohort.factoryEntries", 1);
         try (var transaction = owner.child("source-measured-footprints")) {
             var budget = preparation.scoped(transaction);
             for (var ignored : source) budget.step();
@@ -1418,7 +1421,8 @@ public final class ProbabilisticProfileFactory {
         private final Map<SourceContinuitySnapshot.SourceBandRef,Endpoint> modes=new HashMap<>();private final Map<Integer,Endpoint> anchors=new HashMap<>();private final Map<QueryKey,Query> queries=new HashMap<>();
         private SourceEndpointScope(SourceBandFootprints.Produced p,SourceContinuitySnapshot.BoundReceipt b,SourceContinuitySnapshot.Budget budget){produced=p;bound=b;this.budget=budget;owner=budget.owner;}
         static SourceEndpointScope bind(SourceBandFootprints.Produced p,List<ProbabilisticStateBuilder.OriginalDomain> domains,List<InferenceProfile> evaluated,SourceContinuitySnapshot.BoundReceipt bound,SourceContinuitySnapshot.Budget budget){
-            budget.step();if(p==null||bound==null||!p.footprints().belongsTo(budget.owner)||!bound.belongsTo(budget.owner)||p.footprints().source()!=p.source().snapshot()||bound.source()!=p.source().snapshot())throw new IllegalArgumentException("Exact produced source/owner/binding required");
+            budget.step();if(p==null||bound==null||!bound.belongsTo(budget.owner)||p.footprints().source()!=p.source().snapshot()||bound.source()!=p.source().snapshot())throw new IllegalArgumentException("Exact produced source/owner/binding required");
+            p.source().snapshot().requirePreparation(budget);
             var source=p.source().snapshot();var rows=bound.rows();if(domains.size()!=rows.size()||evaluated.size()!=rows.size()||p.source().profiles().size()!=rows.size())throw new IllegalArgumentException("Original span differs");
             for(int r=0;r<rows.size();r++){budget.step();var domain=domains.get(r);if(!domain.belongsTo(budget.owner))throw new IllegalArgumentException("Foreign original-domain owner");var lattice=domain.lattice();domain.requireOriginal(source,r,lattice);var e=evaluated.get(r);var profile=source.profiles().get(r);if(p.source().profiles().get(r)!=profile||!e.anchor().equals(profile.anchor())||!e.normalUnit().equals(profile.normalUnit())||e.chainageMeters()!=profile.chainageMeters()||e.cells().size()!=lattice.cells().size()||e.cells().size()!=rows.get(r).states().size())throw new IllegalArgumentException("Foreign full evaluated inventory/frame");
                 for(int i=0;i<e.cells().size();i++){budget.step();var state=rows.get(r).states().get(i);if(state.originalIndex()!=i||state.originalCell()!=e.cells().get(i)||e.cells().get(i)!=lattice.cells().get(i)||state.unaryCostBits()!=Double.doubleToRawLongBits(e.unaryCost(i))||state.guideCostBits()!=Double.doubleToRawLongBits(e.structuralGuideCost(i))||!state.point().equals(e.point(i)))throw new IllegalArgumentException("Foreign original cell/cost/index");}}

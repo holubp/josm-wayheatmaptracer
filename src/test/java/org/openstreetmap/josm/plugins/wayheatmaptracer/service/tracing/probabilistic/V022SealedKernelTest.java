@@ -113,7 +113,8 @@ class V022SealedKernelTest {
                 -2, 2, 1, true, .1, samples, List.of(mode), List.of(),
                 OptionalDouble.empty(), List.of(), 0));
         }
-        var collector = new SourceContinuitySnapshot.Collector(CancellationProbe.NONE, owner);
+        var collector = new SourceContinuitySnapshot.Collector(budget,
+            ProbabilisticStateBuilder.OriginalStatePolicy.BASELINE);
         var source = collector.freeze(evidence, evidence.fields().get("scalar"), anchors, profiles, 2, owner);
         var domains = new ArrayList<ProbabilisticStateBuilder.OriginalDomain>();
         var evaluated = new ArrayList<InferenceProfile>();
@@ -133,7 +134,7 @@ class V022SealedKernelTest {
             path[row] = index;
         }
         var lattices = domains.stream().map(ProbabilisticStateBuilder.OriginalDomain::lattice).toList();
-        var bound = source.bind(domains, lattices, evaluated, CancellationProbe.NONE, owner);
+        var bound = source.bind(domains, lattices, evaluated, budget);
         var edges = List.of(new Edge(0, path[0], path[1], true), new Edge(1, path[1], path[2], true),
             new Edge(2, path[2], path[3], true));
         var relation = PackedFinalAdmission.build(widths, edges, budget, new PackedFinalAdmission.Progress());

@@ -29,6 +29,7 @@ class V022SourceBoundPreparationTest {
                 var actual = factory.createWithMeasuredFootprints(source, chainage, 4, false, evidence, field,
                     parameters, budget, ProbabilisticStateBuilder.OriginalStatePolicy.EXPERIMENTAL_AXIS_ZERO_REQUIRED_V1);
                 assertSame(field, actual.source().snapshot().field());
+                assertTrue(actual.footprints().factoryCharges().featureUnits() > 0);
                 assertEquals(baseline, actual.source().profiles());
                 assertTrue(budget.consumed() > 1, "The source collector must charge the same ordinary preparation");
                 assertEquals(SourceBandFootprints.Status.MEASURED,

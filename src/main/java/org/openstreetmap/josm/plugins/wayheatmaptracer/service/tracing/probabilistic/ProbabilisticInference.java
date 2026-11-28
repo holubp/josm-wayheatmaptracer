@@ -88,6 +88,8 @@ public final class ProbabilisticInference {
         try {
             costs.validate(profiles, parameters, decisionRegion, cancellation);
             costs.beginNativeEvaluation(budgets);
+            org.openstreetmap.josm.plugins.wayheatmaptracer.util.ModernDiagnosticCounters.add(
+                "b.sourceCohort.nativeEntries", 1);
             CancellationProbe guarded = allocated(owner, AttemptMemoryLedger.objectBytes(16),
                     "sealed source lifetime", () -> () -> {
                         costs.requireAlive();

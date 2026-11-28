@@ -59,6 +59,7 @@ public final class SourceContinuitySnapshot {
     private final List<IntervalObservation> intervals;
     private final double configuredHalfWidth;
     private final AttemptMemoryLedger.Owner owner;
+    private final Budget producerPreparation;
     private final long pairEvaluations,supportEdgeVisits;
     private final ProbabilisticStateBuilder.OriginalStatePolicy originalStatePolicy;
     private SourceContinuitySnapshot(EvidenceSnapshot evidence,ScalarEvidenceField field,List<MetricPoint> source,
@@ -67,8 +68,16 @@ public final class SourceContinuitySnapshot {
         this.relations=List.copyOf(facts.relations);this.intervals=List.copyOf(facts.intervals);this.configuredHalfWidth=width;this.owner=owner;
         pairEvaluations=facts.pairs;supportEdgeVisits=facts.visits;
         originalStatePolicy=facts.originalStatePolicy;
+        producerPreparation = facts.budget;
     }
     private void open(){if(owner.isClosed())throw new IllegalStateException("Closed source snapshot owner");}
+    void requirePreparation(Budget preparation) {
+        open();
+        if (!producerPreparation.sharesCounter(preparation) || !owner.sharesLedgerWith(preparation.owner)) {
+            throw new IllegalArgumentException("Foreign source preparation");
+        }
+    }
+
     /** Exact immutable input evidence, including frame, transform and original regions. */
     public EvidenceSnapshot evidence(){open();return evidence;}
     /** Exact selected input field; no new field or feature computation is performed. */
@@ -96,32 +105,11 @@ public final class SourceContinuitySnapshot {
     /** Centre links alone cannot certify a complete persistent carrier or off-centre valley edge. */
     public String associationCapability(){open();return "SOURCE_ASSOCIATION_UNAVAILABLE";}
 
-    /**
-     * Refuses the historical experimental entry lacking original-domain provenance.
-     * Matching retained lattice/evaluated views cannot prove complete original indices.
-     */
-    public BoundReceipt bind(List<ProbabilisticStateLattice> lattices,List<InferenceProfile> evaluated,
-            CancellationProbe cancellation,AttemptMemoryLedger.Owner bindingOwner) {
-        open();throw new IllegalArgumentException("Actual state-builder original-domain handles required");
-    }
-
-    /**
-     * Binds actual evaluator outputs against opaque original domains minted by the
-     * state builder. No state construction, evaluation, raster read or inferred
-     * association occurs here; paired retained views cannot rename original indices.
-     */
-    public BoundReceipt bind(List<ProbabilisticStateBuilder.OriginalDomain> originals,
-            List<ProbabilisticStateLattice> lattices,List<InferenceProfile> evaluated,
-            CancellationProbe cancellation,AttemptMemoryLedger.Owner bindingOwner) {
-        return bind(originals, lattices, evaluated, new Budget(cancellation, bindingOwner));
-    }
-
     BoundReceipt bind(List<ProbabilisticStateBuilder.OriginalDomain> originals,
             List<ProbabilisticStateLattice> lattices, List<InferenceProfile> evaluated, Budget preparation) {
-        open();
+        requirePreparation(preparation);
         var cancellation = preparation.cancellation;
         var bindingOwner = preparation.owner;
-        if (bindingOwner != owner) throw new IllegalArgumentException("Foreign original-state binding owner");
         if(originals==null||lattices==null||evaluated==null||originals.size()!=profiles.size()||lattices.size()!=profiles.size()||evaluated.size()!=profiles.size())throw new IllegalArgumentException("Complete original evaluated row inventory required");
         try(var transaction=bindingOwner.child("source-continuity-state-binding")) {
             cancellation.checkpoint();var budget=preparation.scoped(transaction);List<BoundRow> rows=budget.own(64L+profiles.size()*16L,ArrayList::new);
@@ -184,6 +172,8 @@ public final class SourceContinuitySnapshot {
             }
             return own(AttemptMemoryLedger.objectBytes(32), () -> new Budget(cancellation, allocationOwner, counter));
         }
+
+        boolean sharesCounter(Budget other) { return other != null && counter == other.counter; }
 
         long consumed() { return counter.units; }
 
