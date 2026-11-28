@@ -1,9 +1,10 @@
-"""G006 released-source freeze with reviewed G004 and G010 amendments to RC15 pins.
+"""Preserve exact historical source pins with named, reviewed RC19 additions.
 
 The Legacy58 path set and original RC15 digests remain historical authority;
 two reviewed G004 capture-file digests override those RC15 pins. Embedded
 digests keep this guard usable in shallow public CI checkouts. G010 changes
 only the lifetime of B's temporary binding-workspace reservation.
+RC19 adds the source-bound B V2 kernel and canonical closed-way handling.
 """
 import hashlib
 import pathlib
@@ -23,6 +24,48 @@ G004_REVIEWED_SOURCE_SHA256 = {
 G010_REVIEWED_B_OWNERSHIP_SHA256 = {
     f"{B_DIR}/ProbabilisticTraceEngine.java":
         "a99e798b42abb8026b23f15e10699bbcfe4dc88a0683840112d50921c3ad6fc8",
+}
+RC19_REVIEWED_B_V2_SHA256 = {
+    f"{B_DIR}/BExperimentalCostView.java": "afc141217970b9aeac3aef320aa1e8785b1a32a58e8f587a43efc20663c8237b",
+    f"{B_DIR}/BTransitionAdmission.java": "ef8742fdf57e18880b1d1c3f9eea7fcf8211647eb10e84174828721f351b49f2",
+    f"{B_DIR}/BoundedCoarsenedProposalPolicy.java": "fa58b8076b7289853fcdfa2f0e6a823f7c8fa31f864e93c06d7adc23ff0fc4dc",
+    f"{B_DIR}/CoarsenedFamilyTransitionRelation.java": "6122114648afe9fff8628c5bb1481fde13307a623462fb6bac1848ce86498328",
+    f"{B_DIR}/CoarsenedGapSearchFeasibility.java": "0ecb5891fd09efed8d664f93a63701f1c77acd29554339b76ec36889e3ba99ea",
+    f"{B_DIR}/CoarsenedIngressPrefixFeasibility.java": "e2c39949ead0e9d25b64133fc66f4ee1343a62bf56419165fe8f60d71f99b5c0",
+    f"{B_DIR}/CoarsenedLocalizationFactors.java": "c9b7621364a69d76010d8e3fefcc5e5d4f22df2fd4257f5124ba9c0a0a098fd4",
+    f"{B_DIR}/EnsembleLocalizationFactors.java": "df3b0dfacf7d05370c1e36824d04ddf16c34bd7b4317e7bff25b191ffdd95436",
+    f"{B_DIR}/GatedCoarsenedDeclaredGrammar.java": "27f582f0fbdb1c4c364bbaa9ab6932585fc862851df0430da1befe1f2f68dca4",
+    f"{B_DIR}/LongitudinalModeReliability.java": "dbd5283792796821de8055a64f1a4df11d9561acc478306c3bc6e0b5847181d9",
+    f"{B_DIR}/PackedFinalAdmission.java": "0da04b68db0615406843845c5199cb9bd99acf99b530bfed0baeff4231e83bc2",
+    f"{B_DIR}/PreparedBKernel.java": "e7486ac2533fdbeab66a44f4cc5da062bbffd14a5f36e30c740fc337d6128b93",
+    f"{B_DIR}/ProbabilisticExecutionPolicy.java": "b870522024dc9f66dd9f996878dd4b271390454952cf07fbc3ac858631c66a12",
+    f"{B_DIR}/ProbabilisticInference.java": "7f1d2ca0cd57d65cd074a392f8a3461cdc27ab3dc9b0854b5a90c65ccec974b6",
+    f"{B_DIR}/ProbabilisticProfileFactory.java": "77d9e0c1f0935484a2d7d37ed3a18f90beb1ccbc2fbb0999ef12f2fe710633a6",
+    f"{B_DIR}/ProbabilisticStateBuilder.java": "f50f6eb1a27591c991b0b023e9c91114e767bb9602a253d84f6c570724520783",
+    f"{B_DIR}/ProbabilisticTraceEngine.java": "9abe9287f6c90798c956bdd486b609d63ad63c8787474a74b3bc4d6c21dfeb04",
+    f"{B_DIR}/SourceBalancedB.java": "7d86cee570eedf49382143637dd4e017e603dfe9c91493b52b161f0ce4171fae",
+    f"{B_DIR}/SourceBandFootprints.java": "78007cab54431c5c2a5c1d741ff62d1a258f4cf69e98999a1f7181e07d8ec118",
+    f"{B_DIR}/SourceBoundedCoarsenedProposals.java": "5bda012d38d8a16e5685e80caabfd53ce16783a2a82fe7d8b754a66ab460df55",
+    f"{B_DIR}/SourceCoarsenedLocalizationCostView.java": "4260743b832d80ad66b8ff17adf4e495d8c4d71b726177881f5d211bd9365d01",
+    f"{B_DIR}/SourceCoarsenedObservationHistory.java": "2d589137449e9a168ebea614148824f8ae835c7a9886c54e376ced04b3589493",
+    f"{B_DIR}/SourceContinuitySnapshot.java": "79af83db6cb3794b63161c1fa021a5dd3adc2043bcabaf3e7e2e781444d1d0a9",
+    f"{B_DIR}/TransitionAdmissionMemo.java": "af27a23749287b998a7dd5d090844de238cf2d33281ed00e697b09f20bb12a8f",
+}
+RC19_REVIEWED_CLOSED_WAY_SHA256 = {
+    "src/main/java/org/openstreetmap/josm/plugins/wayheatmaptracer/service/AlignmentService.java":
+        "da160f2921721b39b93319a83e4494fc9895adf3b58da7eed446392b131185b0",
+    "src/main/java/org/openstreetmap/josm/plugins/wayheatmaptracer/service/LegacyFinalPreviewSafety.java":
+        "8ea428508bc37b06ee92e0805f5424ac6b933f74f6431286526269f68e9f97dd",
+    "src/main/java/org/openstreetmap/josm/plugins/wayheatmaptracer/service/tracing/hybrid/LegacyBProductionRunner.java":
+        "a2f318c38ff33c937de0242bc8fbd1e8fbf4481649da0e260c51a9390d34ecb1",
+    "src/main/java/org/openstreetmap/josm/plugins/wayheatmaptracer/service/tracing/hybrid/LegacyPreciseGeometry.java":
+        "ca9207cf5bde7ed6de61d96460351ec7e65685a52060cae2d617843a658efe1a",
+    "src/main/java/org/openstreetmap/josm/plugins/wayheatmaptracer/service/tracing/hybrid/LegacyTopologyPlanner.java":
+        "f7855e347926a267f5c409b642af2be50a3e8e084cd74bf81ce16d6552471fc4",
+    "src/main/java/org/openstreetmap/josm/plugins/wayheatmaptracer/util/ReplaceWaySegmentCommand.java":
+        "3587e237a26e44c536f074614541ecc7742cac99d850b450f0a057bed47d10e1",
+    "src/test/java/org/openstreetmap/josm/plugins/wayheatmaptracer/service/LegacyFinalPreviewSafetyTest.java":
+        "5c3883863ecf5379ced8eceb13374c32044681ff7efb2bb760c612682ea97b1d",
 }
 SERVICE_DIR = "src/main/java/org/openstreetmap/josm/plugins/wayheatmaptracer/service"
 G004_REVIEWED_LEGACY_CAPTURE_SHA256 = {
@@ -206,15 +249,26 @@ LEGACY_SHA256 = {
 }
 
 
+def expected_b_sources():
+    return {
+        **B_SHA256, **G004_REVIEWED_SOURCE_SHA256, **G010_REVIEWED_B_OWNERSHIP_SHA256,
+        **RC19_REVIEWED_B_V2_SHA256,
+    }
+
+
+def expected_legacy_sources():
+    return {**LEGACY_SHA256, **G004_REVIEWED_LEGACY_CAPTURE_SHA256, **RC19_REVIEWED_CLOSED_WAY_SHA256}
+
+
 class ReleasedSourceFreezeTest(unittest.TestCase):
-    def test_b_source_set_and_bytes_match_rc15_except_named_reviewed_g004_entry_point(self):
+    def test_b_source_set_and_bytes_match_named_reviewed_digests(self):
         actual = {str(p.relative_to(ROOT)) for p in (ROOT / B_DIR).rglob("*") if p.is_file()}
-        self.assertEqual(set(B_SHA256), actual, "B source additions and deletions are forbidden")
+        expected = expected_b_sources()
+        self.assertEqual(set(expected), actual, "B source set differs from reviewed files")
         engine_path = f"{B_DIR}/ProbabilisticTraceEngine.java"
         self.assertEqual({engine_path}, set(G004_REVIEWED_SOURCE_SHA256))
         self.assertEqual({engine_path}, set(G010_REVIEWED_B_OWNERSHIP_SHA256))
         self.assertIn(engine_path, B_SHA256)
-        expected = {**B_SHA256, **G004_REVIEWED_SOURCE_SHA256, **G010_REVIEWED_B_OWNERSHIP_SHA256}
         self.assert_bytes(expected)
 
     def test_guard_rejects_changed_unlisted_b_file(self):
@@ -223,31 +277,33 @@ class ReleasedSourceFreezeTest(unittest.TestCase):
     def test_guard_rejects_changed_reviewed_entry_point(self):
         self.assert_guard_rejects_mutation("ProbabilisticTraceEngine.java")
 
+    def test_guard_rejects_changed_rc19_admission(self):
+        self.assert_guard_rejects_mutation("PackedFinalAdmission.java")
+
     def assert_guard_rejects_mutation(self, filename):
         with tempfile.TemporaryDirectory() as directory:
             temporary_root = pathlib.Path(directory)
             shutil.copytree(ROOT / B_DIR, temporary_root / B_DIR)
             mutated_path = temporary_root / B_DIR / filename
             mutated_path.write_bytes(mutated_path.read_bytes() + b"\n// mutation\n")
-            case = type(self)("test_b_source_set_and_bytes_match_rc15_except_named_reviewed_g004_entry_point")
+            case = type(self)("test_b_source_set_and_bytes_match_named_reviewed_digests")
             result = unittest.TestResult()
             with mock.patch.object(sys.modules[__name__], "ROOT", temporary_root):
                 case.run(result)
             self.assertEqual([], result.errors)
             self.assertEqual(1, len(result.failures))
-            expected = {**B_SHA256, **G004_REVIEWED_SOURCE_SHA256, **G010_REVIEWED_B_OWNERSHIP_SHA256}
-            expected_digest = expected[f"{B_DIR}/{filename}"]
+            expected_digest = expected_b_sources()[f"{B_DIR}/{filename}"]
             self.assertIn(expected_digest, result.failures[0][1])
 
-    def test_protected_legacy58_bytes_match_rc15_except_reviewed_g004_capture(self):
+    def test_protected_legacy58_bytes_match_named_reviewed_digests(self):
         self.assertEqual(58, len(LEGACY_SHA256))
         self.assertEqual(
             set(G004_REVIEWED_LEGACY_CAPTURE_SHA256),
             {f"{SERVICE_DIR}/{name}.java" for name in ("AlignmentService", "TileHeatmapSampler")},
         )
         self.assertTrue(set(G004_REVIEWED_LEGACY_CAPTURE_SHA256) <= set(LEGACY_SHA256))
-        expected = {**LEGACY_SHA256, **G004_REVIEWED_LEGACY_CAPTURE_SHA256}
-        self.assert_bytes(expected)
+        self.assertTrue(set(RC19_REVIEWED_CLOSED_WAY_SHA256) <= set(LEGACY_SHA256))
+        self.assert_bytes(expected_legacy_sources())
 
     def test_guard_rejects_mutated_reviewed_g004_legacy_capture_files(self):
         for relative_path in G004_REVIEWED_LEGACY_CAPTURE_SHA256:
@@ -256,6 +312,9 @@ class ReleasedSourceFreezeTest(unittest.TestCase):
 
     def test_guard_rejects_mutated_unchanged_rc15_legacy_source(self):
         self.assert_legacy_guard_rejects_mutation(f"{SERVICE_DIR}/RidgeTracker.java")
+
+    def test_guard_rejects_mutated_rc19_ring_safety(self):
+        self.assert_legacy_guard_rejects_mutation(f"{SERVICE_DIR}/LegacyFinalPreviewSafety.java")
 
     def assert_legacy_guard_rejects_mutation(self, relative_path):
         with tempfile.TemporaryDirectory() as directory:
@@ -267,15 +326,13 @@ class ReleasedSourceFreezeTest(unittest.TestCase):
                 shutil.copyfile(source, destination)
             mutated_path = temporary_root / relative_path
             mutated_path.write_bytes(mutated_path.read_bytes() + b"\n// mutation\n")
-            case = type(self)("test_protected_legacy58_bytes_match_rc15_except_reviewed_g004_capture")
+            case = type(self)("test_protected_legacy58_bytes_match_named_reviewed_digests")
             result = unittest.TestResult()
             with mock.patch.object(sys.modules[__name__], "ROOT", temporary_root):
                 case.run(result)
             self.assertEqual([], result.errors)
             self.assertEqual(1, len(result.failures))
-            expected_digest = G004_REVIEWED_LEGACY_CAPTURE_SHA256.get(
-                relative_path, LEGACY_SHA256[relative_path]
-            )
+            expected_digest = expected_legacy_sources()[relative_path]
             self.assertIn(expected_digest, result.failures[0][1])
 
     def assert_bytes(self, expected):
