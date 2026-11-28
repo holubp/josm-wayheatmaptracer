@@ -2,12 +2,17 @@ package org.openstreetmap.josm.plugins.wayheatmaptracer.service;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import org.openstreetmap.josm.data.coor.EastNorth;
 import org.openstreetmap.josm.data.osm.Node;
+import org.openstreetmap.josm.data.osm.Way;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.model.AlignmentMode;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.SelectionContext;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.util.PreviewNodeAssignmentPlanner;
 
 /**
  * Checks immutable Legacy final previews without imposing Corridor A assignment or context policies.
@@ -31,16 +36,89 @@ public final class LegacyFinalPreviewSafety {
     /** Checks an edited arc against its unchanged complement, or validates the complete ring. */
     public static List<String> warnings(SelectionContext selection, List<EastNorth> source,
             List<EastNorth> preview) {
+        return warnings(selection, source, preview, null);
+    }
+
+    /** Checks the actual Legacy node assignments against connected ways on a closed host. */
+    public static List<String> warnings(SelectionContext selection, List<EastNorth> source,
+            List<EastNorth> preview, AlignmentMode mode) {
         if (selection.hasClosingPair()) {
-            return warnings(source, preview, true);
+            return ringWarnings(selection, source, preview, source, preview, mode);
         }
         if (selection.way().isClosed() && available(source) && available(preview)) {
             List<EastNorth> current = selection.way().getNodes().stream().map(Node::getEastNorth).toList();
             List<EastNorth> before = current.subList(0, selection.startIndex());
             List<EastNorth> after = current.subList(selection.endIndex() + 1, current.size());
-            return warnings(assembleArc(before, source, after), assembleArc(before, preview, after), true);
+            return ringWarnings(selection, source, preview,
+                assembleArc(before, source, after), assembleArc(before, preview, after), mode);
         }
         return warnings(source, preview, false);
+    }
+
+    private static List<String> ringWarnings(SelectionContext selection, List<EastNorth> source,
+        List<EastNorth> preview, List<EastNorth> originalRing, List<EastNorth> proposedRing, AlignmentMode mode) {
+        List<String> geometryWarnings = warnings(originalRing, proposedRing, true);
+        if (!geometryWarnings.isEmpty() || mode == null) {
+            return geometryWarnings;
+        }
+        Map<Node, EastNorth> ringTargets = new IdentityHashMap<>();
+        Set<Way> incident = new LinkedHashSet<>();
+        for (Node node : selection.way().getNodes()) {
+            ringTargets.put(node, node.getEastNorth());
+            node.referrers(Way.class).filter(way -> way != selection.way() && !way.isDeleted()).forEach(incident::add);
+        }
+        if (incident.isEmpty()) {
+            return List.of();
+        }
+        var assignments = mode == AlignmentMode.PRECISE_SHAPE
+            ? PreviewNodeAssignmentPlanner.preciseAssignments(selection, source, preview)
+            : PreviewNodeAssignmentPlanner.moveExistingAssignments(selection, source, preview);
+        if (mode == AlignmentMode.PRECISE_SHAPE && selection.hasClosingPair()) {
+            PreviewNodeAssignmentPlanner.preciseRingSlots(assignments, preview).forEach((slot, assignment) ->
+                ringTargets.put(assignment.node(), preview.get(slot)));
+        } else {
+            for (var assignment : assignments) {
+                ringTargets.put(assignment.node(), assignment.target());
+            }
+        }
+        List<Segment> original = segments(originalRing);
+        List<Segment> proposed = segments(proposedRing);
+        Set<String> findings = new LinkedHashSet<>();
+        for (Way connected : incident) {
+            if (connected.isIncomplete() || connected.hasIncompleteNodes() || connected.getNodesCount() < 2) {
+                findings.add("Connected way geometry is unavailable for closed-way preview");
+                continue;
+            }
+            for (int index = 1; index < connected.getNodesCount(); index++) {
+                Node first = connected.getNode(index - 1);
+                Node last = connected.getNode(index);
+                EastNorth currentFirst = first.getEastNorth();
+                EastNorth currentLast = last.getEastNorth();
+                EastNorth proposedFirst = ringTargets.getOrDefault(first, currentFirst);
+                EastNorth proposedLast = ringTargets.getOrDefault(last, currentLast);
+                if (!finite(currentFirst) || !finite(currentLast) || !finite(proposedFirst) || !finite(proposedLast)) {
+                    findings.add("Connected way geometry is unavailable for closed-way preview");
+                    continue;
+                }
+                Segment arm = new Segment(new ExactPoint(proposedFirst), new ExactPoint(proposedLast));
+                boolean unchangedArm = samePoint(currentFirst, proposedFirst) && samePoint(currentLast, proposedLast);
+                for (Segment edge : proposed) {
+                    Kind kind = intersection(edge, arm);
+                    if (kind == Kind.NONE || kind == Kind.TOUCH
+                        && (sharedEndpoint(ringTargets, first, edge, arm.start())
+                            || sharedEndpoint(ringTargets, last, edge, arm.end()))
+                        || unchangedArm && uniqueOriginalSegment(edge, original) >= 0) {
+                        continue;
+                    }
+                    findings.add("New " + kind.description + " with a connected way in Legacy closed-way preview");
+                }
+            }
+        }
+        return List.copyOf(findings);
+    }
+
+    private static boolean sharedEndpoint(Map<Node, EastNorth> ringTargets, Node node, Segment edge, ExactPoint point) {
+        return ringTargets.containsKey(node) && (edge.start().same(point) || edge.end().same(point));
     }
 
     private static List<EastNorth> assembleArc(List<EastNorth> before, List<EastNorth> arc, List<EastNorth> after) {
@@ -100,18 +178,26 @@ public final class LegacyFinalPreviewSafety {
     /** Revalidates the exact selected-way geometry, including the complementary arc if applicable. */
     public static void requireSafe(SelectionContext selection, List<EastNorth> source,
             List<EastNorth> stored, List<EastNorth> applied) {
+        requireSafe(selection, source, stored, applied, null);
+    }
+
+    public static void requireSafe(SelectionContext selection, List<EastNorth> source,
+            List<EastNorth> stored, List<EastNorth> applied, AlignmentMode mode) {
         if (!available(stored) || !available(applied) || !samePolyline(stored, applied)) {
             throw new IllegalStateException("The displayed Legacy preview differs from its stored final geometry. Run the slide again.");
         }
-        List<String> warnings = selection == null ? warnings(source, stored) : warnings(selection, source, stored);
+        List<String> warnings = selection == null ? warnings(source, stored) : warnings(selection, source, stored, mode);
         if (!warnings.isEmpty()) {
             throw new IllegalStateException(String.join("; ", warnings));
         }
     }
 
     private static boolean available(List<EastNorth> geometry) {
-        return geometry != null && geometry.size() >= 2 && geometry.stream().allMatch(point -> point != null
-            && Double.isFinite(point.east()) && Double.isFinite(point.north()));
+        return geometry != null && geometry.size() >= 2 && geometry.stream().allMatch(LegacyFinalPreviewSafety::finite);
+    }
+
+    private static boolean finite(EastNorth point) {
+        return point != null && Double.isFinite(point.east()) && Double.isFinite(point.north());
     }
 
     private static boolean samePolyline(List<EastNorth> first, List<EastNorth> second) {

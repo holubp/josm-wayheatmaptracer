@@ -77,8 +77,7 @@ public record AlignmentEditPlan(
                 || !Objects.equals(before.incomingReferrerWatches().get(seam), after.incomingReferrerWatches().get(seam))
                 || ClosedWayOccurrences.ownsClosingPair(selected.nodeKeys(), selectedRange)
                     && !ClosedWayOccurrences.protectedPair(before, selected, selectedRange)
-                || !ClosedWayGeometry.preservesRing(ringGeometry(before, selected, metricFrame),
-                    ringGeometry(after, proposed, metricFrame))) {
+                || !ClosedWayGeometry.preservesDetachedRing(before.primitives(), selected, after.primitives(), proposed)) {
                 throw new IllegalArgumentException("Edit plan changes the protected closure or winding of the selected way");
             }
         }
@@ -109,15 +108,6 @@ public record AlignmentEditPlan(
             throw new IllegalArgumentException("Final preview must contain exactly every affected way geometry");
         }
         validatePreviewMatchesAfter(after, finalPreviewWays);
-    }
-
-    private static List<org.openstreetmap.josm.data.coor.EastNorth> ringGeometry(
-            NetworkSnapshot snapshot, DetachedWay way, LocalMetricFrame frame) {
-        return way.nodeKeys().stream().map(key -> {
-            PostprocessingValidationWork.visit();
-            MetricPoint point = frame.toMetric(requireNode(snapshot, key).coordinate());
-            return new org.openstreetmap.josm.data.coor.EastNorth(point.xMeters(), point.yMeters());
-        }).toList();
     }
 
     /** Returns all changed, created, and removed typed primitive identities. */

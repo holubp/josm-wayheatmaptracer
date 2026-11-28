@@ -145,7 +145,8 @@ public final class ReplaceWaySegmentCommand extends Command {
         List<Node> orderedFixedNodes = orderedFixedNodes();
         List<EastNorth> sourcePolyline = toEastNorth(selection.segmentNodes());
         if (originalRingArc != null) {
-            LegacyFinalPreviewSafety.requireSafe(selection, sourcePolyline, previewPolyline, previewPolyline);
+            LegacyFinalPreviewSafety.requireSafe(selection, sourcePolyline, previewPolyline, previewPolyline,
+                org.openstreetmap.josm.plugins.wayheatmaptracer.model.AlignmentMode.PRECISE_SHAPE);
         }
         List<Double> sourceFractions = PolylineMath.fractionsForSegment(sourcePolyline);
         List<Double> previewFractions = PolylineMath.fractionsForSegment(previewPolyline);
@@ -261,27 +262,10 @@ public final class ReplaceWaySegmentCommand extends Command {
         List<Double> sourceFractions, List<Double> previewFractions) {
         Map<Integer, Node> protectedSlots = new java.util.LinkedHashMap<>();
         List<AnchorBoundary> boundaries = new ArrayList<>();
-        int previousSlot = -1;
-        for (var assignment : assignments) {
-            int slot;
-            if (assignment.sourceFraction() == 0.0) {
-                slot = 0;
-            } else if (assignment.sourceFraction() == 1.0) {
-                slot = previewPolyline.size() - 1;
-            } else {
-                slot = previousSlot + 1;
-                while (slot < previewPolyline.size() - 1
-                    && previewPolyline.get(slot).distance(assignment.target()) > PROVIDED_TARGET_EPSILON) {
-                    slot++;
-                }
-            }
-            if (slot <= previousSlot || previewPolyline.get(slot).distance(assignment.target()) > PROVIDED_TARGET_EPSILON) {
-                throw new IllegalStateException("A protected ring occurrence is missing from the reviewed preview");
-            }
+        PreviewNodeAssignmentPlanner.preciseRingSlots(assignments, previewPolyline).forEach((slot, assignment) -> {
             protectedSlots.put(slot, assignment.node());
             boundaries.add(new AnchorBoundary(assignment.sourceFraction(), previewFractions.get(slot), assignment.node()));
-            previousSlot = slot;
-        }
+        });
         List<Node> mutableNodes = new ArrayList<>();
         List<Double> mutableFractions = new ArrayList<>();
         Set<Node> protectedNodes = new HashSet<>(protectedSlots.values());

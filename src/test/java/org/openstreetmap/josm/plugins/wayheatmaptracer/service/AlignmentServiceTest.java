@@ -255,6 +255,35 @@ class AlignmentServiceTest {
     }
 
     @Test
+    void legacyPreciseKeepsProtectedNearSeamVerticesAndRetainsAnInvalidSiblingForDiagnostics() {
+        var seam = nodeAt(0, 0);
+        var firstAnchor = nodeAt(.8, 0);
+        var nextAnchor = nodeAt(.2, .6);
+        var nodes = List.of(seam, firstAnchor, nextAnchor, nodeAt(8, 0), nodeAt(8, 8), nodeAt(0, 8), seam);
+        var way = new Way();
+        way.setNodes(nodes);
+        var data = new DataSet();
+        nodes.subList(0, nodes.size() - 1).forEach(data::addPrimitive);
+        data.addPrimitive(way);
+        var selection = new SelectionContext(way, 0, nodes.size() - 1, nodes, Set.of(seam, firstAnchor, nextAnchor));
+        List<EastNorth> source = nodes.stream().map(Node::getEastNorth).toList();
+        var healthy = new CenterlineCandidate("hot/ring-1", 1.0, List.of(), List.of())
+            .withEvidence(signalEvidence()).withEastNorthPoints(source);
+        var invalid = new CenterlineCandidate("hot/ring-2", 1.0, List.of(), List.of())
+            .withEvidence(signalEvidence()).withEastNorthPoints(List.of(source.get(0)));
+
+        var candidates = new AlignmentService().attachFinalPreviewGeometry(List.of(healthy, invalid),
+            selection, source, config(AlignmentMode.PRECISE_SHAPE), GeometryCleanupConfig.disabled(), null);
+
+        assertEquals(2, candidates.size());
+        assertTrue(candidates.get(0).finalPreviewPoints().contains(firstAnchor.getEastNorth()));
+        assertTrue(candidates.get(0).finalPreviewPoints().contains(nextAnchor.getEastNorth()));
+        assertTrue(candidates.get(0).safetyWarnings().isEmpty(), candidates.get(0).safetyWarnings().toString());
+        assertFalse(candidates.get(1).safetyWarnings().isEmpty());
+        assertFalse(AlignmentService.assessCandidate(candidates.get(1)).automaticallyApplicable());
+    }
+
+    @Test
     void groupsRawAndCleanedSiblingsAtTheirBestRankWithoutAnImplicitCleanupBonus() {
         CandidateGeometryCleanup rawReport = cleanupReport(
             "hot/ridge-raw", CandidateGeometryCleanup.Outcome.CLEANED_ALTERNATIVE_AVAILABLE);

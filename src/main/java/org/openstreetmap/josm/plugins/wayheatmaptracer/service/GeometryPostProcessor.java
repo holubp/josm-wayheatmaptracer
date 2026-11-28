@@ -94,14 +94,22 @@ public final class GeometryPostProcessor {
      * @return geometry with unstable endpoint-adjacent points removed
      */
     public List<EastNorth> pruneEndpointClusters(List<EastNorth> polyline, double nearDistance, double turnThresholdDegrees) {
+        return pruneEndpointClusters(polyline, nearDistance, turnThresholdDegrees, point -> true);
+    }
+
+    /** Prunes only vertices that the caller's fixed-occurrence policy permits removing. */
+    public List<EastNorth> pruneEndpointClusters(List<EastNorth> polyline, double nearDistance,
+        double turnThresholdDegrees, java.util.function.Predicate<EastNorth> removable) {
         if (polyline.size() < 4 || nearDistance <= 0.0) {
             return polyline;
         }
         List<EastNorth> result = new ArrayList<>(polyline);
-        while (result.size() >= 4 && shouldPruneStart(result, nearDistance, turnThresholdDegrees)) {
+        while (result.size() >= 4 && removable.test(result.get(1))
+            && shouldPruneStart(result, nearDistance, turnThresholdDegrees)) {
             result.remove(1);
         }
-        while (result.size() >= 4 && shouldPruneEnd(result, nearDistance, turnThresholdDegrees)) {
+        while (result.size() >= 4 && removable.test(result.get(result.size() - 2))
+            && shouldPruneEnd(result, nearDistance, turnThresholdDegrees)) {
             result.remove(result.size() - 2);
         }
         return result;

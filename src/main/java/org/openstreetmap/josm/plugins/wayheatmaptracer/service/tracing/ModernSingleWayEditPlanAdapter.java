@@ -2529,8 +2529,7 @@ public final class ModernSingleWayEditPlanAdapter {
         boolean selectedRing = ClosedWayOccurrences.canonical(beforeSelected.nodeKeys());
         if (selectedRing && (!ClosedWayOccurrences.canonical(proposedSelected.nodeKeys())
             || !beforeSelected.nodeKeys().get(0).equals(proposedSelected.nodeKeys().get(0))
-            || !ClosedWayGeometry.preservesRing(ringGeometry(before.primitives(), beforeSelected, evidence),
-                ringGeometry(after, proposedSelected, evidence)))) {
+            || !ClosedWayGeometry.preservesDetachedRing(before.primitives(), beforeSelected, after, proposedSelected))) {
             return new FinalTopologyAssessment(List.of("final-topology:INVALID_CLOSED_WAY"), List.of());
         }
         PrimitiveKey selectedFirst = replacements.getOrDefault(selectedRange.firstIndex(),
@@ -2620,15 +2619,6 @@ public final class ModernSingleWayEditPlanAdapter {
                     selectedRing ? proposedSelected.nodeKeys().size() - 2 : -1);
         }
         return new FinalTopologyAssessment(List.copyOf(findings), contacts);
-    }
-
-    private static List<org.openstreetmap.josm.data.coor.EastNorth> ringGeometry(
-            Map<PrimitiveKey, DetachedPrimitive> values, DetachedWay way, EvidenceSnapshot evidence) {
-        return way.nodeKeys().stream().map(key -> {
-            PostprocessingValidationWork.visit();
-            MetricPoint point = metric(values, key, evidence);
-            return new org.openstreetmap.josm.data.coor.EastNorth(point.xMeters(), point.yMeters());
-        }).toList();
     }
 
     private static int[] nextChangedSegmentIndexes(List<Segment> segments) {

@@ -22,11 +22,13 @@ public final class RefinementIntervalPlanner {
         var editable=network.closure().editableWayOccurrences().getOrDefault(way.key(),List.of());
         var proof=root.frozenGeometryProof();var frozen=proof.map(RefinementRootAuthority.FrozenGeometryProof::ranges).orElse(List.of());
         var copied=SharedNodeDisconnectionPlanner.forRequest(root.request(),network).replacements().keySet();
+        boolean closingPair = ClosedWayOccurrences.protectedPair(network, way, selected);
         var ranges=JunctionTopologyRules.ranges(selected.firstIndex(),selected.lastIndex(),
             i->!copied.contains(i)&&hasOtherWay(network,way,way.nodeKeys().get(i))||parent.frozenAnchors().containsKey(i)
                 ||editable.stream().anyMatch(r->r.firstIndex()==i||r.lastIndex()==i)
                 ||frozen.stream().anyMatch(r->r.firstIndex()==i||r.lastIndex()==i),
-            i->copied.contains(i)||safeEndpoint(network,way,way.nodeKeys().get(i)));
+            i->copied.contains(i)||closingPair&&(i==0||i==selected.lastIndex())
+                ||safeEndpoint(network,way,way.nodeKeys().get(i)));
         var result=new ArrayList<Interval>();
         var counts=new HashMap<PrimitiveKey,Integer>();for(var key:way.nodeKeys())counts.merge(key,1,Integer::sum);
         for(var range:ranges) {
@@ -38,7 +40,8 @@ public final class RefinementIntervalPlanner {
             else if(network.closure().editableWayOccurrences().getOrDefault(way.key(),List.of()).stream()
                     .noneMatch(r->r.firstIndex()<=cut.firstIndex()&&r.lastIndex()>=cut.lastIndex()))reason=Reason.OUTSIDE_EDIT_AUTHORITY;
             else for(int i=cut.firstIndex();i<=cut.lastIndex();i++) {
-                if(counts.get(way.nodeKeys().get(i))!=1){reason=Reason.REPEATED_OCCURRENCE;break;}
+                boolean seam = closingPair && cut.equals(selected) && (i == 0 || i == cut.lastIndex());
+                if(!seam&&counts.get(way.nodeKeys().get(i))!=1){reason=Reason.REPEATED_OCCURRENCE;break;}
                 if(parent.missingOccurrences().contains(i)){reason=Reason.MAPPING_UNAVAILABLE;break;}
                 if(parent.ambiguousOccurrences().contains(i)){reason=Reason.MAPPING_AMBIGUOUS;break;}
             }

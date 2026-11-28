@@ -2382,15 +2382,23 @@ public final class AlignmentService {
             // Freeze the existing Legacy reconstruction before assessment/export. Legacy
             // replacement intentionally does not carry Corridor A node assignments.
             return candidates.stream().map(candidate -> {
-                List<EastNorth> preview = optimize(selection, sourcePolyline, candidate, config, mapView);
-                if (selection.hasClosingPair() && config.alignmentMode() == AlignmentMode.PRECISE_SHAPE
-                    && ClosedWayGeometry.preservesRing(sourcePolyline, preview)) {
-                    preview = PreviewNodeAssignmentPlanner.constrainPreciseTopology(selection, sourcePolyline, preview);
+                List<String> warnings = new ArrayList<>(candidate.safetyWarnings());
+                List<EastNorth> preview;
+                try {
+                    preview = optimize(selection, sourcePolyline, candidate, config, mapView);
+                    if (selection.hasClosingPair() && config.alignmentMode() == AlignmentMode.PRECISE_SHAPE
+                        && ClosedWayGeometry.preservesRing(sourcePolyline, preview)) {
+                        preview = PreviewNodeAssignmentPlanner.constrainPreciseTopology(selection, sourcePolyline, preview);
+                    }
+                    warnings.addAll(LegacyFinalPreviewSafety.warnings(selection, sourcePolyline, preview, config.alignmentMode()));
+                } catch (IllegalArgumentException | IllegalStateException invalid) {
+                    if (!selection.way().isClosed() || invalid instanceof java.util.concurrent.CancellationException) {
+                        throw invalid;
+                    }
+                    preview = diagnosticGeometry(candidate, sourcePolyline);
+                    warnings.add("The closed-way final preview could not retain its protected geometry");
                 }
-                CenterlineCandidate frozen = candidate.withFinalPreviewPoints(preview);
-                List<String> warnings = new ArrayList<>(frozen.safetyWarnings());
-                warnings.addAll(LegacyFinalPreviewSafety.warnings(selection, sourcePolyline, frozen.finalPreviewPoints()));
-                return frozen.withSafetyWarnings(warnings);
+                return candidate.withFinalPreviewPoints(preview).withSafetyWarnings(warnings);
             }).toList();
         }
         if (mode != TrackerMode.CORRIDOR_AWARE) {
@@ -3036,7 +3044,7 @@ public final class AlignmentService {
     List<EastNorth> cleanPreviewTopology(SelectionContext selection,
             List<EastNorth> sourcePolyline, List<EastNorth> preview, AlignmentMode mode) {
         if (mode != AlignmentMode.PRECISE_SHAPE) { return preview; }
-        return LegacyPreciseGeometry.cleanTopology(sourcePolyline, preview, fixedIndices(selection));
+        return LegacyPreciseGeometry.cleanTopology(sourcePolyline, preview, fixedIndices(selection), selection.hasClosingPair());
     }
 
     private List<EastNorth> guardMoveModeFixedTurns(SelectionContext selection, List<EastNorth> sourcePolyline, List<EastNorth> preview) {

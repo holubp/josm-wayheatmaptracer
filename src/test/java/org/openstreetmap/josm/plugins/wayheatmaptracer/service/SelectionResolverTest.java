@@ -17,6 +17,7 @@ import org.openstreetmap.josm.data.osm.Way;
 import org.openstreetmap.josm.data.projection.ProjectionRegistry;
 import org.openstreetmap.josm.data.projection.Projections;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.SelectionContext;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.model.AlignmentMode;
 import org.openstreetmap.josm.spi.preferences.Config;
 import org.openstreetmap.josm.spi.preferences.MemoryPreferences;
 
@@ -142,6 +143,59 @@ class SelectionResolverTest {
     }
 
     @Test
+    void closedWayArcPreviewCannotIntroduceACrossingOfItsComplement() {
+        DataSet data = new DataSet();
+        Node seam = projectedNode(0, 0);
+        Node first = projectedNode(4, 0);
+        Node middle = projectedNode(4, 4);
+        Node last = projectedNode(0, 4);
+        List.of(seam, first, middle, last).forEach(data::addPrimitive);
+        Way ring = way(seam, first, middle, last, seam);
+        data.addPrimitive(ring);
+        data.setSelected(List.of(ring, first, last));
+        var selection = SelectionResolver.resolve(data);
+        var source = selection.segmentNodes().stream().map(Node::getEastNorth).toList();
+
+        assertTrue(LegacyFinalPreviewSafety.warnings(selection, source, source).isEmpty());
+        var preview = List.of(source.get(0), new EastNorth(-1, 2), source.get(2));
+        assertTrue(LegacyFinalPreviewSafety.warnings(selection, source, preview).stream()
+            .anyMatch(warning -> warning.contains("self-intersection")));
+    }
+
+    @Test
+    void ringReviewAllowsTheOwnedSeamTouchAndBlocksRemoteIncidentContacts() {
+        DataSet data = new DataSet();
+        Node seam = projectedNode(0, 0);
+        Node first = projectedNode(4, 0);
+        Node middle = projectedNode(4, 4);
+        Node last = projectedNode(0, 4);
+        Node armEnd = projectedNode(-6, 0);
+        List.of(seam, first, middle, last, armEnd).forEach(data::addPrimitive);
+        Way ring = way(seam, first, middle, last, seam);
+        data.addPrimitive(ring);
+        data.addPrimitive(way(seam, armEnd));
+        data.setSelected(ring);
+        var selection = SelectionResolver.resolve(data, true);
+        var source = selection.segmentNodes().stream().map(Node::getEastNorth).toList();
+        var crossing = List.of(source.get(0), source.get(1), source.get(2),
+            new EastNorth(-1, 2), new EastNorth(-1, -1), source.get(0));
+        double sideNorth = source.get(0).north();
+        var touch = List.of(source.get(0), source.get(1), source.get(2),
+            new EastNorth(-1, 3), new EastNorth(-1, sideNorth), new EastNorth(-.5, -1), source.get(0));
+        var overlap = List.of(source.get(0), source.get(1), source.get(2), new EastNorth(-3, 2),
+            new EastNorth(-3, sideNorth), new EastNorth(-1, sideNorth), new EastNorth(-1, -1), source.get(0));
+
+        assertTrue(LegacyFinalPreviewSafety.warnings(selection, source, source, AlignmentMode.PRECISE_SHAPE).isEmpty());
+        assertTrue(LegacyFinalPreviewSafety.warnings(selection, source, crossing, AlignmentMode.PRECISE_SHAPE)
+            .stream().anyMatch(warning -> warning.contains("self-intersection with a connected way")));
+        assertTrue(LegacyFinalPreviewSafety.warnings(selection, source, touch, AlignmentMode.PRECISE_SHAPE)
+            .stream().anyMatch(warning -> warning.contains("touch with a connected way")));
+        assertTrue(LegacyFinalPreviewSafety.warnings(selection, source, overlap, AlignmentMode.PRECISE_SHAPE)
+            .stream().anyMatch(warning -> warning.contains("overlap with a connected way")));
+        assertEquals(source, ring.getNodes().stream().map(Node::getEastNorth).toList());
+    }
+
+    @Test
     void selectingTheClosingNodeAsAnExplicitEndpointGivesArcSelectionGuidance() {
         DataSet data = new DataSet();
         Node seam = new Node(new LatLon(0.001, 0.0));
@@ -260,5 +314,9 @@ class SelectionResolverTest {
 
     private static Node node(double lon) {
         return new Node(new LatLon(0.0, lon));
+    }
+
+    private static Node projectedNode(double east, double north) {
+        return new Node(ProjectionRegistry.getProjection().eastNorth2latlon(new EastNorth(east, north)));
     }
 }

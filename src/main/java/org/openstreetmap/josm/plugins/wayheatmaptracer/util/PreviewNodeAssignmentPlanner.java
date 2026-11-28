@@ -17,6 +17,7 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.hybrid.Le
 public final class PreviewNodeAssignmentPlanner {
     private static final double LOCAL_SEARCH_FRACTION = 0.08;
     private static final double LOCAL_SEARCH_METERS = 35.0;
+    private static final double RING_ANCHOR_MATCH_EPSILON = 1e-7;
 
     private PreviewNodeAssignmentPlanner() {
     }
@@ -66,6 +67,36 @@ public final class PreviewNodeAssignmentPlanner {
             LegacyPreciseGeometry.fromEastNorth(sourcePolyline),
             LegacyPreciseGeometry.fromEastNorth(previewPolyline), preciseOccurrences(selection),
             selection.hasClosingPair()));
+    }
+
+    /** Maps protected ring occurrences to the exact reviewed vertices used by precise Apply. */
+    public static Map<Integer, NodeAssignment> preciseRingSlots(List<NodeAssignment> assignments, List<EastNorth> preview) {
+        Map<Integer, NodeAssignment> slots = new LinkedHashMap<>();
+        int previous = -1;
+        for (NodeAssignment assignment : assignments) {
+            int slot;
+            if (assignment.sourceFraction() == 0.0) {
+                slot = 0;
+            } else if (assignment.sourceFraction() == 1.0) {
+                slot = preview.size() - 1;
+            } else {
+                slot = previous + 1;
+                while (slot < preview.size() - 1 && !matchesRingSlot(assignment, preview.get(slot))) {
+                    slot++;
+                }
+            }
+            if (slot <= previous || !matchesRingSlot(assignment, preview.get(slot))) {
+                throw new IllegalStateException("A protected ring occurrence is missing from the reviewed preview");
+            }
+            slots.put(slot, assignment);
+            previous = slot;
+        }
+        return java.util.Collections.unmodifiableMap(slots);
+    }
+
+    private static boolean matchesRingSlot(NodeAssignment assignment, EastNorth point) {
+        return assignment.fixed() ? assignment.target().equals(point)
+            : assignment.target().distance(point) <= RING_ANCHOR_MATCH_EPSILON;
     }
 
     private static List<LegacyTopologyPlanner.Occurrence> preciseOccurrences(SelectionContext selection) {

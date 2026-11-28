@@ -16,6 +16,7 @@ import java.util.OptionalDouble;
 import javax.swing.Action;
 import javax.swing.JPanel;
 import javax.swing.SwingUtilities;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.openstreetmap.josm.data.Bounds;
@@ -57,9 +58,21 @@ class ClosedWayAlignmentTest {
     @EnumSource(value = TrackerMode.class, names = {"CORRIDOR_AWARE", "PROBABILISTIC", "LEGACY_THEN_B"})
     void modernVisibleInferenceAppliesAChangedRingFromBothTypedSeamOccurrences(TrackerMode tracker)
             throws Exception {
+        verifyModernAlignment(tracker, false);
+    }
+
+    @Test
+    void modernVisibleArcPreservesAFarComplementOutsideTheAcquisitionFrame() throws Exception {
+        verifyModernAlignment(TrackerMode.CORRIDOR_AWARE, true);
+    }
+
+    private static void verifyModernAlignment(TrackerMode tracker, boolean partial) throws Exception {
         var data = new DataSet();
         var source = new ArrayList<>(ring(18.0));
         source.set(0, new EastNorth(20, 0));
+        if (partial) {
+            source.set(20, new EastNorth(-3000, -1200));
+        }
         var originalNodes = new ArrayList<Node>();
         Config.setPreferencesInstance(new MemoryPreferences());
         ProjectionRegistry.setProjection(Projections.getProjectionByCode("EPSG:3857"));
@@ -75,7 +88,7 @@ class ClosedWayAlignmentTest {
         way.put("highway", "residential");
         way.put("junction", "roundabout");
         data.addPrimitive(way);
-        data.setSelected(way);
+        data.setSelected(partial ? List.of(way, originalNodes.get(2), originalNodes.get(12)) : List.of(way));
         var selection = SelectionResolver.resolve(data);
         var heatmap = new ManagedHeatmapConfig("", "", "", "", "all", "hot", "", ".*",
             AlignmentMode.PRECISE_SHAPE, tracker, false, false, false, false, false, false,
@@ -105,10 +118,12 @@ class ClosedWayAlignmentTest {
         var route = computed.pipeline().routes().get(routeIndex);
         var first = (ExistingWayNodeOccurrence) route.pointIds().get(0);
         var last = (ExistingWayNodeOccurrence) route.pointIds().get(route.pointIds().size() - 1);
-        assertEquals(first.nodeKey(), last.nodeKey());
-        assertEquals(0, first.originalOccurrenceIndex());
-        assertEquals(originalNodes.size() - 1, last.originalOccurrenceIndex());
-        assertEquals(route.assignments().get(first), route.assignments().get(last));
+        assertEquals(selection.startIndex(), first.originalOccurrenceIndex());
+        assertEquals(selection.endIndex(), last.originalOccurrenceIndex());
+        if (!partial) {
+            assertEquals(first.nodeKey(), last.nodeKey());
+            assertEquals(route.assignments().get(first), route.assignments().get(last));
+        }
         var plan = assessment.plan().orElseThrow();
         String candidateId = route.hypothesis().id();
         var shown = PreviewReviewState.fromEditPlan(candidateId, plan);
@@ -126,6 +141,14 @@ class ClosedWayAlignmentTest {
             assertSame(seam, way.firstNode());
             assertSame(seam, way.lastNode());
             assertEquals(original.get(0), seam.getEastNorth());
+            if (partial) {
+                int firstBoundary = appliedNodes.indexOf(originalNodes.get(selection.startIndex()));
+                int lastBoundary = appliedNodes.indexOf(originalNodes.get(selection.endIndex()));
+                assertEquals(originalNodes.subList(0, selection.startIndex()), appliedNodes.subList(0, firstBoundary));
+                assertEquals(originalNodes.subList(selection.endIndex() + 1, originalNodes.size()),
+                    appliedNodes.subList(lastBoundary + 1, appliedNodes.size()));
+                assertEquals(original.get(20), originalNodes.get(20).getEastNorth());
+            }
             command.undoCommand();
             assertEquals(originalNodes, way.getNodes());
             assertEquals(original, coordinates(way));

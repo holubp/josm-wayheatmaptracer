@@ -256,10 +256,10 @@ public final class LegacyBProductionRunner {
                 Optional<Seed> seed = Optional.empty(); Optional<Rejection> rejection = Optional.empty();
                 List<ProjectedPoint> finalProjected = List.of();
                 try {
-                    var finished = LegacyPreciseGeometry.finish(input.originalProjected(), projected, fixed,
-                            input.simplify(), input.projectedTolerance());
-                    var frozen = restoreFrozen(input, finished);
                     boolean closingPair = input.hasClosingPair();
+                    var finished = LegacyPreciseGeometry.finish(input.originalProjected(), projected, fixed,
+                            input.simplify(), input.projectedTolerance(), closingPair);
+                    var frozen = restoreFrozen(input, finished);
                     if (closingPair && !org.openstreetmap.josm.plugins.wayheatmaptracer.service.ClosedWayGeometry
                         .preservesRing(LegacyPreciseGeometry.asEastNorth(input.originalProjected()),
                             LegacyPreciseGeometry.asEastNorth(frozen))) {

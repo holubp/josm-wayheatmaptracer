@@ -52,6 +52,125 @@ class LegacyVisibleRefinementBootstrapTest {
         var way=new Way();way.setNodes(nodes);way.put("highway","path");data.addPrimitive(way);data.allPrimitives().forEach(p->p.setModified(false));
         return new SelectionContext(way,0,4,nodes,Set.of(nodes.get(0),nodes.get(4)));
     }
+    @Test
+    void selectedClosedLegacyParentRunsNativeBWithBothSeamOccurrencesAndApplies() throws Exception {
+        int side = 384;
+        double extent = side / 12.0;
+        var image = new BufferedImage(side, side, BufferedImage.TYPE_INT_ARGB);
+        for (int y = 0; y < side; y++) for (int x = 0; x < side; x++) {
+            double offset = Math.hypot(x + .5 - side / 2.0, y + .5 - side / 2.0) / 6.0 - 14.0;
+            int gray = (int) Math.round(255 * (.02 + .86 * Math.exp(-.5 * offset * offset)));
+            image.setRGB(x, y, 0xff000000 | gray << 16 | gray << 8 | gray);
+        }
+        var epoch = new VisibleSourceEpoch();
+        var review = new AtomicReference<LegacyReviewOwner>();
+        var seed = new AtomicReference<LegacyRefinementBootstrap.Seed>();
+        var bootstrap = new LegacyRefinementBootstrap();
+        try (var memory = AttemptMemoryLedger.production().rootOwner()) {
+            var work = new GeometryWorkContext(8_000_000, AttemptMemoryLedger.MAX_BYTES,
+                Long.MAX_VALUE, CancellationProbe.NONE, memory);
+            SwingUtilities.invokeAndWait(() -> {
+                var data = new DataSet();
+                var way = new Way();
+                var nodes = new ArrayList<Node>();
+                var selectedParent = new ArrayList<EastNorth>();
+                var projection = ProjectionRegistry.getProjection();
+                for (int i = 0; i < 24; i++) {
+                    double angle = i * Math.PI / 12.0;
+                    double sourceRadius = i == 0 ? 14 : 12;
+                    var node = new Node(projection.eastNorth2latlon(
+                        new EastNorth(sourceRadius * Math.cos(angle), sourceRadius * Math.sin(angle))));
+                    data.addPrimitive(node);
+                    nodes.add(node);
+                    selectedParent.add(i == 0 ? node.getEastNorth()
+                        : new EastNorth(13 * Math.cos(angle), 13 * Math.sin(angle)));
+                }
+                nodes.add(nodes.get(0));
+                selectedParent.add(selectedParent.get(0));
+                way.setNodes(nodes);
+                way.put("highway", "residential");
+                way.put("junction", "roundabout");
+                data.addPrimitive(way);
+                data.setSelected(way);
+                data.allPrimitives().forEach(primitive -> primitive.setModified(false));
+                var selection = SelectionResolver.resolve(data);
+                var config = AlignmentConfig.withoutCleanup(new ManagedHeatmapConfig("", "", "", "",
+                    "all", "hot", "", ".*", AlignmentMode.PRECISE_SHAPE, TrackerMode.LEGACY_V02,
+                    false, false, false, false, false, false, false, true, false, false,
+                    7, 4, 3, InferenceMode.RAW_HIGH_RESOLUTION, 15, 15, 7.01, 1.56,
+                    IntensitySamplingMode.COLOR_MAPPING, 0));
+                var owner = LegacyReviewOwner.begin(data, selection, config);
+                review.set(owner);
+                var source = nodes.stream().map(Node::getEastNorth).toList();
+                var selected = new CenterlineCandidate("closed-legacy-parent", 1.0, List.of(), List.of())
+                    .withEastNorthPoints(selectedParent).withFinalPreviewPoints(selectedParent)
+                    .withEvidence(new CandidateEvidence("hot", 24, 24, 0, 0, 2.4, .8, .2, 1, .4, 0, List.of()));
+                var result = new AlignmentResult(selection, image, List.of(selected), source, selectedParent,
+                    List.of(), null, null, List.of(new DetectorAttempt("hot", "hot", TrackerMode.LEGACY_V02,
+                    DetectorAttemptStatus.APPLICABLE, List.of(selected.id()), "", "")), List.of(selected));
+                var metadata = new LegacyVisibleSource(-extent, -extent, extent, extent, 1, 1,
+                    OptionalDouble.of(1), "EPSG:3857", epoch.captureStable(),
+                    OptionalDouble.of(6), OptionalDouble.of(1.56));
+                owner.captured(result, factualFrame(metadata, side, side, 0, 0));
+                owner.select(selected);
+                seed.set(bootstrap.capture(owner, null, work));
+            });
+            var root = bootstrap.complete(seed.get(), null, work);
+            var parent = new ParentReferenceBinder().bind(root.authority(), root.stage().id(),
+                root.stage().candidates().get(0));
+            int last = parent.originalRange().lastIndex();
+            assertEquals(parent.occurrencePosition(0), parent.occurrencePosition(last));
+            assertEquals(0.0, parent.occurrenceChainage(0));
+            assertTrue(parent.occurrenceChainage(last) > 70.0);
+            assertTrue(new RefinementIntervalPlanner().plan(parent).stream().anyMatch(interval ->
+                interval.range().equals(parent.originalRange()) && interval.eligible()));
+            var ticket = new OperationTicket(new SessionId(UUID.randomUUID()), 1, parent.parentStage(),
+                parent.parentChoice(), TrackerMode.PROBABILISTIC, AlignmentMode.PRECISE_SHAPE);
+            var plan = RefinementSourcePlanner.plan(ticket, seed.get().settings(), parent);
+            var raster = new LiveBPreviewService.VisibleRaster(side, side,
+                image.getRGB(0, 0, side, side, null, 0, side), -extent, -extent, extent, extent,
+                1, 1, OptionalDouble.of(1), root.authority().sourceIdentity(), "EPSG:3857", epoch.captureStable());
+            var acquired = RefinementAcquisition.captureVisible(plan, raster, "hot", CancellationProbe.NONE, memory);
+            var evidence = acquired.value().evidence();
+            var sources = RefinementPipeline.visibleSources(Map.of("hot", acquired.value()));
+            var result = new RefinementPipeline().run(ticket, parent, plan,
+                new RefinementPipeline.Adapters(sources, RefinementPipeline.productionRunner(), memory),
+                RefinementPipeline.OperationBudget.production(root.authority().request().budgets()), CancellationProbe.NONE);
+            var run = result.attempts().stream().flatMap(value -> value.run().stream()).findFirst().orElseThrow();
+            assertEquals(1, run.nativeCalls(), () -> result.outcome() + " " + run.unavailable());
+            assertEquals(TrackerMode.PROBABILISTIC, run.request().engine());
+            assertTrue(result.actualWork().orElseThrow().transitions() > 0);
+            var chosen = result.candidates().stream().findFirst().orElseThrow(
+                () -> new AssertionError(result.outcome() + " " + result.rejected()));
+            var edit = new ModernSingleWayEditPlanAdapter().adaptRefinement(parent, chosen.assessed(), evidence);
+            SwingUtilities.invokeAndWait(() -> {
+                var owner = review.get();
+                var way = owner.selection().way();
+                var nodes = new ArrayList<>(way.getNodes());
+                var coordinates = nodes.stream().map(Node::getCoor).toList();
+                var validator = new org.openstreetmap.josm.plugins.wayheatmaptracer.service.snapshot.LiveNetworkSnapshotValidator(
+                    root.receipt(), edit, () -> edit.before().sourceGeneration());
+                var command = new org.openstreetmap.josm.plugins.wayheatmaptracer.util.ApplyAlignmentEditPlanCommand(
+                    owner.dataSet(), edit, validator, "Apply selected-parent B closed-way preview");
+                assertTrue(command.executeCommand());
+                var applied = new ArrayList<>(way.getNodes());
+                var appliedCoordinates = applied.stream().map(Node::getCoor).toList();
+                assertNotEquals(coordinates, appliedCoordinates);
+                assertSame(nodes.get(0), way.firstNode());
+                assertSame(nodes.get(0), way.lastNode());
+                assertEquals(coordinates.get(0), way.firstNode().getCoor());
+                command.undoCommand();
+                assertEquals(nodes, way.getNodes());
+                assertEquals(coordinates, way.getNodes().stream().map(Node::getCoor).toList());
+                assertTrue(command.executeCommand());
+                assertEquals(applied, way.getNodes());
+                assertEquals(appliedCoordinates, way.getNodes().stream().map(Node::getCoor).toList());
+            });
+        } finally {
+            if (review.get() != null) SwingUtilities.invokeAndWait(review.get()::close);
+        }
+    }
+
     @ParameterizedTest @EnumSource(AlignmentMode.class)
     void visibleBothModesBindOriginalFactsAndChosenParent(AlignmentMode mode) throws Exception {
         var epoch=new VisibleSourceEpoch();var decoder=new TileDecoderClassifier();

@@ -101,6 +101,11 @@ public final class LegacyPreciseGeometry {
     /** Exact native Legacy reconstruction, optional interval reduction, fixed-turn guard and topology cleanup. */
     public static Result finish(List<ProjectedPoint> source, List<ProjectedPoint> traced,
             List<Integer> fixedIndices, boolean simplify, double projectedTolerance) {
+        return finish(source, traced, fixedIndices, simplify, projectedTolerance, false);
+    }
+
+    public static Result finish(List<ProjectedPoint> source, List<ProjectedPoint> traced,
+            List<Integer> fixedIndices, boolean simplify, double projectedTolerance, boolean closingPair) {
         if (!Double.isFinite(projectedTolerance) || projectedTolerance < 0) {
             throw new IllegalArgumentException("Projected simplification tolerance must be finite and nonnegative");
         }
@@ -109,7 +114,7 @@ public final class LegacyPreciseGeometry {
         List<EastNorth> preview = asEastNorth(reconstructed.points());
         if (simplify) { preview = simplifyPreview(original, preview, fixedIndices, projectedTolerance); }
         preview = guardFixedTurns(original, preview, fixedIndices);
-        preview = cleanTopology(original, preview, fixedIndices);
+        preview = cleanTopology(original, preview, fixedIndices, closingPair);
         List<ProjectedPoint> finished = fromEastNorth(preview);
         var mapping = new TreeMap<Integer,Integer>();
         int previous = -1;
@@ -212,6 +217,11 @@ public final class LegacyPreciseGeometry {
     /** Existing Legacy endpoint-cluster and loop cleanup in captured projection units. */
     public static List<EastNorth> cleanTopology(List<EastNorth> sourcePolyline,
             List<EastNorth> preview, List<Integer> fixedIndices) {
+        return cleanTopology(sourcePolyline, preview, fixedIndices, false);
+    }
+
+    public static List<EastNorth> cleanTopology(List<EastNorth> sourcePolyline,
+            List<EastNorth> preview, List<Integer> fixedIndices, boolean closingPair) {
         if (preview.size() < 4) {
             return preview;
         }
@@ -219,7 +229,8 @@ public final class LegacyPreciseGeometry {
             .map(sourcePolyline::get)
             .toList();
         double nearAnchorDistance = Math.max(3.0, Math.min(12.0, PolylineMath.length(sourcePolyline) * 0.08));
-        List<EastNorth> cleaned = postProcessor.pruneEndpointClusters(preview, nearAnchorDistance, 35.0);
+        List<EastNorth> cleaned = postProcessor.pruneEndpointClusters(preview, nearAnchorDistance, 35.0,
+            point -> !closingPair || !protectedPoints.contains(point));
         cleaned = postProcessor.removeSelfIntersectionLoops(cleaned, protectedPoints);
         if (cleaned.size() < 2) {
             return preview;

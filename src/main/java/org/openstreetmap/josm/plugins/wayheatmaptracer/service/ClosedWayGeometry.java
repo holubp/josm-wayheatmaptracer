@@ -2,7 +2,15 @@ package org.openstreetmap.josm.plugins.wayheatmaptracer.service;
 
 import java.math.BigDecimal;
 import java.util.List;
+import java.util.Map;
 import org.openstreetmap.josm.data.coor.EastNorth;
+import org.openstreetmap.josm.data.coor.LatLon;
+import org.openstreetmap.josm.data.projection.Projections;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.model.DetachedNode;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.model.DetachedPrimitive;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.model.DetachedWay;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.model.PrimitiveKey;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.PostprocessingValidationWork;
 
 /** Geometry invariants for a ring whose closing occurrence pair is established by its owner. */
 public final class ClosedWayGeometry {
@@ -42,6 +50,27 @@ public final class ClosedWayGeometry {
         int originalWinding = winding(source);
         return originalWinding != 0 && winding(preview) == originalWinding
             && samePoint(source.get(0), preview.get(0));
+    }
+
+    /**
+     * Uses the global source projection for complete-ring invariants. The local
+     * evidence frame owns only the selected arc and its bounded context.
+     */
+    public static boolean preservesDetachedRing(Map<PrimitiveKey, DetachedPrimitive> before,
+        DetachedWay source, Map<PrimitiveKey, DetachedPrimitive> after, DetachedWay proposed) {
+        return preservesRing(projectedRing(before, source), projectedRing(after, proposed));
+    }
+
+    private static List<EastNorth> projectedRing(Map<PrimitiveKey, DetachedPrimitive> state, DetachedWay way) {
+        var projection = Projections.getProjectionByCode("EPSG:3857");
+        return way.nodeKeys().stream().map(key -> {
+            PostprocessingValidationWork.visit();
+            if (!(state.get(key) instanceof DetachedNode node) || node.deleted()) {
+                throw new IllegalArgumentException("The closed way references an unavailable vertex");
+            }
+            var coordinate = node.coordinate();
+            return projection.latlon2eastNorth(new LatLon(coordinate.latitudeDegrees(), coordinate.longitudeDegrees()));
+        }).toList();
     }
 
     private static boolean samePoint(EastNorth first, EastNorth second) {
