@@ -81,17 +81,35 @@ public final class ProbabilisticInference {
             throw new IllegalArgumentException("Sealed multi-row source costs are required");
         }
         costs.requireAttemptOwner(owner);
-        costs.validate(profiles, parameters, decisionRegion, cancellation);
-        costs.beginNativeEvaluation(budgets);
-        CancellationProbe guarded = allocated(owner, AttemptMemoryLedger.objectBytes(16),
-                "sealed source lifetime", () -> () -> {
-                    costs.requireAlive();
-                    return cancellation.cancelled();
-                });
-        var result = solve(costs.profiles(), parameters, budgets, decisionRegion, guarded, owner,
-                ProbabilisticExecutionPolicy.Mode.CACHED_EXACT_V4, progress, costs);
-        guarded.checkpoint();
-        return result;
+        var mode = ProbabilisticExecutionPolicy.Mode.CACHED_EXACT_V4;
+        if (!fitsPairAllowance(profiles, budgets.maximumPairVisits(), cancellation)) {
+            return preEntryRefusal("original pair inventory exceeds remaining request allowance", profiles, owner, mode, null);
+        }
+        try {
+            costs.validate(profiles, parameters, decisionRegion, cancellation);
+            costs.beginNativeEvaluation(budgets);
+            CancellationProbe guarded = allocated(owner, AttemptMemoryLedger.objectBytes(16),
+                    "sealed source lifetime", () -> () -> {
+                        costs.requireAlive();
+                        return cancellation.cancelled();
+                    });
+            var result = solve(costs.profiles(), parameters, budgets, decisionRegion, guarded, owner, mode, progress, costs);
+            guarded.checkpoint();
+            return result;
+        } catch (SourceContinuitySnapshot.PreparationLimit refusal) {
+            return preEntryRefusal(refusal.getMessage(), profiles, owner, mode, null);
+        }
+    }
+
+    /** Checks all original adjacent slots before a cached backend reserves or fills its tables. */
+    private static boolean fitsPairAllowance(List<InferenceProfile> profiles, long remaining, CancellationProbe cancellation) {
+        for (int row = 1; row < profiles.size(); row++) {
+            cancellation.checkpoint();
+            long slots = (long) profiles.get(row - 1).cells().size() * profiles.get(row).cells().size();
+            if (slots > remaining) return false;
+            remaining -= slots;
+        }
+        return true;
     }
 
     private ProbabilisticInferenceResult solve(List<InferenceProfile> profiles,
@@ -114,6 +132,11 @@ public final class ProbabilisticInference {
         }
         if (profiles.stream().anyMatch(profile -> profile.cells().size() > budgets.maximumStatesPerProfile())) {
             return preEntryRefusal("state budget exceeded",profiles,resultOwner,mode,progress);
+        }
+        if (mode.cached() && experimentalCosts == null
+                && !fitsPairAllowance(profiles, budgets.maximumPairVisits(), cancellation)) {
+            return preEntryRefusal("original pair inventory exceeds remaining request allowance",
+                    profiles, resultOwner, mode, null);
         }
         AttemptMemoryLedger.Owner workOwner = resultOwner.child("b-exact-inference");
         try (workOwner) {
@@ -256,6 +279,11 @@ public final class ProbabilisticInference {
                     workCounter == null ? 0 : workCounter.pairVisits, workCounter == null ? 0 : workCounter.transitions,
                     exception.getMessage(), exception.stage(), exception.limitCause(),
                     profiles, resultOwner, workCounter);
+        } catch (SourceContinuitySnapshot.PreparationLimit refusal) {
+            workOwner.close();
+            return failureOwned(ProbabilisticInferenceResult.Status.RESOURCE_LIMIT,
+                    workCounter == null ? 0 : workCounter.pairVisits, workCounter == null ? 0 : workCounter.transitions,
+                    refusal.getMessage(), profiles, resultOwner, workCounter);
         } catch (ArithmeticException exception) {
             workOwner.close();
             return failureOwned(ProbabilisticInferenceResult.Status.NUMERIC_FAILURE,

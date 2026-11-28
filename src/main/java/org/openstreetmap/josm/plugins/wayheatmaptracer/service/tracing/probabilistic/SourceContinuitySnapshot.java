@@ -113,10 +113,18 @@ public final class SourceContinuitySnapshot {
     public BoundReceipt bind(List<ProbabilisticStateBuilder.OriginalDomain> originals,
             List<ProbabilisticStateLattice> lattices,List<InferenceProfile> evaluated,
             CancellationProbe cancellation,AttemptMemoryLedger.Owner bindingOwner) {
-        open();Objects.requireNonNull(cancellation);Objects.requireNonNull(bindingOwner);
+        return bind(originals, lattices, evaluated, new Budget(cancellation, bindingOwner));
+    }
+
+    BoundReceipt bind(List<ProbabilisticStateBuilder.OriginalDomain> originals,
+            List<ProbabilisticStateLattice> lattices, List<InferenceProfile> evaluated, Budget preparation) {
+        open();
+        var cancellation = preparation.cancellation;
+        var bindingOwner = preparation.owner;
+        if (bindingOwner != owner) throw new IllegalArgumentException("Foreign original-state binding owner");
         if(originals==null||lattices==null||evaluated==null||originals.size()!=profiles.size()||lattices.size()!=profiles.size()||evaluated.size()!=profiles.size())throw new IllegalArgumentException("Complete original evaluated row inventory required");
         try(var transaction=bindingOwner.child("source-continuity-state-binding")) {
-            cancellation.checkpoint();var budget=ProbabilisticInference.allocated(transaction,AttemptMemoryLedger.objectBytes(32),"source binding budget",()->new Budget(cancellation,transaction));List<BoundRow> rows=budget.own(64L+profiles.size()*16L,ArrayList::new);
+            cancellation.checkpoint();var budget=preparation.scoped(transaction);List<BoundRow> rows=budget.own(64L+profiles.size()*16L,ArrayList::new);
             for(int row=0;row<profiles.size();row++) {
                 budget.step();var source=profiles.get(row);var lattice=lattices.get(row);var actual=evaluated.get(row);
                 if(originals.get(row)==null)throw new IllegalArgumentException("Missing original state-domain handle");
@@ -156,22 +164,46 @@ public final class SourceContinuitySnapshot {
         static final long MAX_UNITS=8_000_000;
         final CancellationProbe cancellation;
         final AttemptMemoryLedger.Owner owner;
-        long units;
+        private final Budget counter;
+        private long units;
 
         Budget(CancellationProbe cancellation, AttemptMemoryLedger.Owner owner) {
+            this(cancellation, owner, null);
+        }
+
+        private Budget(CancellationProbe cancellation, AttemptMemoryLedger.Owner owner, Budget counter) {
             this.cancellation = Objects.requireNonNull(cancellation);
             this.owner = Objects.requireNonNull(owner);
+            this.counter = counter == null ? this : counter;
             if (owner.isClosed()) throw new IllegalStateException("Closed source preparation owner");
         }
 
+        Budget scoped(AttemptMemoryLedger.Owner allocationOwner) {
+            if (!owner.sharesLedgerWith(allocationOwner)) {
+                throw new IllegalArgumentException("Foreign source preparation allocation owner");
+            }
+            return own(AttemptMemoryLedger.objectBytes(32), () -> new Budget(cancellation, allocationOwner, counter));
+        }
+
+        long consumed() { return counter.units; }
+
         long limit() { return MAX_UNITS; }
 
-        void step() {
+        void step() { charge(1); }
+
+        void charge(long amount) {
             cancellation.checkpoint();
-            if (units < 0 || units == Long.MAX_VALUE) throw new IllegalStateException("Invalid preparation counter");
-            if (++units > limit()) throw new IllegalStateException("Source receipt copy-work limit");
+            if (amount < 0) throw new IllegalArgumentException("Negative source preparation admission");
+            if (amount > MAX_UNITS - counter.units) throw new PreparationLimit(counter.units);
+            counter.units += amount;
         }
         <T>T own(long bytes,Supplier<T> allocation){step();return ProbabilisticInference.allocated(owner,bytes,"source continuity receipt",allocation);}
+    }
+    static final class PreparationLimit extends IllegalStateException {
+        private static final long serialVersionUID = 1L;
+        PreparationLimit(long acceptedUnits) {
+            super("Source preparation limit after " + acceptedUnits + " accepted units");
+        }
     }
     static class Collector implements LongitudinalModeReliability.Observer {
         final Budget budget;
@@ -180,7 +212,15 @@ public final class SourceContinuitySnapshot {
         final List<IntervalObservation> intervals;
         long pairs,visits;
         Collector(CancellationProbe cancellation,AttemptMemoryLedger.Owner owner){this(cancellation,owner,ProbabilisticStateBuilder.OriginalStatePolicy.BASELINE);}
-        Collector(CancellationProbe cancellation,AttemptMemoryLedger.Owner owner,ProbabilisticStateBuilder.OriginalStatePolicy policy){originalStatePolicy=Objects.requireNonNull(policy);budget=new Budget(cancellation,owner);relations=budget.own(64L,ArrayList::new);intervals=budget.own(64L,ArrayList::new);}
+        Collector(CancellationProbe cancellation,AttemptMemoryLedger.Owner owner,ProbabilisticStateBuilder.OriginalStatePolicy policy) {
+            this(new Budget(cancellation, owner), policy);
+        }
+        Collector(Budget budget, ProbabilisticStateBuilder.OriginalStatePolicy policy) {
+            originalStatePolicy = Objects.requireNonNull(policy);
+            this.budget = Objects.requireNonNull(budget);
+            relations = budget.own(64L, ArrayList::new);
+            intervals = budget.own(64L, ArrayList::new);
+        }
         public void relation(int row,int first,int second,double score,boolean mutual,boolean queried,double support,double confidence) {
             if(relations.size()>=1_000_000)throw new IllegalStateException("Source relation inventory limit");
             relations.add(budget.own(192L,()->new AdjacentRelation(new SourceBandRef(row,first),new SourceBandRef(row+1,second),score,mutual,

@@ -140,7 +140,7 @@ class PreparedBKernel implements BTransitionAdmission {
                     cancellation.checkpoint();
                     var a = points[row][from];
                     var z = points[row + 1][to];
-                    if (!region.contains(a) || !region.contains(z) || !region.containsSegment(a, z)) {
+                    if (!region.containsSegmentWithBoundedEvents(a, z, cancellation, costs::chargePreparation, scratch)) {
                         throw new IllegalStateException("Sealed pair differs from original decision authority");
                     }
                     int index = from * kernel.widths[row + 1] + to;

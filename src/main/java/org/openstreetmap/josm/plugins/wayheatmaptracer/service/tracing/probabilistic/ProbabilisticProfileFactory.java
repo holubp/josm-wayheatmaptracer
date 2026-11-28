@@ -6,6 +6,11 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.OptionalDouble;
 import java.util.function.LongConsumer;
+import java.util.Map;
+import java.util.Set;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
+import java.util.Comparator;
 
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.EvidenceSnapshot;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.ImageOrientationSupport;
@@ -22,6 +27,7 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.AttemptMe
 
 /** Samples full scalar cross-sections and extracts deterministic finite observation hypotheses. */
 public final class ProbabilisticProfileFactory {
+    public static final String OWNED_INVENTORY_VERSION="owned-region-edge-inventory-v1";
     /** Exact source-only geometry from the same resampling arithmetic used by native B. */
     public record SourceSamplingGeometry(List<MetricPoint> points, List<Double> chainageMeters) {
         public SourceSamplingGeometry {
@@ -97,6 +103,15 @@ public final class ProbabilisticProfileFactory {
         EvidenceSnapshot evidence, ScalarEvidenceField field, EvidenceModelParameters parameters,
         CancellationProbe cancellation, boolean directLongitudinalReliability,
         double sourceOriginGroundMeters, AttemptMemoryLedger.Owner owner) {
+        return create(sourcePolyline, configuredStepMeters, searchHalfWidthMeters, fixedEndpoints, evidence, field,
+            parameters, cancellation, directLongitudinalReliability, sourceOriginGroundMeters, owner, null);
+    }
+
+    private List<ProbabilisticProfile> create(List<MetricPoint> sourcePolyline,
+        double configuredStepMeters,double searchHalfWidthMeters,boolean fixedEndpoints,
+        EvidenceSnapshot evidence,ScalarEvidenceField field,EvidenceModelParameters parameters,
+        CancellationProbe cancellation,boolean directLongitudinalReliability,double sourceOriginGroundMeters,
+        AttemptMemoryLedger.Owner owner,SourceContinuitySnapshot.Collector collector) {
         if (sourcePolyline == null || sourcePolyline.size() < 2 || !positive(configuredStepMeters)
             || !positive(searchHalfWidthMeters) || evidence == null || field == null
             || parameters == null || cancellation == null
@@ -115,11 +130,17 @@ public final class ProbabilisticProfileFactory {
         RasterIntervalEvidence interval = null;
         try {
         if (directLongitudinalReliability) {
-            interval = intervalOwner == null
+            interval = collector instanceof SourceBandFootprints.Capture capture
+                    ? ProbabilisticInference.allocated(intervalOwner,AttemptMemoryLedger.objectBytes(112),
+                        "source footprint query contexts",()->new FootprintRasterIntervalEvidence(evidence,field,parameters.localization(),intervalOwner,capture))
+                    : collector != null
+                    ? ProbabilisticInference.allocated(intervalOwner,AttemptMemoryLedger.objectBytes(96),
+                        "source interval observations",()->new SnapshotRasterIntervalEvidence(evidence,field,parameters.localization(),intervalOwner,collector))
+                    : intervalOwner == null
                     ? new RasterIntervalEvidence(evidence, field, parameters.localization(), null)
                     : ProbabilisticInference.allocated(intervalOwner, AttemptMemoryLedger.objectBytes(80),
-                            "sampled profiles", () -> new RasterIntervalEvidence(
-                                evidence, field, parameters.localization(), intervalOwner));
+                            "sampled profiles", () -> new RasterIntervalEvidence(evidence, field,
+                                parameters.localization(), intervalOwner));
         }
         RasterIntervalEvidence sharedInterval = interval;
         ResampledCurve curve = resample(sourcePolyline, configuredStepMeters, samplingOwner);
@@ -181,8 +202,10 @@ public final class ProbabilisticProfileFactory {
                                 sample.offsetMeters(), sample.intensity(), sample.valid())).toList());
             LocalScalarProfileExtractor.Result scalarFeatures;
             if (directLongitudinalReliability) {
-                var detailed = profileExtractor.extractDetailed(extractorSamples, sourcePitch,
-                        parameters.localization(), detailOwner, cancellation, sharedInterval::chargeFeatures);
+                var detailed = collector instanceof SourceBandFootprints.Capture capture
+                        ? profileExtractor.extractDetailed(extractorSamples,sourcePitch,parameters.localization(),detailOwner,cancellation,sharedInterval::chargeFeatures,capture)
+                        : profileExtractor.extractDetailed(extractorSamples, sourcePitch,
+                            parameters.localization(), detailOwner, cancellation, sharedInterval::chargeFeatures);
                 details.add(detailed);
                 scalarFeatures = detailed.baseline();
             } else {
@@ -190,6 +213,7 @@ public final class ProbabilisticProfileFactory {
                         parameters.localization(), profileTemporary);
             }
             ExtractedModes extracted = adaptModes(scalarFeatures, index, profileTemporary, rawOwner);
+            if(collector instanceof SourceBandFootprints.Capture capture)capture.row(index,scalarFeatures,extracted.modes(),extractorSamples);
             List<ProbabilisticProfile.Mode> orientedModes = bindOrientationToModes(
                 extracted.modes(), anchor, normal, sourcePitch, evidence, field, parameters,
                 cancellation, orientationDescriptor, directLongitudinalReliability,
@@ -229,8 +253,10 @@ public final class ProbabilisticProfileFactory {
             CorroboratedProfiles corroborated = restoreRmsSingletons(frozen, frozenDetails, evidence,
                     field, parameters, cancellation, orientationDescriptor, sharedInterval,
                     intervalOwner, rawOwner, identityOwner);
-            List<ProbabilisticProfile> reliable = LongitudinalModeReliability.apply(corroborated.profiles(),
-                    corroborated.evidence(), cancellation, reliabilityOwner).profiles();
+            var reliability = LongitudinalModeReliability.apply(corroborated.profiles(),
+                    corroborated.evidence(), cancellation, reliabilityOwner,collector);
+            List<ProbabilisticProfile> reliable = reliability.profiles();
+            if(collector!=null){collector.pairs=reliability.pairEvaluations();collector.visits=reliability.supportEdgeVisits();}
             // Only accepted IDs survive the diagnostic lifetime; all copied mode/orientation
             // graphs were co-owned by ordinary reliability before raw inputs are released.
             if (identityOwner != null) identityOwner.transferTo(reliabilityOwner);
@@ -257,6 +283,9 @@ public final class ProbabilisticProfileFactory {
             rawListOwner.close();
             rawOwner.transferTo(owner);
             rawOwner.close();
+        }
+        if (collector instanceof SourceBandFootprints.Capture capture && interval != null) {
+            capture.factoryCharges(interval.queries, interval.scalarQueries, interval.samplingUnits, interval.featureUnits);
         }
         return copied;
         } finally {
@@ -620,13 +649,52 @@ public final class ProbabilisticProfileFactory {
         double searchHalfWidthMeters, boolean fixedEndpoints, EvidenceSnapshot evidence,
         ScalarEvidenceField field, EvidenceModelParameters parameters, CancellationProbe cancellation,
         boolean directLongitudinalReliability, AttemptMemoryLedger.Owner owner) {
+        return createOwned(sourcePolyline, profileChainage, searchHalfWidthMeters, fixedEndpoints, evidence, field,
+            parameters, cancellation, directLongitudinalReliability, owner, null);
+    }
+
+    /** Copies measured facts from the same extraction used by the historical path. */
+    SourceBandFootprints.Produced createWithMeasuredFootprints(List<MetricPoint> source,
+            org.openstreetmap.josm.plugins.wayheatmaptracer.model.ProfileChainage chainage,
+            double width, boolean fixed, EvidenceSnapshot evidence, ScalarEvidenceField field,
+            EvidenceModelParameters parameters, SourceContinuitySnapshot.Budget preparation,
+            ProbabilisticStateBuilder.OriginalStatePolicy policy) {
+        if (policy == null || source == null || evidence == null || field == null
+                || evidence.fields().values().stream().noneMatch(f -> f == field)) {
+            throw new IllegalArgumentException("Original sampling policy and owned factual evidence are required");
+        }
+        var cancellation = preparation.cancellation;
+        var owner = preparation.owner;
+        try (var transaction = owner.child("source-measured-footprints")) {
+            var budget = preparation.scoped(transaction);
+            for (var ignored : source) budget.step();
+            List<MetricPoint> frozen = budget.own(ProbabilisticInference.listBytes(source.size())
+                + AttemptMemoryLedger.objectBytes(16), () -> java.util.Collections.unmodifiableList(new ArrayList<>(source)));
+            var capture = budget.own(512L, () -> new SourceBandFootprints.Capture(budget, parameters, policy));
+            var profiles = createOwned(frozen, chainage, width, fixed, evidence, field, parameters, cancellation,
+                true, transaction, capture);
+            var snapshot = capture.freeze(evidence, field, frozen, profiles, width, owner);
+            var footprints = capture.freezeFootprints(snapshot, owner);
+            var result = budget.own(96L + profiles.size() * 8L,
+                () -> new SourceBandFootprints.Produced(new SourceContinuitySnapshot.Produced(profiles, snapshot), footprints));
+            cancellation.checkpoint();
+            transaction.transferTo(owner);
+            return result;
+        }
+    }
+
+    private List<ProbabilisticProfile> createOwned(List<MetricPoint> sourcePolyline,
+        org.openstreetmap.josm.plugins.wayheatmaptracer.model.ProfileChainage profileChainage,
+        double searchHalfWidthMeters,boolean fixedEndpoints,EvidenceSnapshot evidence,ScalarEvidenceField field,
+        EvidenceModelParameters parameters,CancellationProbe cancellation,boolean directLongitudinalReliability,
+        AttemptMemoryLedger.Owner owner,SourceContinuitySnapshot.Collector collector) {
         if (profileChainage == null || owner == null) {
             throw new IllegalArgumentException("Measured profile chainage and memory owner are required");
         }
         List<ProbabilisticProfile> result = create(sourcePolyline,
                 profileChainage.configuredStepMeters(), searchHalfWidthMeters, fixedEndpoints,
                 evidence, field, parameters, cancellation, directLongitudinalReliability,
-                profileChainage.sourceOriginGroundMeters(), owner);
+                profileChainage.sourceOriginGroundMeters(), owner,collector);
         if (result.size() != profileChainage.cumulativeGroundMeters().size()) {
             throw new IllegalArgumentException("Request chainage does not match deterministic profile sampling");
         }
@@ -1309,6 +1377,115 @@ public final class ProbabilisticProfileFactory {
         }
     }
 
+    /** Optional source-bound observation geometry; these nodes are never candidate cells or identity certificates. */
+    static final class SourceEndpointScope {
+        enum Purpose { OBSERVED_CONTINUATION, SHARED_OBSERVATION, BOUNDED_MISSING, TOPOLOGY_APPROACH, RIVAL_TRANSFER }
+        record Provenance(String kind,int sampleIndex,long offsetBits,String representation) { }
+        static final class Endpoint {
+            private final SourceEndpointScope scope;private final int row;private final SourceContinuitySnapshot.SourceBandRef ref;private final int anchorIndex;
+            private List<SourceNode> nodes;
+            private Endpoint(SourceEndpointScope s,int row,SourceContinuitySnapshot.SourceBandRef ref,int anchor){scope=s;this.row=row;this.ref=ref;anchorIndex=anchor;}
+            List<SourceNode> nodes(){scope.open();return nodes;}
+            int row(){scope.open();return row;}
+            SourceContinuitySnapshot.SourceBandRef ref(){scope.open();return ref;}
+            boolean anchor(){scope.open();return ref==null;}
+        }
+        static final class SourceNode {
+            private final Endpoint endpoint;private final double offset;private final MetricPoint point;private final Set<Provenance> provenance;
+            private SourceNode(Endpoint endpoint,double offset,MetricPoint point,Set<Provenance> provenance){this.endpoint=endpoint;this.offset=offset;this.point=point;this.provenance=java.util.Collections.unmodifiableSet(provenance);}
+            Endpoint endpoint(){endpoint.scope.open();return endpoint;}
+            int row(){return endpoint().row;}
+            double offset(){endpoint.scope.open();return offset;}
+            MetricPoint point(){endpoint.scope.open();return point;}
+            Set<Provenance> provenance(){endpoint.scope.open();return provenance;}
+        }
+        static final class Query {
+            private final SourceEndpointScope scope;private final Purpose purpose;private final SourceNode from,to;
+            private final List<MetricPoint> points;private final List<Double> noise;private final double reference;
+            private final long samplingUpper,featureUpper;
+            private Query(SourceEndpointScope s,Purpose purpose,SourceNode from,SourceNode to,List<MetricPoint> points,List<Double> noise,double reference,long upper){scope=s;this.purpose=purpose;this.from=from;this.to=to;this.points=List.copyOf(points);this.noise=List.copyOf(noise);this.reference=reference;samplingUpper=upper;featureUpper=points.size();}
+            Purpose purpose(){scope.open();return purpose;}
+            SourceNode from(){scope.open();return from;}
+            SourceNode to(){scope.open();return to;}
+            List<MetricPoint> points(){scope.open();return points;}
+            double reference(){scope.open();return reference;}
+            long samplingUpper(){scope.open();return samplingUpper;}
+        }
+        private record QueryKey(Purpose purpose,SourceNode from,SourceNode to) { }
+        private record Seed(double offset,Provenance provenance) { }
+        private final SourceBandFootprints.Produced produced;private final SourceContinuitySnapshot.BoundReceipt bound;
+        private final SourceContinuitySnapshot.Budget budget;private final AttemptMemoryLedger.Owner owner;
+        private final Map<SourceContinuitySnapshot.SourceBandRef,Endpoint> modes=new HashMap<>();private final Map<Integer,Endpoint> anchors=new HashMap<>();private final Map<QueryKey,Query> queries=new HashMap<>();
+        private SourceEndpointScope(SourceBandFootprints.Produced p,SourceContinuitySnapshot.BoundReceipt b,SourceContinuitySnapshot.Budget budget){produced=p;bound=b;this.budget=budget;owner=budget.owner;}
+        static SourceEndpointScope bind(SourceBandFootprints.Produced p,List<ProbabilisticStateBuilder.OriginalDomain> domains,List<InferenceProfile> evaluated,SourceContinuitySnapshot.BoundReceipt bound,SourceContinuitySnapshot.Budget budget){
+            budget.step();if(p==null||bound==null||!p.footprints().belongsTo(budget.owner)||!bound.belongsTo(budget.owner)||p.footprints().source()!=p.source().snapshot()||bound.source()!=p.source().snapshot())throw new IllegalArgumentException("Exact produced source/owner/binding required");
+            var source=p.source().snapshot();var rows=bound.rows();if(domains.size()!=rows.size()||evaluated.size()!=rows.size()||p.source().profiles().size()!=rows.size())throw new IllegalArgumentException("Original span differs");
+            for(int r=0;r<rows.size();r++){budget.step();var domain=domains.get(r);if(!domain.belongsTo(budget.owner))throw new IllegalArgumentException("Foreign original-domain owner");var lattice=domain.lattice();domain.requireOriginal(source,r,lattice);var e=evaluated.get(r);var profile=source.profiles().get(r);if(p.source().profiles().get(r)!=profile||!e.anchor().equals(profile.anchor())||!e.normalUnit().equals(profile.normalUnit())||e.chainageMeters()!=profile.chainageMeters()||e.cells().size()!=lattice.cells().size()||e.cells().size()!=rows.get(r).states().size())throw new IllegalArgumentException("Foreign full evaluated inventory/frame");
+                for(int i=0;i<e.cells().size();i++){budget.step();var state=rows.get(r).states().get(i);if(state.originalIndex()!=i||state.originalCell()!=e.cells().get(i)||e.cells().get(i)!=lattice.cells().get(i)||state.unaryCostBits()!=Double.doubleToRawLongBits(e.unaryCost(i))||state.guideCostBits()!=Double.doubleToRawLongBits(e.structuralGuideCost(i))||!state.point().equals(e.point(i)))throw new IllegalArgumentException("Foreign original cell/cost/index");}}
+            return budget.own(512L,()->new SourceEndpointScope(p,bound,budget));
+        }
+        private void open(){budget.cancellation.checkpoint();if(owner.isClosed())throw new IllegalStateException("Closed source-node owner");bound.rows();produced.footprints().source();}
+        SourceContinuitySnapshot source(){open();return bound.source();}
+        SourceContinuitySnapshot.BoundReceipt bound(){open();return bound;}
+        SourceBandFootprints footprints(){open();return produced.footprints();}
+        private void control(SourceContinuitySnapshot.Budget b){open();if(b!=budget)throw new IllegalArgumentException("One exact shared preparation budget required");}
+        Endpoint mode(SourceContinuitySnapshot.SourceBandRef ref){
+            open();budget.step();var old=modes.get(ref);if(old!=null)return old;if(ref.row()<0||ref.row()>=source().profiles().size())throw new IllegalArgumentException("Foreign mode row");var p=source().profiles().get(ref.row());if(ref.localOrdinal()<0||ref.localOrdinal()>=p.modes().size())throw new IllegalArgumentException("Foreign mode ordinal");var mode=p.modes().get(ref.localOrdinal());if(mode.groupedParent())throw new IllegalArgumentException("Elementary uncensored source mode required");
+            var footprint=produced.footprints().measured(bound,ref);List<Seed> seeds=new ArrayList<>();
+            for(var sample:footprint.samples()){budget.step();if(sample.valid()&&sample.offset()>=footprint.minimumOffset()&&sample.offset()<=footprint.maximumOffset())seeds.add(new Seed(sample.offset(),new Provenance("CAPTURED_SAMPLE",sample.originalSampleIndex(),Double.doubleToRawLongBits(sample.offset()),"")));}
+            add(seeds,footprint.minimumOffset(),"MEASURED_FOOTPRINT_BOUNDARY",0,"");add(seeds,footprint.maximumOffset(),"MEASURED_FOOTPRINT_BOUNDARY",1,"");add(seeds,mode.coreMinimumMeters(),"CORE_BOUNDARY",0,"");add(seeds,mode.coreMaximumMeters(),"CORE_BOUNDARY",1,"");add(seeds,mode.coreCenterMeters(),"CORE_CENTRE",0,"");
+            SourceBandFootprints.LinearProfileFootprint linear=null;try{linear=produced.footprints().linear(ref);}catch(IllegalStateException unavailable){open();}if(linear!=null){add(seeds,linear.minimum(),"MODEL_PROFILE_BOUNDARY",0,SourceBandFootprints.PROFILE_REPRESENTATION);add(seeds,linear.maximum(),"MODEL_PROFILE_BOUNDARY",1,SourceBandFootprints.PROFILE_REPRESENTATION);}
+            var endpoint=freezeEndpoint(ref.row(),ref,-1,seeds);modes.put(ref,endpoint);return endpoint;
+        }
+        private void add(List<Seed> seeds,double value,String kind,int index,String representation){budget.step();seeds.add(new Seed(value,new Provenance(kind,index,Double.doubleToRawLongBits(value),representation)));}
+        private Endpoint freezeEndpoint(int row,SourceContinuitySnapshot.SourceBandRef ref,int anchor,List<Seed> seeds){
+            var p=source().profiles().get(row);owner.reserve(256L+seeds.size()*256L);var endpoint=new Endpoint(this,row,ref,anchor);List<SourceNode> nodes=new ArrayList<>();
+            // Stable numeric ordering keeps the declared provenance priority of coincident seeds.
+            seeds.sort((a,b)->{budget.step();return a.offset()==b.offset()?0:Double.compare(a.offset(),b.offset());});
+            for(int first=0;first<seeds.size();){budget.step();int last=first+1;while(last<seeds.size()&&seeds.get(last).offset()==seeds.get(first).offset()){budget.step();last++;}double offset=seeds.get(first).offset();if(!Double.isFinite(offset)||offset<p.minimumOffsetMeters()||offset>p.maximumOffsetMeters())throw new IllegalArgumentException("Source node outside factual bounds");Set<Provenance> facts=new LinkedHashSet<>();for(int i=first;i<last;i++){budget.step();facts.add(seeds.get(i).provenance());}MetricPoint point=anchor<0?new MetricPoint(p.anchor().xMeters()+p.normalUnit().xMeters()*offset,p.anchor().yMeters()+p.normalUnit().yMeters()*offset):bound.rows().get(row).states().get(anchor).point();nodes.add(new SourceNode(endpoint,offset,point,facts));first=last;}
+            for(var ignored:nodes)budget.step();endpoint.nodes=List.copyOf(nodes);open();return endpoint;
+        }
+        Endpoint anchor(int row,int index){
+            open();budget.step();if(row<0||row>=bound.rows().size()||index<0||index>=bound.rows().get(row).states().size())throw new IllegalArgumentException("Foreign anchor index");var p=source().profiles().get(row);var state=bound.rows().get(row).states().get(index);if((row!=0&&row!=bound.rows().size()-1)||p.exactAnchorOffsetMeters().isEmpty()||bound.rows().get(row).states().size()!=1||!state.originalCell().exactAnchor()||state.originalCell().offsetMeters()!=p.exactAnchorOffsetMeters().getAsDouble())throw new IllegalArgumentException("Genuine singleton topology port required");var old=anchors.get(row);if(old!=null)return old;var seeds=new ArrayList<Seed>();add(seeds,state.originalCell().offsetMeters(),"ORIGINAL_ANCHOR",index,source().originalStatePolicy().version());var result=freezeEndpoint(row,null,index,seeds);anchors.put(row,result);return result;
+        }
+        Query query(Purpose purpose,SourceNode from,SourceNode to,SourceContinuitySnapshot.Budget b){
+            control(b);budget.step();if(purpose==null||from==null||to==null||from.endpoint.scope!=this||to.endpoint.scope!=this)throw new IllegalArgumentException("Foreign canonical source nodes");var key=new QueryKey(purpose,from,to);var previous=queries.get(key);if(previous!=null)return previous;int left=from.row(),right=to.row();var profiles=source().profiles();if(right<=left||right-left>16||profiles.get(right).chainageMeters()-profiles.get(left).chainageMeters()>20||(right!=left+1&&purpose!=Purpose.BOUNDED_MISSING&&purpose!=Purpose.TOPOLOGY_APPROACH))throw new IllegalArgumentException("Unsupported bounded source footprint");
+            List<MetricPoint> points=new ArrayList<>();List<Double> noise=new ArrayList<>();long upper=0;owner.reserve(256L+(right-left+1L)*128L);double span=profiles.get(right).chainageMeters()-profiles.get(left).chainageMeters();if(!(span>0))throw new IllegalArgumentException("Nonprogressing factual chainage");
+            for(int row=left;row<=right;row++){budget.step();var p=profiles.get(row);double part=(p.chainageMeters()-profiles.get(left).chainageMeters())/span,offset=from.offset+part*(to.offset-from.offset);if(offset<p.minimumOffsetMeters()||offset>p.maximumOffsetMeters()||!Double.isFinite(p.noiseFloor())||!(p.sourcePitchMeters()>0)||!p.nativePitchKnown())throw new IllegalArgumentException("Unavailable factual chart/noise/pitch");points.add(row==left?from.point:row==right?to.point:new MetricPoint(p.anchor().xMeters()+p.normalUnit().xMeters()*offset,p.anchor().yMeters()+p.normalUnit().yMeters()*offset));noise.add(p.noiseFloor());}
+            for(int i=0;i+1<points.size();i++){budget.step();var pa=profiles.get(left+i);var pb=profiles.get(left+i+1);double ua=from.offset+(pa.chainageMeters()-profiles.get(left).chainageMeters())/span*(to.offset-from.offset),ub=from.offset+(pb.chainageMeters()-profiles.get(left).chainageMeters())/span*(to.offset-from.offset);requireChart(pa,pb,Math.min(ua,ub),Math.max(ua,ub));if(!(points.get(i).distanceTo(points.get(i+1))>0))throw new IllegalArgumentException("Degenerate query geometry");var a=source().evidence().transform().metricToPixelCenter(points.get(i));var z=source().evidence().transform().metricToPixelCenter(points.get(i+1));long dda=Math.multiplyExact(2L,Math.addExact(2L,Math.addExact(gridCrossingCount(a.x(),z.x()),gridCrossingCount(a.y(),z.y()))));double count=StrictMath.ceil(points.get(i).distanceTo(points.get(i+1))/(.5*source().evidence().resolution().outputRasterPitchMeters()));if(!Double.isFinite(count)||count>Long.MAX_VALUE-1)throw new IllegalArgumentException("Source query overflow");upper=Math.addExact(upper,Math.addExact(dda,Math.max(1L,(long)count)+1));}
+            double reference=Double.NaN;if(!from.endpoint.anchor()||!to.endpoint.anchor()){reference=Double.POSITIVE_INFINITY;for(var endpoint:List.of(from.endpoint,to.endpoint))if(!endpoint.anchor()){var p=profiles.get(endpoint.row);var m=p.modes().get(endpoint.ref.localOrdinal());double maximum=0,tolerance=1e-9*Math.max(1,p.sourcePitchMeters());for(var sample:p.samples()){budget.step();if(sample.valid()&&sample.offsetMeters()+tolerance>=m.coreMinimumMeters()&&sample.offsetMeters()-tolerance<=m.coreMaximumMeters())maximum=Math.max(maximum,sample.intensity()-p.noiseFloor());}reference=Math.min(reference,maximum);}}
+            for(int i=0;i<points.size();i++){budget.step();budget.step();}var result=new Query(this,purpose,from,to,points,noise,reference,upper);queries.put(key,result);return result;
+        }
+        private void requireChart(ProbabilisticProfile a,ProbabilisticProfile b,double low,double high){
+            if(a.normalUnit().xMeters()*b.normalUnit().xMeters()+a.normalUnit().yMeters()*b.normalUnit().yMeters()<=0)throw new IllegalArgumentException("Unoriented source chart");double ax=b.anchor().xMeters()-a.anchor().xMeters(),ay=b.anchor().yMeters()-a.anchor().yMeters(),dx=b.normalUnit().xMeters()-a.normalUnit().xMeters(),dy=b.normalUnit().yMeters()-a.normalUnit().yMeters();
+            int sign=0;for(double t:new double[]{0,1})for(double u:new double[]{low,high}){budget.step();double x=ax+dx*u,y=ay+dy*u,nx=a.normalUnit().xMeters()+t*dx,ny=a.normalUnit().yMeters()+t*dy,det=x*ny-nx*y,scale=Math.max(Math.abs(x*ny),Math.abs(nx*y));if(!Double.isFinite(det)||!Double.isFinite(scale)||!(Math.abs(det)>16*Math.ulp(scale)))throw new IllegalArgumentException("Unproved participating source chart");int current=det>0?1:-1;if(sign!=0&&sign!=current)throw new IllegalArgumentException("Source chart determinant changes sign");sign=current;}
+        }
+    }
+
+    /** One purpose-bound numeric result. No family, port identity or all-cell support is asserted. */
+    static final class SourceMeasurement {
+        enum Status { SUPPORTED, NONPOSITIVE_EXCESS, INVALID_AUTHORITY, INVALID_INTERPOLATION, UNAVAILABLE }
+        private final SourceEndpointScope.Query query;private final Status status;private final double support;private final SourceContinuitySnapshot.QueryWork before,after;
+        private SourceMeasurement(SourceEndpointScope.Query query,Status status,double support,SourceContinuitySnapshot.QueryWork before,SourceContinuitySnapshot.QueryWork after){this.query=query;this.status=status;this.support=support;this.before=before;this.after=after;}
+        SourceEndpointScope.Query query(){query.scope.open();return query;}
+        Status status(){query.scope.open();return status;}
+        double support(){query.scope.open();return support;}
+        SourceContinuitySnapshot.QueryWork before(){query.scope.open();return before;}
+        SourceContinuitySnapshot.QueryWork after(){query.scope.open();return after;}
+    }
+
+    /** Private hard-validity receipt for one genuine original pair; it contains no scalar/identity claim. */
+    static final class SourceOriginalPairValidity {
+        enum Status { VALID, INVALID_AUTHORITY, INVALID_INTERPOLATION, UNAVAILABLE }
+        private final SourceEndpointScope scope;private final int row,from,to;private final Status status;
+        private final SourceContinuitySnapshot.QueryWork before,after;
+        private SourceOriginalPairValidity(SourceEndpointScope scope,int row,int from,int to,Status status,SourceContinuitySnapshot.QueryWork before,SourceContinuitySnapshot.QueryWork after){this.scope=scope;this.row=row;this.from=from;this.to=to;this.status=status;this.before=before;this.after=after;}
+        boolean valid(SourceEndpointScope expected,int row,int from,int to,SourceContinuitySnapshot.Budget budget){scope.control(budget);if(scope!=expected||this.row!=row||this.from!=from||this.to!=to)throw new IllegalArgumentException("Foreign original-pair receipt");return status==Status.VALID;}
+        Status status(){scope.open();return status;}
+        SourceContinuitySnapshot.QueryWork before(){scope.open();return before;}
+        SourceContinuitySnapshot.QueryWork after(){scope.open();return after;}
+    }
+
     /**
      * Proves that adjacent localized centers retain directly measured lateral ownership between profiles.
      *
@@ -1319,7 +1496,7 @@ public final class ProbabilisticProfileFactory {
      * frame; original profile confidence remains independently represented in mode reliability.
      * A bridge losing its shoulders or agreed center approaches zero continuation continuously.</p>
      */
-    static final class RasterIntervalEvidence
+    static class RasterIntervalEvidence
             implements LongitudinalModeReliability.DirectIntervalEvidence, LongConsumer {
         // Preserve the pre-existing scalar/crossed-cell admission cap. Feature work is separate.
         private static final long MAXIMUM_SAMPLING_UNITS = 2_000_000L;
@@ -1334,8 +1511,121 @@ public final class ProbabilisticProfileFactory {
         private long scalarQueries;
         private long featureUnits;
         private long queries;
+        /** Current cumulative facts for an explicit owned public experiment; performs no query. */
+        final SourceContinuitySnapshot.QueryWork currentQueryWork() {
+            return new SourceContinuitySnapshot.QueryWork(queries, scalarQueries, samplingUnits, featureUnits);
+        }
+        /** Observation only: both cached indexes were built from this scope's immutable regions. */
+        final boolean hasPreparedRegionIndexes() {return decisionYIndex!=null&&capturedYIndex!=null;}
+        /** Bounded opt-in diagnostic storage, owned separately from numerical query work. */
+        static final class IntervalTrace {
+            String exit="UNAVAILABLE",localizerReason="UNAVAILABLE";
+            MetricPoint left,right,failedPoint;
+            long sampleIndex=-1,intervals=-1;
+            double fraction=Double.NaN,sampled=Double.NaN,noise=Double.NaN,ratio=Double.NaN;
+            double referenceProminence=Double.NaN,referenceAmplitude=Double.NaN;
+            double nearest=Double.NaN,selectedSigma=Double.NaN,selectedConfidence=Double.NaN;
+            int localModeCount=-1,localCensoredCount=-1;
+            double localNoise=Double.NaN,localMaximum=Double.NaN,selectedCoreMinimum=Double.NaN,selectedCoreMaximum=Double.NaN;
+            IntervalTrace(AttemptMemoryLedger.Owner owner) {owner.reserve(512);}
+            void exit(String phase) {if(exit.equals("UNAVAILABLE"))exit=phase;}
+            void at(MetricPoint point,long index,double part) {failedPoint=point;sampleIndex=index;fraction=part;}
+        }
+        /** Ordinary objects have no diagnostic field, allocation or retained context. */
+        IntervalTrace diagnosticTrace() {return null;}
+        /** Opt-in single-threaded diagnostic; cumulative query admission is never reset. */
+        static final class DiagnosticIntervalEvidence extends RasterIntervalEvidence {
+            private IntervalTrace active;
+            private SourceBandFootprints endpointSource;
+            private Set<SourceEndpointScope.Query> admittedNodeQueries;
+            private Map<SourceEndpointScope.Query,SourceMeasurement> nodeMeasurements;
+            private boolean nodeAdmissionAttempted;
+            private RuntimeException nodeStopped;
+            private long nodeQueryCalls;
+            DiagnosticIntervalEvidence(EvidenceSnapshot evidence,ScalarEvidenceField field,
+                    EvidenceModelParameters.Localization localization,AttemptMemoryLedger.Owner owner) {
+                super(evidence,field,localization,owner);
+            }
+            /** Continues this producer's actual source-cap debit; no fresh per-component limits. */
+            DiagnosticIntervalEvidence(SourceBandFootprints source,AttemptMemoryLedger.Owner owner) {
+                this(source.source().evidence(),source.source().field(),source.parameters().localization(),owner);
+                endpointSource=source;
+                var work=source.factoryCharges();
+                if(work.localProfileQueries()<0||work.scalarQueries()<0||work.samplingUnits()<0||work.featureUnits()<0
+                        ||work.samplingUnits()>MAXIMUM_SAMPLING_UNITS||work.featureUnits()>MAXIMUM_FEATURE_UNITS)throw new IllegalStateException("Unavailable/invalid producer source-cap debit");
+                RasterIntervalEvidence base=this;base.queries=work.localProfileQueries();base.scalarQueries=work.scalarQueries();base.samplingUnits=work.samplingUnits();base.featureUnits=work.featureUnits();
+            }
+            /** New scalar node-call count, never relabelled as a local profile extraction. */
+            long sourceNodeQueries(){return nodeQueryCalls;}
+            /** Uses this same source-counter prefix; no scalar reads, model admission or native invocation. */
+            SourceOriginalPairValidity inspectOriginalPair(SourceEndpointScope scope,int row,int from,int to,SourceContinuitySnapshot.Budget budget){
+                try{if(nodeStopped!=null)throw new IllegalStateException("Terminal source-query attempt",nodeStopped);scope.control(budget);budget.step();var base=(RasterIntervalEvidence)this;
+                    if(scope.owner!=base.owner)throw new IllegalArgumentException("Foreign original-pair owner");var rows=scope.bound.rows();if(row<0||row+1>=rows.size()||from<0||to<0||from>=rows.get(row).states().size()||to>=rows.get(row+1).states().size())throw new IllegalArgumentException("Foreign original index");
+                    var a=rows.get(row).states().get(from);var z=rows.get(row+1).states().get(to);if(a.originalIndex()!=from||z.originalIndex()!=to)throw new IllegalArgumentException("Renumbered original pair");
+                    var before=currentQueryWork();var status=SourceOriginalPairValidity.Status.UNAVAILABLE;
+                    if(endpointSource==scope.produced.footprints()&&base.evidence==scope.source().evidence()&&base.field==scope.source().field()){
+                        base.chargeFeatures(1);if(!base.authorizedInOriginalRegions(a.point(),z.point(),budget))status=SourceOriginalPairValidity.Status.INVALID_AUTHORITY;
+                        else status=supportsEveryCrossedInterpolationCell(base.field,base.evidence.transform(),a.point(),z.point(),budget.cancellation,base::chargeSampling,base.owner)?SourceOriginalPairValidity.Status.VALID:SourceOriginalPairValidity.Status.INVALID_INTERPOLATION;
+                    }
+                    var actual=status;return budget.own(192L,()->new SourceOriginalPairValidity(scope,row,from,to,actual,before,currentQueryWork()));
+                }catch(RuntimeException failure){nodeStopped=failure;throw failure;}
+            }
+            /** Freeze all canonical query admissions before any new scalar read. No per-history cap reset. */
+            void admitQueries(List<SourceEndpointScope.Query> input,SourceContinuitySnapshot.Budget budget){
+                if(nodeAdmissionAttempted)throw new IllegalStateException("One frozen source-query inventory required");nodeAdmissionAttempted=true;
+                try{var unique=new LinkedHashSet<SourceEndpointScope.Query>();long sampling=0,features=0;for(var q:input){budget.step();q.scope.control(budget);if(q.scope.owner!=((RasterIntervalEvidence)this).owner)throw new IllegalArgumentException("Foreign query owner");if(unique.add(q)){sampling=Math.addExact(sampling,q.samplingUpper);features=Math.addExact(features,q.featureUpper);}}
+                    var base=(RasterIntervalEvidence)this;if(sampling>MAXIMUM_SAMPLING_UNITS-base.samplingUnits||features>MAXIMUM_FEATURE_UNITS-base.featureUnits)throw new LongitudinalModeReliability.ResourceLimitException();
+                    budget.owner.reserve(128L+unique.size()*128L);for(var ignored:unique)budget.step();admittedNodeQueries=java.util.Collections.unmodifiableSet(unique);nodeMeasurements=new HashMap<>();
+                }catch(RuntimeException failure){nodeStopped=failure;throw failure;}
+            }
+            /** One privately minted numeric receipt per frozen node pair; no family/event attestation. */
+            SourceMeasurement measureQuery(SourceEndpointScope.Query q,SourceContinuitySnapshot.Budget budget){
+                try{if(nodeStopped!=null)throw new IllegalStateException("Terminal source-query attempt",nodeStopped);q.scope.control(budget);budget.step();if(admittedNodeQueries==null||!admittedNodeQueries.contains(q))throw new IllegalArgumentException("Query not in frozen inventory");var cached=nodeMeasurements.get(q);if(cached!=null)return cached;
+                    var base=(RasterIntervalEvidence)this;var before=currentQueryWork();SourceMeasurement.Status status=SourceMeasurement.Status.UNAVAILABLE;double support=0;
+                    if(endpointSource!=null&&q.scope.produced.footprints()==endpointSource&&endpointSource.source().evidence()==base.evidence&&endpointSource.source().field()==base.field&&endpointSource.parameters().localization()==base.localization){
+                        nodeQueryCalls++;base.chargeFeatures(1);if(q.reference>EPSILON&&Double.isFinite(q.reference)){support=1;status=SourceMeasurement.Status.SUPPORTED;
+                            for(int edge=0;edge+1<q.points.size();edge++){budget.step();base.chargeFeatures(1);var left=q.points.get(edge);var right=q.points.get(edge+1);if(!base.authorizedInOriginalRegions(left,right,budget)){status=SourceMeasurement.Status.INVALID_AUTHORITY;support=0;break;}
+                                if(!supportsEveryCrossedInterpolationCell(base.field,base.evidence.transform(),left,right,budget.cancellation,base::chargeSampling,base.owner)){status=SourceMeasurement.Status.INVALID_INTERPOLATION;support=0;break;}
+                            }
+                            // Validate the whole footprint first; an early scalar zero cannot hide a later invalid cell.
+                            for(int edge=0;status==SourceMeasurement.Status.SUPPORTED&&edge+1<q.points.size();edge++){budget.step();var left=q.points.get(edge);var right=q.points.get(edge+1);
+                                long intervals=Math.max(1L,(long)StrictMath.ceil(left.distanceTo(right)/(.5*base.evidence.resolution().outputRasterPitchMeters())));base.chargeSampling(intervals+1);
+                                try(var scratch=base.owner.reserve(128)){for(long i=0;i<=intervals;i++){budget.cancellation.checkpoint();double fraction=(double)i/intervals;var point=new MetricPoint(left.xMeters()+fraction*(right.xMeters()-left.xMeters()),left.yMeters()+fraction*(right.yMeters()-left.yMeters()));base.scalarQueries++;var value=StrictScalarSampler.sample(base.field,base.evidence.transform(),base.evidence.evidenceRegion(),point);if(value.isEmpty()){status=SourceMeasurement.Status.INVALID_INTERPOLATION;support=0;break;}double noise=q.noise.get(edge)+fraction*(q.noise.get(edge+1)-q.noise.get(edge)),ratio=(value.getAsDouble()-noise)/q.reference;if(!(ratio>0)){status=SourceMeasurement.Status.NONPOSITIVE_EXCESS;support=0;break;}support=Math.min(support,ratio);}}
+                                if(status!=SourceMeasurement.Status.SUPPORTED)break;
+                            }
+                        }
+                    }
+                    var actualStatus=status;double actualSupport=Math.min(1,support);var result=budget.own(256L,()->new SourceMeasurement(q,actualStatus,actualSupport,before,currentQueryWork()));nodeMeasurements.put(q,result);return result;
+                }catch(RuntimeException failure){nodeStopped=failure;throw failure;}
+            }
+            @Override IntervalTrace diagnosticTrace() {return active;}
+            double observe(ProbabilisticProfile left,ProbabilisticProfile.Mode a,
+                    ProbabilisticProfile right,ProbabilisticProfile.Mode b,
+                    CancellationProbe cancellation,IntervalTrace trace) {
+                if(active!=null||trace==null||trace.left!=null||!trace.exit.equals("UNAVAILABLE"))throw new IllegalArgumentException("One fresh explicit trace is required");
+                active=trace;
+                try{return support(left,a,right,b,cancellation);}finally{active=null;}
+            }
+            /** Diagnostic of the declared measured-noncore/original-core candidate domain. */
+            double observeShoulderCore(SourceContinuitySnapshot.BoundReceipt bound,SourceBandFootprints footprints,
+                    SourceContinuitySnapshot.SourceBandRef from,int fromIndex,SourceContinuitySnapshot.SourceBandRef to,int toIndex,
+                    boolean fromShoulder,CancellationProbe cancellation,IntervalTrace trace) {
+                if(active!=null||trace==null||trace.left!=null||!trace.exit.equals("UNAVAILABLE"))throw new IllegalArgumentException("One fresh explicit trace is required");
+                active=trace;
+                try{return supportShoulderCorePair(bound,footprints,from,fromIndex,to,toIndex,fromShoulder,cancellation);}finally{active=null;}
+            }
+        }
         private org.openstreetmap.josm.plugins.wayheatmaptracer.model.MetricRegion.YMembershipIndex decisionYIndex;
         private org.openstreetmap.josm.plugins.wayheatmaptracer.model.MetricRegion.YMembershipIndex capturedYIndex;
+
+        private boolean authorizedInOriginalRegions(MetricPoint start, MetricPoint end,
+                SourceContinuitySnapshot.Budget budget) {
+            MetricRegion decision = evidence.decisionRegion();
+            MetricRegion captured = evidence.evidenceRegion();
+            return decision.containsSegmentWithBoundedEvents(start, end, budget.cancellation, budget::charge, budget.owner)
+                && (decision == captured || captured.containsSegmentWithBoundedEvents(
+                    start, end, budget.cancellation, budget::charge, budget.owner));
+        }
 
         private void prepareYMembership(CancellationProbe cancellation) {
             cancellation.checkpoint(); chargeFeatures(1L);
@@ -1481,7 +1771,7 @@ public final class ProbabilisticProfileFactory {
             } finally { if (queryOwner != null) queryOwner.close(); }
         }
 
-        private double supportInternal(ProbabilisticProfile leftProfile,
+        double supportInternal(ProbabilisticProfile leftProfile,
                 ProbabilisticProfile.Mode leftMode, ProbabilisticProfile rightProfile,
                 ProbabilisticProfile.Mode rightMode, int suppressedProfileIndex,
                 LocalScalarProfileExtractor.SuppressedMode suppressed,
@@ -1496,11 +1786,105 @@ public final class ProbabilisticProfileFactory {
                     : modeCenter(leftProfile, leftMode);
             MetricPoint right = rightSuppressed ? modeCenter(rightProfile, suppressed.mode().centerMeters())
                     : modeCenter(rightProfile, rightMode);
+            return supportAtPoints(leftProfile,leftMode,rightProfile,rightMode,left,right,
+                    suppressed,leftSuppressed,rightSuppressed,cancellation);
+        }
+
+        /**
+         * Explicit public experiment query of two actual original core cells. The caller
+         * supplies the same frozen localization parameters used by its source factory.
+         * This measures only this segment and supplies no persistent identity or port.
+         */
+        double supportOriginalCorePair(SourceContinuitySnapshot.BoundReceipt bound,
+                SourceContinuitySnapshot.SourceBandRef from,int fromIndex,
+                SourceContinuitySnapshot.SourceBandRef to,int toIndex,CancellationProbe cancellation) {
+            cancellation.checkpoint();
+            var source=bound.source();
+            if(source.evidence()!=evidence||source.field()!=field||to.row()!=from.row()+1)
+                throw new IllegalArgumentException("Original adjacent source binding is required");
+            var leftRow=bound.rows().get(from.row());var rightRow=bound.rows().get(to.row());
+            if(!leftRow.bands().get(from.localOrdinal()).coreIndices().contains(fromIndex)
+                    ||!rightRow.bands().get(to.localOrdinal()).coreIndices().contains(toIndex))
+                throw new IllegalArgumentException("Actual original core-cell membership is required");
+            var leftProfile=source.profiles().get(from.row());var rightProfile=source.profiles().get(to.row());
+            return supportAtPoints(leftProfile,leftProfile.modes().get(from.localOrdinal()),
+                    rightProfile,rightProfile.modes().get(to.localOrdinal()),
+                    leftRow.states().get(fromIndex).point(),rightRow.states().get(toIndex).point(),
+                    null,false,false,cancellation);
+        }
+
+        /** Measures original noncore membership in the named derived profile model against an original core; the model is not direct raster support. */
+        double supportShoulderCorePair(SourceContinuitySnapshot.BoundReceipt bound,SourceBandFootprints footprints,
+                SourceContinuitySnapshot.SourceBandRef from,int fromIndex,SourceContinuitySnapshot.SourceBandRef to,int toIndex,
+                boolean fromShoulder,CancellationProbe cancellation) {
+            cancellation.checkpoint();var source=bound.source();
+            if(source.evidence()!=evidence||source.field()!=field||to.row()!=from.row()+1||footprints.parameters().localization()!=localization)
+                throw new IllegalArgumentException("Exact original source/parameter binding is required");
+            var left=bound.rows().get(from.row());var right=bound.rows().get(to.row());
+            var shoulder=fromShoulder?from:to;int shoulderIndex=fromShoulder?fromIndex:toIndex;
+            var shoulderRow=fromShoulder?left:right;var coreRow=fromShoulder?right:left;var core=fromShoulder?to:from;int coreIndex=fromShoulder?toIndex:fromIndex;
+            if(shoulderRow.bands().get(shoulder.localOrdinal()).coreIndices().contains(shoulderIndex)
+                    ||!footprints.contains(bound,shoulder,shoulderIndex)||!coreRow.bands().get(core.localOrdinal()).coreIndices().contains(coreIndex))
+                throw new IllegalArgumentException("Derived-profile noncore and genuine original core membership required");
+            var a=source.profiles().get(from.row());var b=source.profiles().get(to.row());
+            return supportAtPoints(a,a.modes().get(from.localOrdinal()),b,b.modes().get(to.localOrdinal()),
+                    left.states().get(fromIndex).point(),right.states().get(toIndex).point(),null,false,false,cancellation);
+        }
+
+        enum ScalarPresenceStatus { SUPPORTED, NONPOSITIVE_EXCESS, INVALID_AUTHORITY, INVALID_INTERPOLATION, UNAVAILABLE_REFERENCE }
+        record ScalarPresence(ScalarPresenceStatus status,double support) { }
+        /**
+         * Background-relative presence only. Reuses original authority, crossed-cell validity,
+         * sampling schedule and nonpositive predicate, with no localizer or identity claim.
+         */
+        ScalarPresence scalarPresence(SourceContinuitySnapshot.BoundReceipt bound,SourceBandFootprints footprints,
+                SourceContinuitySnapshot.SourceBandRef from,int fromIndex,SourceContinuitySnapshot.SourceBandRef to,int toIndex,
+                boolean fromFootprint,boolean toFootprint,CancellationProbe cancellation) {
+            cancellation.checkpoint();var source=bound.source();
+            if(footprints.source()!=source||source.evidence()!=evidence||source.field()!=field||to.row()!=from.row()+1||footprints.parameters().localization()!=localization)
+                throw new IllegalArgumentException("Exact original scalar-purpose source binding required");
+            var a=bound.rows().get(from.row());var b=bound.rows().get(to.row());
+            if(!(fromFootprint?footprints.contains(bound,from,fromIndex):a.bands().get(from.localOrdinal()).coreIndices().contains(fromIndex))
+                    ||!(toFootprint?footprints.contains(bound,to,toIndex):b.bands().get(to.localOrdinal()).coreIndices().contains(toIndex)))throw new IllegalArgumentException("Actual original domain membership required");
+            var left=a.states().get(fromIndex).point();var right=b.states().get(toIndex).point();
+            if(!evidence.routeSegmentAuthorized(left,right))return scalarFact(ScalarPresenceStatus.INVALID_AUTHORITY,0);
+            if(!supportsEveryCrossedInterpolationCell(field,evidence.transform(),left,right,cancellation,this::chargeSampling,owner))return scalarFact(ScalarPresenceStatus.INVALID_INTERPOLATION,0);
+            var lp=source.profiles().get(from.row());var rp=source.profiles().get(to.row());
+            double reference=Math.min(directProminence(lp,lp.modes().get(from.localOrdinal())),directProminence(rp,rp.modes().get(to.localOrdinal())));
+            if(!(reference>EPSILON))return scalarFact(ScalarPresenceStatus.UNAVAILABLE_REFERENCE,0);
+            double distance=left.distanceTo(right);if(!(distance>0))return scalarFact(ScalarPresenceStatus.INVALID_AUTHORITY,0);
+            long intervals=Math.max(1L,(long)Math.ceil(distance/(.5*evidence.resolution().outputRasterPitchMeters())));chargeSampling(intervals+1);
+            double minimum=1;
+            try(var scratch=owner==null?null:owner.reserve(3L*AttemptMemoryLedger.objectBytes(16)+AttemptMemoryLedger.objectBytes(9))) {
+                for(long i=0;i<=intervals;i++) {
+                    cancellation.checkpoint();double fraction=(double)i/intervals;
+                    var point=new MetricPoint(left.xMeters()+fraction*(right.xMeters()-left.xMeters()),left.yMeters()+fraction*(right.yMeters()-left.yMeters()));
+                    scalarQueries++;var sampled=StrictScalarSampler.sample(field,evidence.transform(),evidence.evidenceRegion(),point);
+                    if(sampled.isEmpty())return scalarFact(ScalarPresenceStatus.INVALID_INTERPOLATION,0);
+                    double noise=lp.noiseFloor()+fraction*(rp.noiseFloor()-lp.noiseFloor());double ratio=(sampled.getAsDouble()-noise)/reference;
+                    if(!(ratio>0))return scalarFact(ScalarPresenceStatus.NONPOSITIVE_EXCESS,0);
+                    minimum=Math.min(minimum,ratio);
+                }
+            }
+            return scalarFact(ScalarPresenceStatus.SUPPORTED,Math.min(1,minimum));
+        }
+        private ScalarPresence scalarFact(ScalarPresenceStatus status,double support) {
+            return owner==null?new ScalarPresence(status,support):ProbabilisticInference.allocated(owner,AttemptMemoryLedger.objectBytes(16),"scalar presence fact",()->new ScalarPresence(status,support));
+        }
+
+        private double supportAtPoints(ProbabilisticProfile leftProfile,ProbabilisticProfile.Mode leftMode,
+                ProbabilisticProfile rightProfile,ProbabilisticProfile.Mode rightMode,
+                MetricPoint left,MetricPoint right,LocalScalarProfileExtractor.SuppressedMode suppressed,
+                boolean leftSuppressed,boolean rightSuppressed,CancellationProbe cancellation) {
+            IntervalTrace trace=diagnosticTrace();
+            if(trace!=null){trace.left=left;trace.right=right;}
             if (!evidence.routeSegmentAuthorized(left, right)) {
+                if(trace!=null)trace.exit("SEGMENT_AUTHORITY");
                 return 0.0;
             }
             double distance = left.distanceTo(right);
             if (!(distance > 0.0)) {
+                if(trace!=null)trace.exit("NONPOSITIVE_DISTANCE");
                 return 0.0;
             }
             double leftProminence = leftSuppressed
@@ -1513,15 +1897,19 @@ public final class ProbabilisticProfileFactory {
             double rightAmplitude = rightSuppressed ? suppressed.mode().scalarAmplitudeReliability()
                     : rightMode.scalarAmplitudeReliability();
             double referenceAmplitude = Math.min(leftAmplitude, rightAmplitude);
+            if(trace!=null){trace.referenceProminence=referenceProminence;trace.referenceAmplitude=referenceAmplitude;}
             if (!(referenceProminence > EPSILON) || !(referenceAmplitude > 0.0)) {
+                if(trace!=null)trace.exit("REFERENCE_PROMINENCE_OR_AMPLITUDE");
                 return 0.0;
             }
             if (!supportsEveryCrossedInterpolationCell(field, evidence.transform(), left, right,
                     cancellation, this::chargeSampling, owner)) {
+                if(trace!=null)trace.exit("CROSSED_INTERPOLATION_SUPPORT");
                 return 0.0;
             }
             double samplingStep = 0.5 * evidence.resolution().outputRasterPitchMeters();
             long intervals = Math.max(1L, (long) Math.ceil(distance / samplingStep));
+            if(trace!=null)trace.intervals=intervals;
             chargeSampling(intervals + 1L);
             double minimumRatio = 1.0;
             MetricPoint tangent = new MetricPoint(right.xMeters() - left.xMeters(),
@@ -1532,11 +1920,15 @@ public final class ProbabilisticProfileFactory {
             BridgeMeasurement leftMeasurement = localizedSupport(left, tangent,
                     leftProfile.sourcePitchMeters(), cancellation,
                     leftSuppressed ? suppressed : null, suppressed != null && leftSuppressed);
-            if (leftMeasurement == null) return 0.0;
+            if (leftMeasurement == null) {
+                if(trace!=null){trace.at(left,0,0);trace.exit("LEFT_ENDPOINT_LOCALIZATION");}return 0.0;
+            }
             BridgeMeasurement rightMeasurement = localizedSupport(right, tangent,
                     rightProfile.sourcePitchMeters(), cancellation,
                     rightSuppressed ? suppressed : null, suppressed != null && rightSuppressed);
-            if (rightMeasurement == null) return 0.0;
+            if (rightMeasurement == null) {
+                if(trace!=null){trace.at(right,intervals,1);trace.exit("RIGHT_ENDPOINT_LOCALIZATION");}return 0.0;
+            }
             double referenceConfidence = Math.min(leftMeasurement.confidence(), rightMeasurement.confidence());
             for (long index = 0L; index <= intervals; index++) {
                 cancellation.checkpoint();
@@ -1548,12 +1940,14 @@ public final class ProbabilisticProfileFactory {
                 OptionalDouble sampled = StrictScalarSampler.sample(
                         field, evidence.transform(), evidence.evidenceRegion(), point);
                 if (sampled.isEmpty()) {
+                    if(trace!=null){trace.at(point,index,fraction);trace.exit("INTERIOR_SCALAR_UNAVAILABLE");}
                     return 0.0;
                 }
                 double noiseFloor = leftProfile.noiseFloor()
                         + fraction * (rightProfile.noiseFloor() - leftProfile.noiseFloor());
                 double ratio = (sampled.getAsDouble() - noiseFloor) / referenceProminence;
                 if (!(ratio > 0.0)) {
+                    if(trace!=null){trace.at(point,index,fraction);trace.sampled=sampled.getAsDouble();trace.noise=noiseFloor;trace.ratio=ratio;trace.exit("SCALAR_RELATIVE_NOISE");}
                     return 0.0;
                 }
                 minimumRatio = Math.min(minimumRatio, ratio);
@@ -1563,12 +1957,17 @@ public final class ProbabilisticProfileFactory {
                         : index == intervals ? rightMeasurement
                         : localizedSupport(point, tangent, sourcePitch, cancellation,
                                 null, suppressed != null);
-                if (measurement == null) return 0.0;
+                if (measurement == null) {
+                    if(trace!=null){trace.at(point,index,fraction);trace.sampled=sampled.getAsDouble();trace.noise=noiseFloor;trace.ratio=ratio;trace.exit("INTERIOR_LOCALIZATION");}return 0.0;
+                }
                 double localized = Math.min(1.0, measurement.confidence() / referenceConfidence)
                         * Math.min(1.0, measurement.amplitudeReliability() / referenceAmplitude);
-                if (!(localized > 0.0)) return 0.0;
+                if (!(localized > 0.0)) {
+                    if(trace!=null){trace.at(point,index,fraction);trace.sampled=sampled.getAsDouble();trace.noise=noiseFloor;trace.ratio=ratio;trace.exit("NONPOSITIVE_NORMALIZED_LOCALIZATION");}return 0.0;
+                }
                 minimumRatio = Math.min(minimumRatio, localized);
             }
+            if(trace!=null)trace.exit("COMPLETE");
             return Math.min(1.0, minimumRatio);
             }
         }
@@ -1581,6 +1980,8 @@ public final class ProbabilisticProfileFactory {
         private BridgeMeasurement localizedSupport(MetricPoint point, MetricPoint tangent, double sourcePitch,
                 CancellationProbe cancellation, LocalScalarProfileExtractor.SuppressedMode suppressed,
                 boolean candidateProof) {
+            IntervalTrace trace=diagnosticTrace();
+            if(trace!=null){trace.localizerReason="UNAVAILABLE";trace.nearest=Double.NaN;trace.selectedSigma=Double.NaN;trace.selectedConfidence=Double.NaN;trace.localModeCount=-1;trace.localCensoredCount=-1;trace.localNoise=Double.NaN;trace.localMaximum=Double.NaN;trace.selectedCoreMinimum=Double.NaN;trace.selectedCoreMaximum=Double.NaN;}
             double halfWidth = Math.max(localization.routeProfileHalfWidthMeters(), 4.0 * sourcePitch);
             double requested = StrictMath.ceil(2.0 * halfWidth / (0.5 * sourcePitch));
             if (!Double.isFinite(requested) || requested > MAXIMUM_SAMPLING_UNITS - 1L) {
@@ -1636,7 +2037,7 @@ public final class ProbabilisticProfileFactory {
                     LocalScalarProfileExtractor.Result features = extractor.extract(samples, sourcePitch,
                             localization, queryOwner, cancellation, this::chargeFeatures);
                     LocalScalarProfileExtractor.Mode mode = ownedBridgeMode(features,
-                            cancellation, this::chargeFeatures);
+                            cancellation, this::chargeFeatures,trace);
                     return mode == null ? null
                             : new BridgeMeasurement(mode.localizationConfidence(), mode.scalarAmplitudeReliability());
                 }
@@ -1645,7 +2046,7 @@ public final class ProbabilisticProfileFactory {
                 LocalScalarProfileExtractor.Mode mode = candidateProof || suppressed != null
                         ? ownedDetailedBridgeMode(features, suppressed, candidateProof,
                             cancellation, this::chargeFeatures)
-                        : ownedBridgeMode(features.baseline(), cancellation, this::chargeFeatures);
+                        : ownedBridgeMode(features.baseline(), cancellation, this::chargeFeatures,trace);
                 if (mode == null) return null;
                 BridgeMeasurement original = new BridgeMeasurement(mode.localizationConfidence(),
                         mode.scalarAmplitudeReliability());
@@ -1653,7 +2054,9 @@ public final class ProbabilisticProfileFactory {
                 LocalScalarProfileExtractor.RawCoreReceipt receipt = exactRawCoreReceipt(features, mode,
                         cancellation);
                 if (receipt != null && !originalClosureAuthorized(receipt, samples, point,
-                        normalX, normalY, cancellation, queryOwner)) return null;
+                        normalX, normalY, cancellation, queryOwner)) {
+                    if(trace!=null)trace.localizerReason="RAW_CORE_CLOSURE_REJECTED";return null;
+                }
                 // Identical decision/context authorization cannot create a negative witness.
                 // Missing unrelated captured support is UNKNOWN, never replacement evidence.
                 if (decisionComplete || !sourceComplete || receipt == null) return original;
@@ -1681,8 +2084,10 @@ public final class ProbabilisticProfileFactory {
                         : ProbabilisticInference.allocated(queryOwner, AttemptMemoryLedger.objectBytes(64),
                             "sampled profiles", () -> (winner, bracket) -> provedOrMeasuredDecisionPathAuthorized(receipt, samples,
                                 winner, bracket, point, normalX, normalY, cancellation, queryOwner));
-                return ProbabilisticRawCoreContextVeto.contradicts(samples, contextSamples,
-                        features, context, mode, cancellation, this::chargeFeatures, authority) ? null : original;
+                boolean contradicted=ProbabilisticRawCoreContextVeto.contradicts(samples, contextSamples,
+                        features, context, mode, cancellation, this::chargeFeatures, authority);
+                if(trace!=null&&contradicted)trace.localizerReason="CONTEXT_VETO";
+                return contradicted ? null : original;
             } finally {
                 if (queryOwner != null) queryOwner.close();
             }
@@ -1783,8 +2188,22 @@ public final class ProbabilisticProfileFactory {
                     * Math.min(1.0, selected.scalarAmplitudeReliability() / referenceAmplitude);
         }
 
+        static double measuredBridgeFactor(LocalScalarProfileExtractor.Result features,
+                double referenceAmplitude,double referenceConfidence,CancellationProbe cancellation,
+                LongConsumer charge,IntervalTrace trace) {
+            LocalScalarProfileExtractor.Mode selected=ownedBridgeMode(features,cancellation,charge,trace);
+            if(selected==null)return 0.0;
+            return Math.min(1.0,selected.localizationConfidence()/referenceConfidence)
+                    *Math.min(1.0,selected.scalarAmplitudeReliability()/referenceAmplitude);
+        }
+
         private static LocalScalarProfileExtractor.Mode ownedBridgeMode(LocalScalarProfileExtractor.Result features,
                 CancellationProbe cancellation, LongConsumer charge) {
+            return ownedBridgeMode(features,cancellation,charge,null);
+        }
+        private static LocalScalarProfileExtractor.Mode ownedBridgeMode(LocalScalarProfileExtractor.Result features,
+                CancellationProbe cancellation,LongConsumer charge,IntervalTrace trace) {
+                if(trace!=null){trace.localModeCount=features.modes().size();trace.localCensoredCount=features.censoredModes().size();trace.localNoise=features.noiseFloor();trace.localMaximum=features.maximumIntensity();}
                 LocalScalarProfileExtractor.Mode selected = null;
                 double nearest = Double.POSITIVE_INFINITY;
                 boolean tied = false;
@@ -1800,13 +2219,20 @@ public final class ProbabilisticProfileFactory {
                         tied = true;
                     }
                 }
+                if(trace!=null){trace.nearest=nearest;if(selected!=null){trace.selectedSigma=selected.localizationSigmaMeters();trace.selectedConfidence=selected.localizationConfidence();trace.selectedCoreMinimum=selected.coreMinimumMeters();trace.selectedCoreMaximum=selected.coreMaximumMeters();}}
                 if (selected == null || tied || !(selected.localizationConfidence() > 0.0)
-                        || nearest > selected.localizationSigmaMeters() + EPSILON) return null;
+                        || nearest > selected.localizationSigmaMeters() + EPSILON) {
+                    if(trace!=null)trace.localizerReason=selected==null?"NO_COMPLETE_MODE":tied?"TIED_CENTRES":!(selected.localizationConfidence()>0)?"NONPOSITIVE_CONFIDENCE":"CENTRE_OUTSIDE_LOCALIZATION_SIGMA";
+                    return null;
+                }
                 for (LocalScalarProfileExtractor.CensoredMode mode : features.censoredModes()) {
                     cancellation.checkpoint();
                     charge.accept(1L);
-                    if (Math.abs(mode.boundaryOffsetMeters()) <= nearest) return null;
+                    if (Math.abs(mode.boundaryOffsetMeters()) <= nearest) {
+                        if(trace!=null)trace.localizerReason="CENSORED_BOUNDARY_NOT_FARTHER";return null;
+                    }
                 }
+                if(trace!=null)trace.localizerReason="ACCEPTED";
                 return selected;
         }
 
@@ -1963,6 +2389,53 @@ public final class ProbabilisticProfileFactory {
                 }
             }
             return maximum;
+        }
+    }
+
+    /** Separate opt-in layout: ordinary interval objects gain no snapshot field or allocation. */
+    private static class SnapshotRasterIntervalEvidence extends RasterIntervalEvidence {
+        private final SourceContinuitySnapshot.Collector collector;
+        SnapshotRasterIntervalEvidence(EvidenceSnapshot evidence,ScalarEvidenceField field,
+                EvidenceModelParameters.Localization localization,AttemptMemoryLedger.Owner owner,
+                SourceContinuitySnapshot.Collector collector){super(evidence,field,localization,owner);this.collector=collector;}
+        @Override double supportInternal(ProbabilisticProfile left,ProbabilisticProfile.Mode a,
+                ProbabilisticProfile right,ProbabilisticProfile.Mode b,int suppressedIndex,
+                LocalScalarProfileExtractor.SuppressedMode suppressed,CancellationProbe cancellation) {
+            RasterIntervalEvidence base=this;long q=base.queries,s=base.scalarQueries,u=base.samplingUnits,f=base.featureUnits;
+            double value=super.supportInternal(left,a,right,b,suppressedIndex,suppressed,cancellation);
+            collector.interval(left.profileIndex(),a.id(),right.profileIndex(),b.id(),suppressed==null?SourceContinuitySnapshot.QueryKind.MODE_CENTRE:SourceContinuitySnapshot.QueryKind.RMS_CANDIDATE_CENTRE,
+                    value,base.queries-q,base.scalarQueries-s,base.samplingUnits-u,base.featureUnits-f);return value;
+        }
+        @Override boolean observedCensoredBand(ProbabilisticProfile left,ProbabilisticProfile.CensoredMode a,
+                ProbabilisticProfile right,ProbabilisticProfile.CensoredMode b,CancellationProbe cancellation) {
+            RasterIntervalEvidence base=this;long q=base.queries,s=base.scalarQueries,u=base.samplingUnits,f=base.featureUnits;
+            boolean value=super.observedCensoredBand(left,a,right,b,cancellation);
+            collector.interval(left.profileIndex(),a.id(),right.profileIndex(),b.id(),SourceContinuitySnapshot.QueryKind.CENSORED_BAND_SCALAR,
+                    value?1:0,base.queries-q,base.scalarQueries-s,base.samplingUnits-u,base.featureUnits-f);return value;
+        }
+    }
+
+    /** Opt-in source-query facts; does not invoke any additional interval or localizer. */
+    private static final class FootprintRasterIntervalEvidence extends SnapshotRasterIntervalEvidence {
+        private final SourceBandFootprints.Capture capture;
+        private IntervalTrace active;
+        FootprintRasterIntervalEvidence(EvidenceSnapshot evidence,ScalarEvidenceField field,
+                EvidenceModelParameters.Localization localization,AttemptMemoryLedger.Owner owner,SourceBandFootprints.Capture capture) {
+            super(evidence,field,localization,owner,capture);this.capture=capture;
+        }
+        @Override IntervalTrace diagnosticTrace() {return active;}
+        @Override double supportInternal(ProbabilisticProfile left,ProbabilisticProfile.Mode a,
+                ProbabilisticProfile right,ProbabilisticProfile.Mode b,int suppressedIndex,
+                LocalScalarProfileExtractor.SuppressedMode suppressed,CancellationProbe cancellation) {
+            RasterIntervalEvidence base=this;long q=base.queries,s=base.scalarQueries,u=base.samplingUnits,f=base.featureUnits;
+            boolean prepared=base.hasPreparedRegionIndexes();
+            active=new IntervalTrace(capture.budget.owner);
+            try {
+                double value=super.supportInternal(left,a,right,b,suppressedIndex,suppressed,cancellation);
+                capture.context(left,a,right,b,suppressed==null,active,value,
+                        new SourceContinuitySnapshot.QueryWork(base.queries-q,base.scalarQueries-s,base.samplingUnits-u,base.featureUnits-f),base.evidence,base.field,prepared);
+                return value;
+            } finally {active=null;}
         }
     }
 

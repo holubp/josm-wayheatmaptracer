@@ -7,7 +7,7 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.model.TraceBudgets;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.AttemptMemoryLedger;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.CancellationProbe;
 
-/** Physically integrated costs for one sealed original graph and attempt. */
+/** Physically integrated costs for one sealed original graph, confined to its attempt worker. */
 abstract class BExperimentalCostView {
     private final String model;
     private final SourceContinuitySnapshot.BoundReceipt source;
@@ -127,6 +127,8 @@ abstract class BExperimentalCostView {
     }
 
     final String model() { return model; }
+
+    final void chargePreparation(long work) { budget.charge(work); }
 
     final void requireAttemptOwner(AttemptMemoryLedger.Owner owner) {
         requireAlive();

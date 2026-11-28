@@ -244,7 +244,11 @@ public final class LocalScalarProfileExtractor {
         List<RawCoreReceipt> matchingReceipts() { return projection.rawCoreReceipts(); }
     }
 
-    private static final class DetailedCollector {
+    /** Optional observation of an existing exact receipt and its actual producer threshold. */
+    @FunctionalInterface
+    public interface FlankObserver { void observed(FlankReceipt receipt,double threshold); }
+
+    private static class DetailedCollector {
         private final AttemptMemoryLedger.Owner resultOwner;
         private final List<SuppressedMode> suppressed;
         private final List<RawPeak> rawPeaks;
@@ -277,6 +281,7 @@ public final class LocalScalarProfileExtractor {
         void flank(FlankReceipt value) {
             flankReceipts.add(value);
         }
+        void flank(FlankReceipt value,double threshold) {flank(value);}
 
         void rawCore(RawCoreReceipt value) {
             rawCoreReceipts.add(value);
@@ -291,6 +296,14 @@ public final class LocalScalarProfileExtractor {
             return allocated(resultOwner, immutableBytes,
                     () -> new DetailedResult(baseline, suppressed, rawPeaks, flankReceipts, rawCoreReceipts));
         }
+    }
+
+    /** Separate opt-in layout; historical collectors retain their original fields. */
+    private static final class ObservedDetailedCollector extends DetailedCollector {
+        private final FlankObserver observer;
+        ObservedDetailedCollector(AttemptMemoryLedger.Owner scratch,AttemptMemoryLedger.Owner result,
+                int capacity,FlankObserver observer) {super(scratch,result,capacity);this.observer=observer;}
+        @Override void flank(FlankReceipt value,double threshold) {super.flank(value);observer.observed(value,threshold);}
     }
 
     /** Extracts baseline and detailed evidence without changing the baseline decision. */
@@ -312,6 +325,14 @@ public final class LocalScalarProfileExtractor {
             EvidenceModelParameters.Localization parameters, AttemptMemoryLedger.Owner owner,
             CancellationProbe cancellation, LongConsumer charge) {
         return extractDetailedScoped(samples, sourcePitchMeters, parameters, owner, cancellation, charge, null);
+    }
+
+    /** Copies already-produced flank facts to a caller-owned observer; performs no extra extraction. */
+    public DetailedResult extractDetailed(List<Sample> samples,double sourcePitchMeters,
+            EvidenceModelParameters.Localization parameters,AttemptMemoryLedger.Owner owner,
+            CancellationProbe cancellation,LongConsumer charge,FlankObserver observer) {
+        if(observer==null)return extractDetailed(samples,sourcePitchMeters,parameters,owner,cancellation,charge);
+        return extractDetailedScoped(samples,sourcePitchMeters,parameters,owner,cancellation,charge,null,observer);
     }
 
     /**
@@ -343,6 +364,11 @@ public final class LocalScalarProfileExtractor {
     private DetailedResult extractDetailedScoped(List<Sample> samples, double sourcePitchMeters,
             EvidenceModelParameters.Localization parameters, AttemptMemoryLedger.Owner owner,
             CancellationProbe cancellation, LongConsumer charge, RawPeak contextTarget) {
+        return extractDetailedScoped(samples,sourcePitchMeters,parameters,owner,cancellation,charge,contextTarget,null);
+    }
+    private DetailedResult extractDetailedScoped(List<Sample> samples,double sourcePitchMeters,
+            EvidenceModelParameters.Localization parameters,AttemptMemoryLedger.Owner owner,
+            CancellationProbe cancellation,LongConsumer charge,RawPeak contextTarget,FlankObserver observer) {
         if (samples == null || samples.isEmpty() || !positive(sourcePitchMeters) || parameters == null
                 || cancellation == null || charge == null) {
             throw new IllegalArgumentException("Scalar profile extraction inputs are incomplete");
@@ -352,8 +378,11 @@ public final class LocalScalarProfileExtractor {
                 : detailedOwner.child("detailed-profile-diagnostics");
         try {
             cancellation.checkpoint();
-            DetailedCollector collector = allocated(detailScratch, AttemptMemoryLedger.objectBytes(48),
-                    () -> new DetailedCollector(detailScratch, detailedOwner, samples.size()));
+            DetailedCollector collector = observer==null
+                    ? allocated(detailScratch, AttemptMemoryLedger.objectBytes(48),
+                        () -> new DetailedCollector(detailScratch, detailedOwner, samples.size()))
+                    : allocated(detailScratch,AttemptMemoryLedger.objectBytes(56),
+                        () -> new ObservedDetailedCollector(detailScratch,detailedOwner,samples.size(),observer));
             Result baseline = extractInternal(samples, sourcePitchMeters, parameters,
                     detailedOwner, cancellation, charge, collector, contextTarget);
             DetailedResult result = collector.freeze(baseline);
@@ -597,7 +626,7 @@ public final class LocalScalarProfileExtractor {
                 && Double.isFinite(raw[rightOutward]);
         FlankReceipt receipt = allocated(detailed.resultOwner, AttemptMemoryLedger.objectBytes(18),
                 () -> new FlankReceipt(mode, leftBracket, rightBracket, leftValid, rightValid));
-        detailed.flank(receipt);
+        detailed.flank(receipt,threshold);
     }
 
     private static List<LocalPeak> localPeaks(double[] values, AttemptMemoryLedger.Owner owner,

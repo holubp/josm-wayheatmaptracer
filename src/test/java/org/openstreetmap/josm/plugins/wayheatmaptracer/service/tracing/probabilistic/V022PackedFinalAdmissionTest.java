@@ -20,11 +20,11 @@ class V022PackedFinalAdmissionTest {
                 new Pair(1, 0, 0, true), new Pair(0, 0, 7, true));
             var packed = PackedFinalAdmission.build(new int[] {1, 8, 2, 1}, input, budget,
                 new PackedFinalAdmission.Progress());
-            long before = budget.units;
+            long before = budget.consumed();
             List<Pair> actual = new ArrayList<>();
             packed.forEach((row, from, to) -> actual.add(new Pair(row, from, to, true)));
             assertEquals(List.of(input.get(3), input.get(2), input.get(1), input.get(0)), actual);
-            assertEquals(2 + 1 + 2 + 4, budget.units - before,
+            assertEquals(2 + 1 + 2 + 4, budget.consumed() - before,
                 "Entry/exit, one word, two row advances and four admitted edges");
             assertFalse(packed.allowed(1, 7, 0));
             var ordered = PackedFinalAdmission.build(new int[] {1, 8, 2, 1}, actual, budget,
@@ -93,7 +93,7 @@ class V022PackedFinalAdmissionTest {
             assertThrows(CancellationException.class, () -> PackedFinalAdmission.build(new int[] {2, 2},
                 List.of(), cancelled, new PackedFinalAdmission.Progress()));
             var budget = new SourceContinuitySnapshot.Budget(CancellationProbe.NONE, owner);
-            budget.units = SourceContinuitySnapshot.Budget.MAX_UNITS - 20;
+            for (long i = 0; i < SourceContinuitySnapshot.Budget.MAX_UNITS - 20; i++) budget.step();
             var progress = new PackedFinalAdmission.Progress();
             assertThrows(IllegalStateException.class, () -> PackedFinalAdmission.build(new int[] {2, 2},
                 List.of(), budget, progress));
