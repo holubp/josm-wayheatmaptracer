@@ -1,6 +1,7 @@
 package org.openstreetmap.josm.plugins.wayheatmaptracer.model;
 
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.PostprocessingValidationWork;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.ClosedWayGeometry;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -68,6 +69,19 @@ public record AlignmentEditPlan(
         if (selectedRange.lastIndex() >= selected.nodeKeys().size()) {
             throw new IllegalArgumentException("Selected occurrence range exceeds source way");
         }
+        if (ClosedWayOccurrences.canonical(selected.nodeKeys())) {
+            DetachedWay proposed = requireWay(after, selectedWayKey);
+            PrimitiveKey seam = selected.nodeKeys().get(0);
+            if (!ClosedWayOccurrences.canonical(proposed.nodeKeys()) || !seam.equals(proposed.nodeKeys().get(0))
+                || !Objects.equals(before.primitives().get(seam), after.primitives().get(seam))
+                || !Objects.equals(before.incomingReferrerWatches().get(seam), after.incomingReferrerWatches().get(seam))
+                || ClosedWayOccurrences.ownsClosingPair(selected.nodeKeys(), selectedRange)
+                    && !ClosedWayOccurrences.protectedPair(before, selected, selectedRange)
+                || !ClosedWayGeometry.preservesRing(ringGeometry(before, selected, metricFrame),
+                    ringGeometry(after, proposed, metricFrame))) {
+                throw new IllegalArgumentException("Edit plan changes the protected closure or winding of the selected way");
+            }
+        }
         validateIdentityNamespaces(before, after);
         validateProposedReferrerWatches(before, after);
         Set<PrimitiveKey> writeSet = writeSet(before, after);
@@ -95,6 +109,15 @@ public record AlignmentEditPlan(
             throw new IllegalArgumentException("Final preview must contain exactly every affected way geometry");
         }
         validatePreviewMatchesAfter(after, finalPreviewWays);
+    }
+
+    private static List<org.openstreetmap.josm.data.coor.EastNorth> ringGeometry(
+            NetworkSnapshot snapshot, DetachedWay way, LocalMetricFrame frame) {
+        return way.nodeKeys().stream().map(key -> {
+            PostprocessingValidationWork.visit();
+            MetricPoint point = frame.toMetric(requireNode(snapshot, key).coordinate());
+            return new org.openstreetmap.josm.data.coor.EastNorth(point.xMeters(), point.yMeters());
+        }).toList();
     }
 
     /** Returns all changed, created, and removed typed primitive identities. */
@@ -483,7 +506,7 @@ public record AlignmentEditPlan(
                 }
                 if (ranges == null || !sequenceChangesAuthorized(oldWay.nodeKeys(), normalized, ranges,
                     before.closure().protectedExistingNodeKeys(),
-                    before.closure().movableExistingNodeKeys(), permissions.junctionPolicy())) {
+                    before.closure().movableExistingNodeKeys(), permissions.junctionPolicy(), key.equals(selectedWay))) {
                     throw new IllegalArgumentException("Way node-list change exceeds editable occurrence ranges");
                 }
             }
@@ -492,8 +515,10 @@ public record AlignmentEditPlan(
 
     private static boolean sequenceChangesAuthorized(List<PrimitiveKey> before, List<PrimitiveKey> after,
         List<OccurrenceRange> ranges, Set<PrimitiveKey> protectedNodes,
-        Set<PrimitiveKey> movableNodes, JunctionPolicy junctionPolicy) {
-        if (new HashSet<>(before).size() != before.size() || new HashSet<>(after).size() != after.size()) {
+        Set<PrimitiveKey> movableNodes, JunctionPolicy junctionPolicy, boolean selectedWay) {
+        boolean closingPair = selectedWay && ClosedWayOccurrences.canonical(before)
+            && ClosedWayOccurrences.canonical(after) && before.get(0).equals(after.get(0));
+        if (!closingPair && (new HashSet<>(before).size() != before.size() || new HashSet<>(after).size() != after.size())) {
             return false;
         }
         boolean[] editable = new boolean[before.size()];
@@ -518,7 +543,8 @@ public record AlignmentEditPlan(
         int previousAfter = -1;
         for (int beforeIndex : fixedBeforeIndexes) {
             PostprocessingValidationWork.visit();
-            int afterIndex = after.indexOf(before.get(beforeIndex));
+            int afterIndex = closingPair && beforeIndex == before.size() - 1 ? after.size() - 1
+                : after.indexOf(before.get(beforeIndex));
             if (afterIndex <= previousAfter || !authorizedGap(before, editable, ranges,
                 previousBefore + 1, beforeIndex - 1, after.subList(previousAfter + 1, afterIndex),
                 before.subList(previousBefore + 1, beforeIndex), movableNodes, junctionPolicy)) {
@@ -704,6 +730,18 @@ public record AlignmentEditPlan(
         }
         DetachedWay beforeWay = requireWay(before, selectedWayKey);
         DetachedWay afterWay = requireWay(after, selectedWayKey);
+        if (nodeKey.equals(beforeWay.nodeKeys().get(0))
+            && ClosedWayOccurrences.protectedPair(before, beforeWay, selectedRange)
+            && ClosedWayOccurrences.canonical(afterWay.nodeKeys()) && nodeKey.equals(afterWay.nodeKeys().get(0))) {
+            Map<PrimitiveKey, List<DirectedNeighbors>> otherBefore = new LinkedHashMap<>(oldOccurrences);
+            Map<PrimitiveKey, List<DirectedNeighbors>> otherAfter = new LinkedHashMap<>(newOccurrences);
+            var oldSeam = otherBefore.remove(selectedWayKey);
+            var newSeam = otherAfter.remove(selectedWayKey);
+            return oldSeam != null && oldSeam.size() == 2 && newSeam != null && newSeam.size() == 2
+                && otherBefore.equals(otherAfter)
+                && occurrenceAuthorized(before.closure(), selectedWayKey, 1)
+                && occurrenceAuthorized(before.closure(), selectedWayKey, beforeWay.nodeKeys().size() - 2);
+        }
         int beforeOccurrence = uniqueOccurrence(beforeWay.nodeKeys(), nodeKey);
         int afterOccurrence = uniqueOccurrence(afterWay.nodeKeys(), nodeKey);
         if (beforeOccurrence < 0 || afterOccurrence < 0) {

@@ -1,5 +1,7 @@
 package org.openstreetmap.josm.plugins.wayheatmaptracer.service.snapshot;
 
+import org.openstreetmap.josm.plugins.wayheatmaptracer.model.ClosedWayOccurrences;
+
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -189,6 +191,7 @@ public final class SelectedWayIntervalPartitioner {
         }
 
         List<Integer> junctionOccurrences = new ArrayList<>();
+        boolean closingPair = ClosedWayOccurrences.protectedPair(authoritySnapshot, selected, selection);
         var intent = authoritySpecification.permissions().sharedNodeDisconnectionIntent();
         if (!intent.isEmpty() && (!intent.selectedWayKey().equals(selected.key())
                 || !intent.selectedRange().equals(selection))) {
@@ -200,6 +203,9 @@ public final class SelectedWayIntervalPartitioner {
                                 : authoritySpecification.disconnectionSource(), intent);
         for (int index = selection.firstIndex(); index <= selection.lastIndex(); index++) {
             PrimitiveKey node = selected.nodeKeys().get(index);
+            if (closingPair && (index == 0 || index == selection.lastIndex())) {
+                continue;
+            }
             if (!disconnections.containsKey(index)
                     && wayReferrers(authoritySnapshot, node).size() > 1) junctionOccurrences.add(index);
         }
@@ -209,6 +215,9 @@ public final class SelectedWayIntervalPartitioner {
         boolean repeatedSelected = false;
         for (PrimitiveKey node : selected.nodeKeys()) {
             if (selectedIdentities.contains(node) && !seenSelected.add(node)) {
+                if (closingPair && node.equals(selected.nodeKeys().get(0))) {
+                    continue;
+                }
                 repeatedSelected = true;
                 break;
             }

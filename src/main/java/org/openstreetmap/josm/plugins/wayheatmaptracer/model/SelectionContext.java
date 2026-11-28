@@ -30,4 +30,11 @@ public record SelectionContext(
     public boolean isFullWaySelection() {
         return startIndex == 0 && endIndex == way.getNodesCount() - 1;
     }
+
+    /** Identifies the captured closing pair without consulting the mutable way. */
+    public boolean hasClosingPair() {
+        int last = segmentNodes.size() - 1;
+        return startIndex == 0 && endIndex == last && last >= 3
+            && segmentNodes.get(0) == segmentNodes.get(last);
+    }
 }

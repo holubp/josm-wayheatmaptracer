@@ -52,12 +52,18 @@ public final class SelectionResolver {
 
         int start = 0;
         int end = way.getNodesCount() - 1;
+        if (end < 1) {
+            throw new IllegalStateException("Select a way with at least two nodes.");
+        }
         if (nodes.size() == 2) {
             List<Integer> indexes = new ArrayList<>();
             for (Node node : nodes) {
                 int index = way.getNodes().indexOf(node);
                 if (index < 0) {
                     throw new IllegalStateException("Selected nodes must belong to the selected way.");
+                }
+                if (way.isClosed() && node == way.firstNode()) {
+                    throw new IllegalStateException("The closing node occurs at both ends. To align the whole ring, select only the way. For an arc, select two nodes that each occur once.");
                 }
                 indexes.add(index);
             }
@@ -72,7 +78,7 @@ public final class SelectionResolver {
         List<Node> segmentNodes = new ArrayList<>(way.getNodes().subList(start, end + 1));
         SelectionIntegrity.requireNoRepeatedNodeOccurrences(way, start, end);
         Set<Node> fixedNodes = new LinkedHashSet<>();
-        if (!adjustJunctionNodes) {
+        if (!adjustJunctionNodes || start == 0 && end == way.getNodesCount() - 1 && way.isClosed()) {
             fixedNodes.add(segmentNodes.get(0));
             fixedNodes.add(segmentNodes.get(segmentNodes.size() - 1));
             PluginLog.debug("Fixed node %d because it is the segment start anchor.", segmentNodes.get(0).getUniqueId());

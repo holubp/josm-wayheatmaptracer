@@ -127,6 +127,75 @@ class SelectionResolverTest {
     }
 
     @Test
+    void closedWayWithTwoOrdinaryNodesSelectsTheNonWrappingArc() {
+        DataSet data = new DataSet();
+        Node seam = new Node(new LatLon(0.001, 0.0));
+        Node first = node(0.0);
+        Node second = node(0.001);
+        Node third = node(0.002);
+        List.of(seam, first, second, third).forEach(data::addPrimitive);
+        Way ring = way(seam, first, second, third, seam);
+        data.addPrimitive(ring);
+        data.setSelected(List.of(ring, third, first));
+
+        assertEquals(List.of(first, second, third), SelectionResolver.resolve(data).segmentNodes());
+    }
+
+    @Test
+    void selectingTheClosingNodeAsAnExplicitEndpointGivesArcSelectionGuidance() {
+        DataSet data = new DataSet();
+        Node seam = new Node(new LatLon(0.001, 0.0));
+        Node first = node(0.0);
+        Node second = node(0.001);
+        List.of(seam, first, second).forEach(data::addPrimitive);
+        Way ring = way(seam, first, second, seam);
+        data.addPrimitive(ring);
+        data.setSelected(List.of(ring, first, seam));
+
+        var failure = assertThrows(IllegalStateException.class, () -> SelectionResolver.resolve(data));
+        assertTrue(failure.getMessage().contains("select only the way"));
+    }
+
+    @Test
+    void fullRingRevalidationRejectsAnAppendedOccurrenceOutsideTheCapturedSelection() {
+        DataSet data = new DataSet();
+        Node seam = new Node(new LatLon(0.001, 0.0));
+        Node first = node(0.0);
+        Node second = node(0.001);
+        Node appended = node(0.003);
+        List.of(seam, first, second, appended).forEach(data::addPrimitive);
+        Way ring = way(seam, first, second, seam);
+        data.addPrimitive(ring);
+        data.setSelected(ring);
+        SelectionContext selection = new SelectionContext(ring, 0, 3, List.copyOf(ring.getNodes()), java.util.Set.of(seam));
+        List<EastNorth> captured = selection.segmentNodes().stream().map(Node::getEastNorth).toList();
+
+        ring.addNode(appended);
+
+        assertThrows(IllegalStateException.class,
+            () -> SelectionIntegrity.requirePreviewSourceUnchanged(data, selection, captured));
+    }
+
+    @Test
+    void degenerateOrRepeatedClosedWaysRemainUnavailable() {
+        DataSet data = new DataSet();
+        Node seam = node(0.0);
+        Node first = node(0.001);
+        Node colocated = node(0.001);
+        Node second = new Node(new LatLon(0.001, 0.002));
+        List.of(seam, first, colocated, second).forEach(data::addPrimitive);
+        Way ring = way(seam, first, seam);
+        data.addPrimitive(ring);
+        data.setSelected(ring);
+
+        assertThrows(IllegalStateException.class, () -> SelectionResolver.resolve(data));
+        ring.setNodes(List.of(seam, first, colocated, seam));
+        assertThrows(IllegalStateException.class, () -> SelectionResolver.resolve(data));
+        ring.setNodes(List.of(seam, first, second, first, seam));
+        assertThrows(IllegalStateException.class, () -> SelectionResolver.resolve(data));
+    }
+
+    @Test
     void occurrenceIndexMatchesRepeatedNodeSafetyByIdentity() {
         Node repeated = node(0.001);
         Node sameCoordinateDifferentIdentity = node(0.001);

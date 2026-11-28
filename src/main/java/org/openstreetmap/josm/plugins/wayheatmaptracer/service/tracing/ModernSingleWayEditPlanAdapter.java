@@ -1,5 +1,8 @@
 package org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing;
 
+import org.openstreetmap.josm.plugins.wayheatmaptracer.model.ClosedWayOccurrences;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.ClosedWayGeometry;
+
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.PostprocessingValidationWork;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.ParentBackedComposer;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.SmoothingModels;
@@ -114,7 +117,12 @@ public final class ModernSingleWayEditPlanAdapter {
             for(int occurrence=request.selectedRange().firstIndex();occurrence<=request.selectedRange().lastIndex();occurrence++) {
                 PostprocessingValidationWork.visit();var key=way.nodeKeys().get(occurrence);
                 ids.add(new FinalRoutePointId.ExistingWayNodeOccurrence(way.key(),key,occurrence));
-                if(positions.put(key.id(),all.get(occurrence))!=null)throw new IllegalArgumentException("No-change selection repeats a node occurrence");
+                if (positions.put(key.id(), all.get(occurrence)) != null
+                    && !(occurrence == request.selectedRange().lastIndex()
+                        && key.equals(way.nodeKeys().get(0))
+                        && ClosedWayOccurrences.protectedPair(network, way, request.selectedRange()))) {
+                    throw new IllegalArgumentException("No-change selection repeats a node occurrence");
+                }
             }
             selectedGeometry=List.copyOf(all.subList(request.selectedRange().firstIndex(),request.selectedRange().lastIndex()+1));
             pointIds=List.copyOf(ids);assignments=Map.copyOf(positions);finalPreviewWays=Map.of(way.key(),List.copyOf(all));this.validation=validation;
@@ -1355,7 +1363,10 @@ public final class ModernSingleWayEditPlanAdapter {
         DetachedPrimitive primitive = before.primitives().get(request.selectedWayKey());
         if (!(primitive instanceof DetachedWay selected)
                 || request.selectedRange().lastIndex() >= selected.nodeKeys().size()
-                || new HashSet<>(selected.nodeKeys()).size() != selected.nodeKeys().size()) {
+                || new HashSet<>(selected.nodeKeys()).size() != selected.nodeKeys().size()
+                    && !(ClosedWayOccurrences.canonical(selected.nodeKeys())
+                        && (!ClosedWayOccurrences.ownsClosingPair(selected.nodeKeys(), request.selectedRange())
+                            || ClosedWayOccurrences.protectedPair(before, selected, request.selectedRange())))) {
             throw new IllegalArgumentException("Selected way occurrence identity is incomplete or repeated");
         }
         if(parent!=null) {
@@ -1501,7 +1512,10 @@ public final class ModernSingleWayEditPlanAdapter {
         }
         result.addAll(selected.nodeKeys().subList(request.selectedRange().lastIndex() + 1,
             selected.nodeKeys().size()));
-        if (new HashSet<>(result).size() != result.size()) {
+        boolean sourceRing = ClosedWayOccurrences.canonical(selected.nodeKeys());
+        if (sourceRing ? !ClosedWayOccurrences.canonical(result)
+                || !selected.nodeKeys().get(0).equals(result.get(0))
+                : new HashSet<>(result).size() != result.size()) {
             throw new IllegalArgumentException(
                 "Final selected-way node occurrence identities are duplicated");
         }
@@ -2511,6 +2525,14 @@ public final class ModernSingleWayEditPlanAdapter {
             ContextContactPolicy policy, Map<Integer, PrimitiveKey> replacements,
             Map<ExternalPort, PrimitiveKey> proposedPorts) {
         DetachedWay beforeSelected = (DetachedWay) before.primitives().get(selectedWay);
+        DetachedWay proposedSelected = (DetachedWay) after.get(selectedWay);
+        boolean selectedRing = ClosedWayOccurrences.canonical(beforeSelected.nodeKeys());
+        if (selectedRing && (!ClosedWayOccurrences.canonical(proposedSelected.nodeKeys())
+            || !beforeSelected.nodeKeys().get(0).equals(proposedSelected.nodeKeys().get(0))
+            || !ClosedWayGeometry.preservesRing(ringGeometry(before.primitives(), beforeSelected, evidence),
+                ringGeometry(after, proposedSelected, evidence)))) {
+            return new FinalTopologyAssessment(List.of("final-topology:INVALID_CLOSED_WAY"), List.of());
+        }
         PrimitiveKey selectedFirst = replacements.getOrDefault(selectedRange.firstIndex(),
                 beforeSelected.nodeKeys().get(selectedRange.firstIndex()));
         PrimitiveKey selectedLast = replacements.getOrDefault(selectedRange.lastIndex(),
@@ -2524,7 +2546,7 @@ public final class ModernSingleWayEditPlanAdapter {
                     int selectedFirstIndex = way.key().equals(selectedWay)
                             ? way.nodeKeys().indexOf(selectedFirst) : -1;
                     int selectedLastIndex = way.key().equals(selectedWay)
-                            ? way.nodeKeys().indexOf(selectedLast) : -1;
+                            ? ClosedWayOccurrences.proposedLastIndex(beforeSelected, way, selectedRange, selectedLast) : -1;
                     for (int index = 1; index < way.nodeKeys().size(); index++) {
             PostprocessingValidationWork.visit();
                         PrimitiveKey firstKey = way.nodeKeys().get(index - 1);
@@ -2594,9 +2616,19 @@ public final class ModernSingleWayEditPlanAdapter {
         try (var pairIndex = sharedWork == null ? null : sharedWork.reserve("changed-topology-pair-index",
                 AttemptMemoryLedger.arrayBytes(segments.size() + 1L, Integer.BYTES))) {
             inspectFinalTopologyPairs(before,after,selectedWay,selectedRange,evidence,searchHalfWidthMeters,
-                    replacements,proposedPorts,policy,segments,findings,contacts,inherited,contactFrame,inheritedConnectorRuns);
+                    replacements,proposedPorts,policy,segments,findings,contacts,inherited,contactFrame,inheritedConnectorRuns,
+                    selectedRing ? proposedSelected.nodeKeys().size() - 2 : -1);
         }
         return new FinalTopologyAssessment(List.copyOf(findings), contacts);
+    }
+
+    private static List<org.openstreetmap.josm.data.coor.EastNorth> ringGeometry(
+            Map<PrimitiveKey, DetachedPrimitive> values, DetachedWay way, EvidenceSnapshot evidence) {
+        return way.nodeKeys().stream().map(key -> {
+            PostprocessingValidationWork.visit();
+            MetricPoint point = metric(values, key, evidence);
+            return new org.openstreetmap.josm.data.coor.EastNorth(point.xMeters(), point.yMeters());
+        }).toList();
     }
 
     private static int[] nextChangedSegmentIndexes(List<Segment> segments) {
@@ -2614,7 +2646,8 @@ public final class ModernSingleWayEditPlanAdapter {
             PrimitiveKey selectedWay,OccurrenceRange selectedRange,EvidenceSnapshot evidence,double searchHalfWidthMeters,
             Map<Integer,PrimitiveKey> replacements,Map<ExternalPort,PrimitiveKey> proposedPorts,ContextContactPolicy policy,
             List<Segment> segments,Set<String> findings,List<ContextContactAssessment> contacts,Set<PrimitiveKey> inherited,
-            CertifiedContextSegmentClipper.OriginalContactFrame contactFrame,Map<PrimitiveKey,int[]> inheritedConnectorRuns) {
+            CertifiedContextSegmentClipper.OriginalContactFrame contactFrame,Map<PrimitiveKey,int[]> inheritedConnectorRuns,
+            int closingSegment) {
         int[] nextChanged=nextChangedSegmentIndexes(segments);
         for (int firstIndex = 0; firstIndex < segments.size(); firstIndex++) {
             PostprocessingValidationWork.visit();
@@ -2627,7 +2660,9 @@ public final class ModernSingleWayEditPlanAdapter {
                 PostprocessingValidationWork.visit();
                 Segment second = segments.get(secondIndex);
                 boolean sameWay = first.wayKey().equals(second.wayKey());
-                boolean adjacent = sameWay && Math.abs(first.index() - second.index()) == 1;
+                boolean seamAdjacency = sameWay && first.wayKey().equals(selectedWay)
+                    && first.index() == 0 && second.index() == closingSegment;
+                boolean adjacent = seamAdjacency || sameWay && Math.abs(first.index() - second.index()) == 1;
                 if (adjacent) {
                     boolean selectedBoundary = first.wayKey().equals(selectedWay)
                             && first.insideSelectedRange() != second.insideSelectedRange();
@@ -2641,8 +2676,9 @@ public final class ModernSingleWayEditPlanAdapter {
                                     == TopologyDefect.COLLINEAR_OVERLAP) {
                         findings.add("final-topology:COLLINEAR_OVERLAP");
                     }
-                    if ((selectedBoundary || changedIncidentContinuation)
-                            && continuationReverses(first, second)) {
+                    if ((selectedBoundary || changedIncidentContinuation || seamAdjacency && changedSelectedContinuation)
+                            && (seamAdjacency ? CertifiedContextSegmentClipper.originalContinuationReverses(
+                                second.originalChord(), first.originalChord()) : continuationReverses(first, second))) {
                         findings.add("final-topology:CONTINUATION");
                     }
                     continue;

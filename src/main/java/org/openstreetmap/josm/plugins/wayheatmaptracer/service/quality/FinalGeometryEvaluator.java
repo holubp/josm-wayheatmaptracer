@@ -1,5 +1,7 @@
 package org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality;
 
+import org.openstreetmap.josm.plugins.wayheatmaptracer.model.ClosedWayOccurrences;
+
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.PostprocessingValidationWork;
 
 import java.util.ArrayList;
@@ -374,6 +376,16 @@ public final class FinalGeometryEvaluator {
         long intersectionsNanos = System.nanoTime() - intersectionsStarted;
         long backtracksStarted = System.nanoTime();
         inspectBacktracks(request.points(), findings);
+        if (hasFixedClosingPair(request)) {
+            int last = request.points().size() - 1;
+            MetricPoint seam = request.points().get(0);
+            MetricPoint incoming = subtract(seam, request.points().get(last - 1));
+            MetricPoint outgoing = subtract(request.points().get(1), seam);
+            if (hardBacktrackEdges(incoming.xMeters(), incoming.yMeters(), norm(incoming),
+                outgoing.xMeters(), outgoing.yMeters(), norm(outgoing))) {
+                findings.add(hard(FindingCode.ADJACENT_BACKTRACK, 0, last, 0));
+            }
+        }
         long backtracksNanos = System.nanoTime() - backtracksStarted;
         long excursionsStarted = System.nanoTime();
         inspectLocalExcursions(request, findings, sampling, cancellation, localWarningStats, deferCoreOrientation);
@@ -454,6 +466,7 @@ public final class FinalGeometryEvaluator {
 
     private static void inspectIntersections(Request request, List<Finding> findings) {
         List<MetricPoint> points = request.points();
+        boolean closingPair = hasFixedClosingPair(request);
         ZeroLengthAdjacency adjacency = new ZeroLengthAdjacency(points, request.pointIds());
         for (int first = 0; first < points.size() - 1; first++) {
             PostprocessingValidationWork.visit();
@@ -463,7 +476,8 @@ public final class FinalGeometryEvaluator {
                         points.get(second), points.get(second + 1));
                 if (kind == IntersectionKind.NONE
                         || (kind == IntersectionKind.TOUCH
-                                && adjacency.connects(first, second))) {
+                                && (adjacency.connects(first, second)
+                                    || closingPair && first == 0 && second == points.size() - 2))) {
                     continue;
                 }
                 FindingCode code = switch (kind) {
@@ -476,6 +490,14 @@ public final class FinalGeometryEvaluator {
                 findings.add(hard(code, first, second + 1, 0));
             }
         }
+    }
+
+    private static boolean hasFixedClosingPair(Request request) {
+        int last = request.points().size() - 1;
+        MetricPoint seam = request.points().get(0);
+        return seam.equals(request.protectedAssignments().get(0))
+            && seam.equals(request.protectedAssignments().get(last))
+            && ClosedWayOccurrences.routePair(request.pointIds(), request.points());
     }
 
     /** Prepares exact typed zero-length connector runs once for constant-time pair queries. */
@@ -1570,8 +1592,10 @@ public final class FinalGeometryEvaluator {
         if (!candidateTerminal || !incidentTerminal) {
             return false;
         }
-        Set<MetricPoint> candidateEnds = Set.of(candidate.get(0), candidate.get(candidate.size() - 1));
-        return candidateEnds.contains(incident.get(0)) || candidateEnds.contains(incident.get(incident.size() - 1));
+        MetricPoint first = candidate.get(0);
+        MetricPoint last = candidate.get(candidate.size() - 1);
+        return !first.equals(last) && (first.equals(incident.get(0)) || first.equals(incident.get(incident.size() - 1))
+            || last.equals(incident.get(0)) || last.equals(incident.get(incident.size() - 1)));
     }
 
     /** One ordered midpoint observation and its physical integration weight. */

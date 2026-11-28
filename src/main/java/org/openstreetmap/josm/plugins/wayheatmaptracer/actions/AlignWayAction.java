@@ -4392,7 +4392,7 @@ public class AlignWayAction extends JosmAction {
         SelectionIntegrity.requirePreviewSourceUnchanged(dataSet, selection, preview.sourcePolyline());
         requireCandidateAssignmentPlan(selection, preview, candidate, config);
         if (config.trackerMode() == TrackerMode.LEGACY_V02) {
-            LegacyFinalPreviewSafety.requireSafe(preview.sourcePolyline(), candidate.finalPreviewPoints(),
+            LegacyFinalPreviewSafety.requireSafe(selection, preview.sourcePolyline(), candidate.finalPreviewPoints(),
                 preview.previewPolyline());
         } else if (config.trackerMode() == TrackerMode.CORRIDOR_AWARE) {
             service.requireCurrentTopologySafe(candidate, selection);

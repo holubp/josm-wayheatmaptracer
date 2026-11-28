@@ -862,6 +862,9 @@ public final class LiveBPreviewService {
                         selection.segmentNodes().get(selection.segmentNodes().size() - 1));
             }
             for (Node boundary : candidates) {
+                if (selection.hasClosingPair() && boundary == selection.segmentNodes().get(0)) {
+                    continue;
+                }
                 boolean incompleteIncident = dataSet.getWays().stream()
                         .anyMatch(incident -> !incident.isDeleted()
                                 && incident.getUniqueId() != selectedWay.id()
@@ -986,7 +989,11 @@ public final class LiveBPreviewService {
                         != JunctionPolicy.LEGACY_BOUNDED_MOVE
                         && selectedIndex > 0
                         && selectedIndex < selection.segmentNodes().size() - 1;
-                if (!legacyFixed && !modernInterior) {
+                boolean closingNode = selection.hasClosingPair() && selectedIndex == 0;
+                if (selection.hasClosingPair() && selectedIndex == selection.segmentNodes().size() - 1) {
+                    continue;
+                }
+                if (!legacyFixed && !modernInterior && !closingNode) {
                     continue;
                 }
                 for (var referrer : selectedNode.getReferrers()) {
@@ -2413,11 +2420,18 @@ public final class LiveBPreviewService {
             throw new IllegalArgumentException("Modern alignment requires EPSG:3857");
         }
         Set<Long> identities = new LinkedHashSet<>();
-        for (Node node : selection.way().getNodes()) {
+        var nodes = selection.way().getNodes();
+        boolean canonicalRing = selection.way().isClosed();
+        if (canonicalRing) {
+            SelectionIntegrity.requireNoRepeatedNodeOccurrences(selection.way(), 0, nodes.size() - 1);
+        }
+        for (int index = 0; index < nodes.size() - (canonicalRing ? 1 : 0); index++) {
+            Node node = nodes.get(index);
             if (!identities.add(node.getUniqueId())) {
                 throw new IllegalArgumentException("Modern alignment rejects repeated node identities");
             }
         }
+        SelectionIntegrity.requireNoRepeatedNodeOccurrences(selection.way(), selection.startIndex(), selection.endIndex());
     }
 
     private static void requireManagedSupported(SelectionContext selection, AlignmentConfig config) {

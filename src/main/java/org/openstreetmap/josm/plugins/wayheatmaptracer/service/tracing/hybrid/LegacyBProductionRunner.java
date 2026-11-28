@@ -1,5 +1,7 @@
 package org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.hybrid;
 
+import org.openstreetmap.josm.plugins.wayheatmaptracer.model.ClosedWayOccurrences;
+
 import java.util.*;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -41,10 +43,12 @@ public final class LegacyBProductionRunner {
                 throw new IllegalArgumentException("Captured original source or projection is unavailable");
             }
             var seen = new HashSet<PrimitiveKey>();
+            boolean closingPair = ClosedWayOccurrences.protectedPair(network, way, request.selectedRange());
             for (int local = 0; local < originalMetric.size(); local++) {
                 int absolute = request.selectedRange().firstIndex() + local;
                 var key = way.nodeKeys().get(absolute);
-                if (!seen.add(key) || Collections.frequency(way.nodeKeys(), key) != 1
+                boolean seam = closingPair && (local == 0 || local == originalMetric.size() - 1);
+                if (!seam && (!seen.add(key) || Collections.frequency(way.nodeKeys(), key) != 1)
                         || !(network.primitives().get(key) instanceof DetachedNode node) || node.deleted()
                         || !originalMetric.get(local).equals(evidence.coordinateFrame().toMetric(node.coordinate()))
                         || occurrences.get(local).sourceIndex() != local) {
@@ -64,6 +68,11 @@ public final class LegacyBProductionRunner {
                     throw new IllegalArgumentException("Captured occurrence policy omitted original protection");
                 }
             }
+        }
+
+        boolean hasClosingPair() {
+            var way = (DetachedWay) network.primitives().get(request.selectedWayKey());
+            return ClosedWayOccurrences.protectedPair(network, way, request.selectedRange());
         }
     }
 
@@ -250,8 +259,16 @@ public final class LegacyBProductionRunner {
                     var finished = LegacyPreciseGeometry.finish(input.originalProjected(), projected, fixed,
                             input.simplify(), input.projectedTolerance());
                     var frozen = restoreFrozen(input, finished);
-                    finalProjected = new ArrayList<>(LegacyTopologyPlanner.constrain(input.originalProjected(), frozen, facts));
-                    var assignments = LegacyTopologyPlanner.preciseAssignments(input.originalProjected(), finalProjected, facts);
+                    boolean closingPair = input.hasClosingPair();
+                    if (closingPair && !org.openstreetmap.josm.plugins.wayheatmaptracer.service.ClosedWayGeometry
+                        .preservesRing(LegacyPreciseGeometry.asEastNorth(input.originalProjected()),
+                            LegacyPreciseGeometry.asEastNorth(frozen))) {
+                        throw new UnrepresentableAssignment();
+                    }
+                    finalProjected = new ArrayList<>(LegacyTopologyPlanner.constrain(input.originalProjected(), frozen,
+                        facts, closingPair));
+                    var assignments = LegacyTopologyPlanner.preciseAssignments(input.originalProjected(),
+                        finalProjected, facts, closingPair);
                     var mapping = exactMapping(input,assignments,finalProjected,
                             input.request().selectedRange().firstIndex(),cancellation);
                     var metric = metricPoints(input, finalProjected, assignments, mapping);

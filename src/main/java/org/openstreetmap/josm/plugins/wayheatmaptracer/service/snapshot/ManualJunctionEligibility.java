@@ -1,5 +1,7 @@
 package org.openstreetmap.josm.plugins.wayheatmaptracer.service.snapshot;
 
+import org.openstreetmap.josm.plugins.wayheatmaptracer.model.ClosedWayOccurrences;
+
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -80,7 +82,10 @@ public final class ManualJunctionEligibility {
             return decision(Reason.INCOMPLETE_CLOSURE, null, null, Set.of());
         }
         OccurrenceRange selectedRange = specification.selectedRange();
-        if (new HashSet<>(selected.nodeKeys()).size() != selected.nodeKeys().size()) {
+        boolean closingPair = ClosedWayOccurrences.protectedPair(snapshot, selected, selectedRange);
+        if (new HashSet<>(selected.nodeKeys()).size() != selected.nodeKeys().size()
+            && (!ClosedWayOccurrences.canonical(selected.nodeKeys())
+                || ClosedWayOccurrences.ownsClosingPair(selected.nodeKeys(), selectedRange) && !closingPair)) {
             return decision(Reason.REPEATED_OCCURRENCE, null, null, Set.of());
         }
         PrimitiveKey junction;
@@ -88,6 +93,7 @@ public final class ManualJunctionEligibility {
         if (targetOccurrenceIndex == null) {
             List<PrimitiveKey> shared = selected.nodeKeys().subList(selectedRange.firstIndex(),
                     selectedRange.lastIndex() + 1).stream()
+                    .filter(node -> !closingPair || !node.equals(selected.nodeKeys().get(0)))
                     .filter(node -> wayReferrers(snapshot, node).size() > 1).distinct().toList();
             if (shared.isEmpty()) {
                 return decision(Reason.NO_JUNCTION, null, null, Set.of());
@@ -105,6 +111,9 @@ public final class ManualJunctionEligibility {
             }
             selectedIndex = targetOccurrenceIndex;
             junction = selected.nodeKeys().get(selectedIndex);
+            if (closingPair && junction.equals(selected.nodeKeys().get(0))) {
+                return decision(Reason.SELECTED_INTERIOR, junction, null, Set.of(junction));
+            }
             if (wayReferrers(snapshot, junction).size() <= 1) {
                 return decision(Reason.NO_JUNCTION, junction, null, Set.of(junction));
             }

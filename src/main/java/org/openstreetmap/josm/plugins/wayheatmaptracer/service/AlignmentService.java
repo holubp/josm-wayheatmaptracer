@@ -2382,10 +2382,14 @@ public final class AlignmentService {
             // Freeze the existing Legacy reconstruction before assessment/export. Legacy
             // replacement intentionally does not carry Corridor A node assignments.
             return candidates.stream().map(candidate -> {
-                CenterlineCandidate frozen = candidate.withFinalPreviewPoints(
-                    optimize(selection, sourcePolyline, candidate, config, mapView));
+                List<EastNorth> preview = optimize(selection, sourcePolyline, candidate, config, mapView);
+                if (selection.hasClosingPair() && config.alignmentMode() == AlignmentMode.PRECISE_SHAPE
+                    && ClosedWayGeometry.preservesRing(sourcePolyline, preview)) {
+                    preview = PreviewNodeAssignmentPlanner.constrainPreciseTopology(selection, sourcePolyline, preview);
+                }
+                CenterlineCandidate frozen = candidate.withFinalPreviewPoints(preview);
                 List<String> warnings = new ArrayList<>(frozen.safetyWarnings());
-                warnings.addAll(LegacyFinalPreviewSafety.warnings(sourcePolyline, frozen.finalPreviewPoints()));
+                warnings.addAll(LegacyFinalPreviewSafety.warnings(selection, sourcePolyline, frozen.finalPreviewPoints()));
                 return frozen.withSafetyWarnings(warnings);
             }).toList();
         }
@@ -2434,7 +2438,7 @@ public final class AlignmentService {
         List<EastNorth> preview,
         AlignmentMode mode
     ) {
-        return PreviewNodeAssignmentPlanner.targetMap(mode == AlignmentMode.PRECISE_SHAPE
+        return PreviewNodeAssignmentPlanner.targetMap(selection, mode == AlignmentMode.PRECISE_SHAPE
             ? PreviewNodeAssignmentPlanner.preciseAssignments(selection, sourcePolyline, preview)
             : PreviewNodeAssignmentPlanner.moveExistingAssignments(selection, sourcePolyline, preview));
     }
@@ -2890,7 +2894,10 @@ public final class AlignmentService {
         if (config.alignmentMode() == AlignmentMode.PRECISE_SHAPE
             && legacySimplificationAllowed && config.simplifyEnabled()
             && !config.adjustJunctionNodes()) {
-            preview = simplifyPrecisePreview(selection, sourcePolyline, preview, config.simplifyTolerancePx());
+            List<EastNorth> reduced = simplifyPrecisePreview(selection, sourcePolyline, preview, config.simplifyTolerancePx());
+            if (!selection.hasClosingPair() || ClosedWayGeometry.preservesRing(sourcePolyline, reduced)) {
+                preview = reduced;
+            }
         }
         preview = guardFixedAnchorTurns(selection, sourcePolyline, preview, config.alignmentMode());
         return cleanPreviewTopology(selection, sourcePolyline, preview, config.alignmentMode());

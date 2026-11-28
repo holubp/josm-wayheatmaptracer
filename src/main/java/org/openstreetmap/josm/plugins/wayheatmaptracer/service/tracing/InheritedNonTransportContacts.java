@@ -1,5 +1,7 @@
 package org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing;
 
+import org.openstreetmap.josm.plugins.wayheatmaptracer.model.ClosedWayOccurrences;
+
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -194,7 +196,8 @@ public final class InheritedNonTransportContacts {
         DetachedWay source = (DetachedWay) before.primitives().get(selected);
         DetachedWay proposed = (DetachedWay) after.get(selected);
         int first = proposed.nodeKeys().indexOf(source.nodeKeys().get(sourceRange.firstIndex()));
-        int last = proposed.nodeKeys().indexOf(source.nodeKeys().get(sourceRange.lastIndex()));
+        int last = ClosedWayOccurrences.proposedLastIndex(source, proposed, sourceRange,
+                source.nodeKeys().get(sourceRange.lastIndex()));
         if (first < 0 || last <= first) return Set.of();
         work.retain(Math.addExact(4096L,Math.multiplyExact(80L,before.primitives().size())));
         Set<PrimitiveKey> accepted = new LinkedHashSet<>();

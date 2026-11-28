@@ -6,6 +6,8 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import org.openstreetmap.josm.data.coor.EastNorth;
+import org.openstreetmap.josm.data.osm.Node;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.model.SelectionContext;
 
 /**
  * Checks immutable Legacy final previews without imposing Corridor A assignment or context policies.
@@ -23,14 +25,43 @@ public final class LegacyFinalPreviewSafety {
      * @return immutable blocking warnings; empty only when all contacts are absent or certified inherited
      */
     public static List<String> warnings(List<EastNorth> source, List<EastNorth> preview) {
+        return warnings(source, preview, available(source) && closed(source));
+    }
+
+    /** Checks an edited arc against its unchanged complement, or validates the complete ring. */
+    public static List<String> warnings(SelectionContext selection, List<EastNorth> source,
+            List<EastNorth> preview) {
+        if (selection.hasClosingPair()) {
+            return warnings(source, preview, true);
+        }
+        if (selection.way().isClosed() && available(source) && available(preview)) {
+            List<EastNorth> current = selection.way().getNodes().stream().map(Node::getEastNorth).toList();
+            List<EastNorth> before = current.subList(0, selection.startIndex());
+            List<EastNorth> after = current.subList(selection.endIndex() + 1, current.size());
+            return warnings(assembleArc(before, source, after), assembleArc(before, preview, after), true);
+        }
+        return warnings(source, preview, false);
+    }
+
+    private static List<EastNorth> assembleArc(List<EastNorth> before, List<EastNorth> arc, List<EastNorth> after) {
+        List<EastNorth> result = new ArrayList<>(before.size() + arc.size() + after.size());
+        result.addAll(before);
+        result.addAll(arc);
+        result.addAll(after);
+        return result;
+    }
+
+    private static List<String> warnings(List<EastNorth> source, List<EastNorth> preview, boolean originalClosed) {
         if (!available(source) || !available(preview)) {
             return List.of("Legacy final-preview contact evidence unavailable");
         }
+        if (originalClosed && !ClosedWayGeometry.preservesRing(source, preview)) {
+            return List.of("The final preview must retain the exact closure, nonzero edges and winding of the selected ring");
+        }
         List<Segment> original = segments(source);
         List<Segment> proposed = segments(preview);
-        boolean originalClosed = closed(source);
         boolean hasInheritedContact = hasContact(original, originalClosed);
-        boolean closureOwned = originalClosed && closed(preview);
+        boolean closureOwned = originalClosed;
         int[] ownership = new int[proposed.size()];
         for (int index = 0; index < proposed.size(); index++) {
             ownership[index] = uniqueOriginalSegment(proposed.get(index), original);
@@ -63,10 +94,16 @@ public final class LegacyFinalPreviewSafety {
      * @throws IllegalStateException when final geometry differs, is unavailable, or contains an uncertified contact
      */
     public static void requireSafe(List<EastNorth> source, List<EastNorth> stored, List<EastNorth> applied) {
+        requireSafe(null, source, stored, applied);
+    }
+
+    /** Revalidates the exact selected-way geometry, including the complementary arc if applicable. */
+    public static void requireSafe(SelectionContext selection, List<EastNorth> source,
+            List<EastNorth> stored, List<EastNorth> applied) {
         if (!available(stored) || !available(applied) || !samePolyline(stored, applied)) {
             throw new IllegalStateException("The displayed Legacy preview differs from its stored final geometry. Run the slide again.");
         }
-        List<String> warnings = warnings(source, stored);
+        List<String> warnings = selection == null ? warnings(source, stored) : warnings(selection, source, stored);
         if (!warnings.isEmpty()) {
             throw new IllegalStateException(String.join("; ", warnings));
         }

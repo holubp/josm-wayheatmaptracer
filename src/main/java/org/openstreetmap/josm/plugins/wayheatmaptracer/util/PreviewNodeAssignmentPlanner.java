@@ -37,7 +37,8 @@ public final class PreviewNodeAssignmentPlanner {
         requireCompatibleSource(selection, sourcePolyline);
         requirePolyline(previewPolyline, "Preview");
         return LegacyTopologyPlanner.preciseAssignments(LegacyPreciseGeometry.fromEastNorth(sourcePolyline),
-            LegacyPreciseGeometry.fromEastNorth(previewPolyline), preciseOccurrences(selection)).stream()
+            LegacyPreciseGeometry.fromEastNorth(previewPolyline), preciseOccurrences(selection),
+            selection.hasClosingPair()).stream()
             .map(assignment -> new NodeAssignment(selection.segmentNodes().get(assignment.sourceIndex()),
                 sourcePolyline.get(assignment.sourceIndex()), assignment.fixed()
                     ? sourcePolyline.get(assignment.sourceIndex())
@@ -63,7 +64,8 @@ public final class PreviewNodeAssignmentPlanner {
         requirePolyline(previewPolyline, "Preview");
         return LegacyPreciseGeometry.asEastNorth(LegacyTopologyPlanner.constrain(
             LegacyPreciseGeometry.fromEastNorth(sourcePolyline),
-            LegacyPreciseGeometry.fromEastNorth(previewPolyline), preciseOccurrences(selection)));
+            LegacyPreciseGeometry.fromEastNorth(previewPolyline), preciseOccurrences(selection),
+            selection.hasClosingPair()));
     }
 
     private static List<LegacyTopologyPlanner.Occurrence> preciseOccurrences(SelectionContext selection) {
@@ -101,6 +103,15 @@ public final class PreviewNodeAssignmentPlanner {
             Node node = selection.segmentNodes().get(index);
             double sourceFraction = sourceFractions.get(index);
             boolean fixed = selection.fixedNodes().contains(node);
+            if (selection.hasClosingPair() && (index == 0 || index == selection.segmentNodes().size() - 1)) {
+                EastNorth seam = sourcePolyline.get(index);
+                EastNorth endpoint = previewPolyline.get(index == 0 ? 0 : previewPolyline.size() - 1);
+                if (!fixed || !seam.equals(endpoint)) {
+                    throw new IllegalStateException("The final preview is missing its fixed closing pair");
+                }
+                assignments.add(new NodeAssignment(node, seam, seam, sourceFraction, sourceFraction, true));
+                continue;
+            }
             ProjectionOnPolyline projection = previewPolyline.size() == selection.segmentNodes().size()
                 ? new ProjectionOnPolyline(previewPolyline.get(index), previewFractions.get(index), 0.0)
                 : PolylineMath.closestPointNearFraction(previewPolyline, previewFractions,
@@ -120,11 +131,26 @@ public final class PreviewNodeAssignmentPlanner {
      * @return immutable node-id to target-coordinate map
      */
     public static Map<Long, EastNorth> targetMap(List<NodeAssignment> assignments) {
+        return targetMap(null, assignments);
+    }
+
+    /** Coalesces the two proved fixed boundary occurrences into their one primitive target. */
+    public static Map<Long, EastNorth> targetMap(SelectionContext selection, List<NodeAssignment> assignments) {
         Map<Long, EastNorth> result = new LinkedHashMap<>();
-        for (NodeAssignment assignment : assignments) {
-            EastNorth previous = result.put(assignment.node().getUniqueId(), assignment.target());
+        for (int index = 0; index < assignments.size(); index++) {
+            NodeAssignment assignment = assignments.get(index);
+            EastNorth previous = result.putIfAbsent(assignment.node().getUniqueId(), assignment.target());
             if (previous != null) {
-                throw new IllegalStateException("Selected node occurs more than once in the assignment plan");
+                NodeAssignment opening = assignments.get(0);
+                if (selection == null || !selection.hasClosingPair() || index != assignments.size() - 1
+                    || assignment.node() != selection.segmentNodes().get(0) || opening.node() != assignment.node()
+                    || !opening.fixed() || !assignment.fixed() || !selection.fixedNodes().contains(assignment.node())
+                    || opening.sourceFraction() != 0.0 || opening.previewFraction() != 0.0
+                    || assignment.sourceFraction() != 1.0 || assignment.previewFraction() != 1.0
+                    || !opening.source().equals(opening.target()) || !assignment.source().equals(assignment.target())
+                    || !opening.source().equals(assignment.source())) {
+                    throw new IllegalStateException("Selected node occurs more than once in the assignment plan");
+                }
             }
         }
         return Map.copyOf(result);

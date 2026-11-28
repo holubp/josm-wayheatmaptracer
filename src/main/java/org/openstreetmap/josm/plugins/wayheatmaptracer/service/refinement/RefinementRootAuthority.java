@@ -1,5 +1,7 @@
 package org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement;
 
+import org.openstreetmap.josm.plugins.wayheatmaptracer.model.ClosedWayOccurrences;
+
 import java.util.*;
 import java.lang.reflect.RecordComponent;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.*;
@@ -139,9 +141,10 @@ public final class RefinementRootAuthority {
             throw new IllegalArgumentException("Root authority differs from its factual capture");
         var counts=new java.util.HashMap<PrimitiveKey,Integer>();
         way.nodeKeys().forEach(key->counts.merge(key,1,Integer::sum));
+        boolean closingPair = ClosedWayOccurrences.protectedPair(network, way, request.selectedRange());
         for (int i=request.selectedRange().firstIndex();i<=request.selectedRange().lastIndex();i++) {
             var key=way.nodeKeys().get(i);
-            if (counts.get(key)!=1
+            if (counts.get(key)!=1 && !(closingPair && key.equals(way.nodeKeys().get(0)))
                     || !(network.primitives().get(key) instanceof DetachedNode node) || node.deleted())
                 throw new IllegalArgumentException("Original occurrence geometry is incomplete or repeated");
             var closure=network.closure();
@@ -320,8 +323,10 @@ public final class RefinementRootAuthority {
             var ranges=captured.fixedIslands().stream().map(SelectedWayIntervalPartitioner.FixedIsland::range)
                 .sorted(Comparator.comparingInt(OccurrenceRange::firstIndex)).toList();
             var copied=SharedNodeDisconnectionPlanner.forRequest(request,network).replacements().keySet();
+            boolean closingPair = ClosedWayOccurrences.protectedPair(network, way, request.selectedRange());
             for(int i=request.selectedRange().firstIndex();i<=request.selectedRange().lastIndex();i++) {
                 final int occurrence=i;var key=way.nodeKeys().get(i);
+                if (closingPair && (i == 0 || i == request.selectedRange().lastIndex())) continue;
                 boolean shared=network.incomingReferrerWatches().getOrDefault(key,Set.of()).stream()
                     .anyMatch(ref->ref.type()==PrimitiveKey.Type.WAY&&!ref.equals(way.key())
                         &&(!(network.primitives().get(ref) instanceof DetachedWay other)||!other.deleted()));

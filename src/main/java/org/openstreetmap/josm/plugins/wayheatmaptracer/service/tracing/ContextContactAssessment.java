@@ -1,5 +1,7 @@
 package org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing;
 
+import org.openstreetmap.josm.plugins.wayheatmaptracer.model.ClosedWayOccurrences;
+
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.PostprocessingValidationWork;
 
 import java.util.ArrayList;
@@ -61,7 +63,7 @@ public record ContextContactAssessment(PrimitiveKey selectedWayKey, PrimitiveKey
         DetachedWay context = (DetachedWay) after.get(contextKey);
         int first = selected.nodeKeys().indexOf(replacements.getOrDefault(range.firstIndex(),
                 source.nodeKeys().get(range.firstIndex())));
-        int last = selected.nodeKeys().indexOf(replacements.getOrDefault(range.lastIndex(),
+        int last = ClosedWayOccurrences.proposedLastIndex(source, selected, range, replacements.getOrDefault(range.lastIndex(),
                 source.nodeKeys().get(range.lastIndex())));
         int routeIndex = Math.max(0, selectedIndex - Math.max(0, first));
         List<MetricPoint> location = List.of();

@@ -1,5 +1,7 @@
 package org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement;
 
+import org.openstreetmap.josm.plugins.wayheatmaptracer.model.ClosedWayOccurrences;
+
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -76,7 +78,10 @@ public final class ImageSupportedLocalCleanup {
             }
             boolean assignmentsMatch = originalAssignments.keySet()
                     .equals(new LinkedHashSet<>(occurrenceIds));
-            boolean occurrenceOrderValid = validExistingOccurrenceOrder(occurrenceIds);
+            boolean closingPair = protectedIndices.contains(0) && protectedIndices.contains(points.size() - 1)
+                && retainedIndices.contains(0) && retainedIndices.contains(points.size() - 1)
+                && ClosedWayOccurrences.routePair(occurrenceIds, points);
+            boolean occurrenceOrderValid = validExistingOccurrenceOrder(occurrenceIds, closingPair);
             for (int index = 0; assignmentsMatch && index < points.size(); index++) {
                 assignmentsMatch = points.get(index).equals(
                         originalAssignments.get(occurrenceIds.get(index)));
@@ -90,11 +95,13 @@ public final class ImageSupportedLocalCleanup {
             }
         }
 
-        private static boolean validExistingOccurrenceOrder(List<FinalRoutePointId> identities) {
+        private static boolean validExistingOccurrenceOrder(List<FinalRoutePointId> identities, boolean closingPair) {
             Map<PrimitiveKey, Integer> lastOccurrence = new LinkedHashMap<>();
             Map<PrimitiveKey, Set<Integer>> occupiedIndexes = new LinkedHashMap<>();
             Map<PrimitiveKey, Set<PrimitiveKey>> nodesByWay = new LinkedHashMap<>();
-            for (FinalRoutePointId identity : identities) {
+            int limit = identities.size() - (closingPair ? 1 : 0);
+            for (int slot = 0; slot < limit; slot++) {
+                FinalRoutePointId identity = identities.get(slot);
                 if (!(identity instanceof ExistingWayNodeOccurrence existing)) {
                     continue;
                 }

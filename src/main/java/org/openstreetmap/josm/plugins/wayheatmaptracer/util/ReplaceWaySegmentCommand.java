@@ -21,6 +21,8 @@ import org.openstreetmap.josm.data.osm.Way;
 import org.openstreetmap.josm.data.projection.ProjectionRegistry;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.SelectionContext;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.PolylineMath;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.LegacyFinalPreviewSafety;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.SelectionIntegrity;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.MonotonicOccurrenceMatcher;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.CancellationProbe;
 import org.openstreetmap.josm.tools.ImageProvider;
@@ -35,6 +37,7 @@ public final class ReplaceWaySegmentCommand extends Command {
     private final Way way;
     private final SelectionContext selection;
     private final List<EastNorth> previewPolyline;
+    private final List<EastNorth> originalRingArc;
     private final Map<Long, EastNorth> proposedNodePositions;
     private final String description;
 
@@ -80,6 +83,7 @@ public final class ReplaceWaySegmentCommand extends Command {
         this.way = way;
         this.selection = selection;
         this.previewPolyline = List.copyOf(previewPolyline);
+        this.originalRingArc = way.isClosed() ? toEastNorth(selection.segmentNodes()) : null;
         this.proposedNodePositions = proposedNodePositions == null || proposedNodePositions.isEmpty()
             ? null : Map.copyOf(proposedNodePositions);
         this.description = description;
@@ -88,6 +92,9 @@ public final class ReplaceWaySegmentCommand extends Command {
     @Override
     public boolean executeCommand() {
         if (originalWayNodes == null) {
+            if (originalRingArc != null) {
+                SelectionIntegrity.requirePreviewSourceUnchanged(getAffectedDataSet(), selection, originalRingArc);
+            }
             originalWayNodes = new ArrayList<>(way.getNodes());
         }
         if (replacementNodes == null) {
@@ -131,17 +138,24 @@ public final class ReplaceWaySegmentCommand extends Command {
     }
 
     private List<Node> buildReplacementNodes() {
+        validateSelectedSegmentSnapshot(selection);
         List<Node> before = new ArrayList<>(originalWayNodes.subList(0, selection.startIndex()));
         List<Node> after = new ArrayList<>(originalWayNodes.subList(selection.endIndex() + 1, originalWayNodes.size()));
         List<Node> segmentReplacement = new ArrayList<>();
         List<Node> orderedFixedNodes = orderedFixedNodes();
         List<EastNorth> sourcePolyline = toEastNorth(selection.segmentNodes());
+        if (originalRingArc != null) {
+            LegacyFinalPreviewSafety.requireSafe(selection, sourcePolyline, previewPolyline, previewPolyline);
+        }
         List<Double> sourceFractions = PolylineMath.fractionsForSegment(sourcePolyline);
         List<Double> previewFractions = PolylineMath.fractionsForSegment(previewPolyline);
         List<PreviewNodeAssignmentPlanner.NodeAssignment> plannedAssignments =
             PreviewNodeAssignmentPlanner.preciseAssignments(selection, sourcePolyline, previewPolyline);
         if (proposedNodePositions != null) {
             validateProposedNodePositions(selection, sourcePolyline, previewPolyline, proposedNodePositions);
+        }
+        if (selection.hasClosingPair()) {
+            return buildClosedReplacement(plannedAssignments, sourceFractions, previewFractions);
         }
         for (PreviewNodeAssignmentPlanner.NodeAssignment assignment : plannedAssignments) {
             PluginLog.verbose(
@@ -243,6 +257,70 @@ public final class ReplaceWaySegmentCommand extends Command {
         return nodes;
     }
 
+    private List<Node> buildClosedReplacement(List<PreviewNodeAssignmentPlanner.NodeAssignment> assignments,
+        List<Double> sourceFractions, List<Double> previewFractions) {
+        Map<Integer, Node> protectedSlots = new java.util.LinkedHashMap<>();
+        List<AnchorBoundary> boundaries = new ArrayList<>();
+        int previousSlot = -1;
+        for (var assignment : assignments) {
+            int slot;
+            if (assignment.sourceFraction() == 0.0) {
+                slot = 0;
+            } else if (assignment.sourceFraction() == 1.0) {
+                slot = previewPolyline.size() - 1;
+            } else {
+                slot = previousSlot + 1;
+                while (slot < previewPolyline.size() - 1
+                    && previewPolyline.get(slot).distance(assignment.target()) > PROVIDED_TARGET_EPSILON) {
+                    slot++;
+                }
+            }
+            if (slot <= previousSlot || previewPolyline.get(slot).distance(assignment.target()) > PROVIDED_TARGET_EPSILON) {
+                throw new IllegalStateException("A protected ring occurrence is missing from the reviewed preview");
+            }
+            protectedSlots.put(slot, assignment.node());
+            boundaries.add(new AnchorBoundary(assignment.sourceFraction(), previewFractions.get(slot), assignment.node()));
+            previousSlot = slot;
+        }
+        List<Node> mutableNodes = new ArrayList<>();
+        List<Double> mutableFractions = new ArrayList<>();
+        Set<Node> protectedNodes = new HashSet<>(protectedSlots.values());
+        for (int index = 0; index < selection.segmentNodes().size(); index++) {
+            Node node = selection.segmentNodes().get(index);
+            if (!protectedNodes.contains(node)) {
+                mutableNodes.add(node);
+                mutableFractions.add(sourceFractions.get(index));
+            }
+        }
+        List<Integer> availableSlots = new ArrayList<>();
+        for (int index = 0; index < previewPolyline.size(); index++) {
+            if (!protectedSlots.containsKey(index)) {
+                availableSlots.add(index);
+            }
+        }
+        Map<Integer, Node> reusable = matchMutableNodes(mutableNodes, mutableFractions, previewFractions,
+            availableSlots, boundaries);
+        List<Node> replacement = new ArrayList<>(previewPolyline.size());
+        for (int index = 0; index < previewPolyline.size(); index++) {
+            Node node = protectedSlots.get(index);
+            if (node == null) {
+                node = reusable.get(index);
+            }
+            EastNorth point = previewPolyline.get(index);
+            if (node == null) {
+                node = new Node(ProjectionRegistry.getProjection().eastNorth2latlon(point));
+                createdNodes.add(node);
+            }
+            appendNode(replacement, node, point);
+        }
+        for (Node node : mutableNodes) {
+            if (!reusable.containsValue(node)) {
+                removedExistingNodes.add(node);
+            }
+        }
+        return replacement;
+    }
+
     private Map<Integer, Node> assignMutableNodes(
         List<Node> nodes,
         List<Double> sourceFractions,
@@ -264,6 +342,11 @@ public final class ReplaceWaySegmentCommand extends Command {
                 slots.add(previewIndex);
             }
         }
+        return matchMutableNodes(nodes, sourceFractions, previewFractions, slots, anchorBoundaries);
+    }
+
+    private Map<Integer, Node> matchMutableNodes(List<Node> nodes, List<Double> sourceFractions,
+        List<Double> previewFractions, List<Integer> slots, List<AnchorBoundary> anchorBoundaries) {
         var matches = MonotonicOccurrenceMatcher.match(sourceFractions,
                 slots.stream().map(previewFractions::get).toList(),
                 sourceFractions.stream().map(fraction -> anchorInterval(fraction, anchorBoundaries, true)).toList(),
@@ -406,14 +489,15 @@ public final class ReplaceWaySegmentCommand extends Command {
         }
         List<PreviewNodeAssignmentPlanner.NodeAssignment> assignments =
             PreviewNodeAssignmentPlanner.preciseAssignments(selection, sourcePolyline, previewPolyline);
-        validateProposedNodePositions(proposedNodePositions, assignments);
+        validateProposedNodePositions(selection, proposedNodePositions, assignments);
     }
 
     private static void validateProposedNodePositions(
+        SelectionContext selection,
         Map<Long, EastNorth> proposedNodePositions,
         List<PreviewNodeAssignmentPlanner.NodeAssignment> assignments
     ) {
-        Map<Long, EastNorth> expected = PreviewNodeAssignmentPlanner.targetMap(assignments);
+        Map<Long, EastNorth> expected = PreviewNodeAssignmentPlanner.targetMap(selection, assignments);
         if (!proposedNodePositions.keySet().equals(expected.keySet())) {
             throw new IllegalStateException("Candidate existing-node assignments do not match the selected topology");
         }
@@ -436,10 +520,14 @@ public final class ReplaceWaySegmentCommand extends Command {
             || selection.segmentNodes().size() != selection.endIndex() - selection.startIndex() + 1) {
             throw new IllegalStateException("Selected way segment is stale or malformed");
         }
-        Set<Node> seen = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+        if (selection.hasClosingPair() && (!selection.isFullWaySelection()
+            || !selection.fixedNodes().contains(selection.segmentNodes().get(0)))) {
+            throw new IllegalStateException("The fixed closing pair no longer matches the selected way");
+        }
+        SelectionIntegrity.requireNoRepeatedNodeOccurrences(selection.way(), selection.startIndex(), selection.endIndex());
         for (int index = 0; index < selection.segmentNodes().size(); index++) {
             Node selected = selection.segmentNodes().get(index);
-            if (selected == null || !seen.add(selected)
+            if (selected == null || selected.getDataSet() != selection.way().getDataSet()
                 || selection.way().getNode(selection.startIndex() + index) != selected) {
                 throw new IllegalStateException("Selected way segment no longer matches the candidate source");
             }
@@ -463,7 +551,7 @@ public final class ReplaceWaySegmentCommand extends Command {
         }
     }
 
-    private List<EastNorth> toEastNorth(List<Node> nodes) {
+    private static List<EastNorth> toEastNorth(List<Node> nodes) {
         List<EastNorth> result = new ArrayList<>(nodes.size());
         for (Node node : nodes) {
             result.add(node.getEastNorth(ProjectionRegistry.getProjection()));

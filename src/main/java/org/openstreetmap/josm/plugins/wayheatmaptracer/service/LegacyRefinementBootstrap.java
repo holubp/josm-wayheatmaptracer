@@ -479,6 +479,8 @@ public final class LegacyRefinementBootstrap {
         }
         // Original precise replacement retains protected/shared identities at their actual candidate-owned targets.
         var way=(DetachedWay)network.primitives().get(selectedWay);
+        boolean closingPair = org.openstreetmap.josm.plugins.wayheatmaptracer.model.ClosedWayOccurrences
+                .protectedPair(network, way, range);
         int previous=-1;
         for(int i=0;i<range.size();i++) {
             var key=way.nodeKeys().get(range.firstIndex()+i);
@@ -487,7 +489,12 @@ public final class LegacyRefinementBootstrap {
             MetricPoint expected=sourceMetric.get(i);
             if(target!=null){var ll=org.openstreetmap.josm.data.projection.Projections.getProjectionByCode(projectionCode).eastNorth2latlon(target);expected=frame.toMetric(new GeographicPoint(ll.lat(),ll.lon()));}
             int best=-1;double distance=Double.POSITIVE_INFINITY;
-            for(int j=previous+1;j<points.size();j++){double d=points.get(j).distanceTo(expected);if(d<distance){distance=d;best=j;}}
+            if (closingPair && (i == 0 || i == range.size() - 1)) {
+                best = i == 0 ? 0 : points.size() - 1;
+                distance = points.get(best).distanceTo(expected);
+            } else {
+                for(int j=previous+1;j<points.size();j++){double d=points.get(j).distanceTo(expected);if(d<distance){distance=d;best=j;}}
+            }
             if(best<0||distance>1e-6)throw new IllegalStateException("Original protected occurrence lacks exact final-preview correspondence");
             arcs.add(new ParentArc(range.firstIndex()+i,Math.min(best,points.size()-2),best==points.size()-1?1:0));previous=best;
         }

@@ -1,5 +1,7 @@
 package org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing;
 
+import org.openstreetmap.josm.plugins.wayheatmaptracer.model.ClosedWayOccurrences;
+
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -286,8 +288,10 @@ public final class ModernTracePipeline {
             }
             for (int index : exactFixed) {
                 PrimitiveKey key = way.nodeKeys().get(index);
+                boolean seam = (index == 0 || index == request.selectedRange().lastIndex())
+                    && ClosedWayOccurrences.protectedPair(network, way, request.selectedRange());
                 if (!(network.primitives().get(key) instanceof DetachedNode)
-                        || java.util.Collections.frequency(way.nodeKeys(), key) != 1) {
+                        || !seam && java.util.Collections.frequency(way.nodeKeys(), key) != 1) {
                     throw new IllegalArgumentException("Fixed interval occurrence identity is ambiguous");
                 }
             }
@@ -745,6 +749,10 @@ public final class ModernTracePipeline {
             throw new IllegalArgumentException("Selected occurrence range is absent from captured network");
         }
         validateSelectedOccurrenceIdentity(selected, request);
+        if (ClosedWayOccurrences.ownsClosingPair(selected.nodeKeys(), request.selectedRange())
+            && !ClosedWayOccurrences.protectedPair(network, selected, request.selectedRange())) {
+            throw new IllegalArgumentException("The selected closing pair lacks protected authority");
+        }
         List<MetricPoint> selectedPoints = new ArrayList<>(request.selectedRange().size());
         List<ExistingWayNodeOccurrence> existingIds = new ArrayList<>(request.selectedRange().size());
         for (int occurrence = request.selectedRange().firstIndex();
@@ -848,10 +856,13 @@ public final class ModernTracePipeline {
         for (PrimitiveKey node : selected.nodeKeys()) {
             occurrenceCounts.merge(node, 1, Integer::sum);
         }
+        boolean ownsClosingPair = ClosedWayOccurrences.ownsClosingPair(selected.nodeKeys(), request.selectedRange());
         for (int selectedIndex = request.selectedRange().firstIndex();
                 selectedIndex <= request.selectedRange().lastIndex(); selectedIndex++) {
             PrimitiveKey node = selected.nodeKeys().get(selectedIndex);
-            if (occurrenceCounts.getOrDefault(node, 0) != 1) {
+            boolean closingPair = (selectedIndex == 0 || selectedIndex == selected.nodeKeys().size() - 1)
+                && ownsClosingPair;
+            if (!closingPair && occurrenceCounts.getOrDefault(node, 0) != 1) {
                 throw new IllegalArgumentException(
                         "Selected node identity has repeated or ambiguous way occurrences");
             }

@@ -129,7 +129,7 @@ public final class GeometryCleanupService {
 
         try {
             Map<Long, EastNorth> freshAssignments = freezeExistingTopologyTargets(raw, selection, sourcePolyline,
-                reduction.geometry(), PreviewNodeAssignmentPlanner.targetMap(
+                reduction.geometry(), PreviewNodeAssignmentPlanner.targetMap(selection,
                     PreviewNodeAssignmentPlanner.preciseAssignments(selection, sourcePolyline, reduction.geometry())));
             org.openstreetmap.josm.plugins.wayheatmaptracer.model.CandidateCleanupEvidence cleanedEvidence =
                 reducedEvidence(context, reduction.retainedSourceIndexes());
@@ -337,7 +337,7 @@ public final class GeometryCleanupService {
         }
         try {
             Map<Long, EastNorth> freshAssignments = freezeExistingTopologyTargets(raw, selection, sourcePolyline,
-                cleanedGeometry, PreviewNodeAssignmentPlanner.targetMap(
+                cleanedGeometry, PreviewNodeAssignmentPlanner.targetMap(selection,
                     PreviewNodeAssignmentPlanner.preciseAssignments(selection, sourcePolyline, cleanedGeometry)));
             SliceAttempt representative = attempts.stream().filter(SliceAttempt::accepted).findFirst().orElseThrow();
             CenterlineCandidate reportedRaw = raw.withGeometryCleanup(withLocalIntervalSummary(report(raw.id(),

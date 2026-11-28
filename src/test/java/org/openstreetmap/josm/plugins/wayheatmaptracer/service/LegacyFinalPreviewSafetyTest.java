@@ -87,6 +87,16 @@ class LegacyFinalPreviewSafetyTest {
     }
 
     @Test
+    void closedPreviewRequiresItsExactSeamAndPreservesWindingWithoutZeroLengthEdges() {
+        var source = points(0,0, 4,0, 4,4, 0,4, 0,0);
+        assertTrue(LegacyFinalPreviewSafety.warnings(source, points(0,0, 5,0, 4,4, 0,4, 0,0)).isEmpty());
+        assertFalse(LegacyFinalPreviewSafety.warnings(source, points(0,0, 4,0, 4,4, 0,4)).isEmpty());
+        assertFalse(LegacyFinalPreviewSafety.warnings(source, points(0,1, 4,0, 4,4, 0,4, 0,1)).isEmpty());
+        assertFalse(LegacyFinalPreviewSafety.warnings(source, points(0,0, 0,4, 4,4, 4,0, 0,0)).isEmpty());
+        assertFalse(LegacyFinalPreviewSafety.warnings(source, points(0,0, 4,0, 4,0, 4,4, 0,4, 0,0)).isEmpty());
+    }
+
+    @Test
     void closingOverlapIsNotMistakenForOrdinarySeam() {
         var source = points(0,0, 4,0, 4,4, 0,4, 0,0);
         var preview = points(0,0, 4,0, 4,4, 2,0, 0,0);

@@ -41,9 +41,22 @@ public final class LegacyTopologyPlanner {
      */
     public static List<Assignment> preciseAssignments(List<ProjectedPoint> sourcePolyline,
             List<ProjectedPoint> previewPolyline, List<Occurrence> occurrences) {
+        return preciseAssignments(sourcePolyline, previewPolyline, occurrences, false);
+    }
+
+    /** Preserves both ordered fixed occurrences when the caller owns a canonical closing pair. */
+    public static List<Assignment> preciseAssignments(List<ProjectedPoint> sourcePolyline,
+            List<ProjectedPoint> previewPolyline, List<Occurrence> occurrences, boolean closingPair) {
         requirePolyline(sourcePolyline, "Source");
         requirePolyline(previewPolyline, "Preview");
         requireOccurrences(sourcePolyline, occurrences);
+        int last = sourcePolyline.size() - 1;
+        if (closingPair && (last < 3 || !occurrences.get(0).fixed() || !occurrences.get(last).fixed()
+                || !sourcePolyline.get(0).equals(sourcePolyline.get(last))
+                || !sourcePolyline.get(0).equals(previewPolyline.get(0))
+                || !sourcePolyline.get(last).equals(previewPolyline.get(previewPolyline.size() - 1)))) {
+            throw new IllegalStateException("The final preview is missing its fixed closing pair");
+        }
         List<Double> sourceFractions = fractionsForSegment(sourcePolyline);
         List<Double> previewFractions = fractionsForSegment(previewPolyline);
         double previewLength = length(previewPolyline);
@@ -54,6 +67,11 @@ public final class LegacyTopologyPlanner {
             int index = occurrence.sourceIndex();
             double sourceFraction = sourceFractions.get(index);
             if (occurrence.fixed()) {
+                if (closingPair && (index == 0 || index == last)) {
+                    assignments.add(new Assignment(index, sourcePolyline.get(index), sourcePolyline.get(index),
+                        sourceFraction, sourceFraction, true));
+                    continue;
+                }
                 ClosestPoint projection = closestPointNearFraction(previewPolyline, previewFractions,
                         sourcePolyline.get(index), sourceFraction, 1.0);
                 if (distance(projection.point(), sourcePolyline.get(index)) > 1e-7) {
@@ -79,7 +97,13 @@ public final class LegacyTopologyPlanner {
      */
     public static List<ProjectedPoint> constrain(List<ProjectedPoint> sourcePolyline,
             List<ProjectedPoint> previewPolyline, List<Occurrence> occurrences) {
-        List<Assignment> assignments = preciseAssignments(sourcePolyline, previewPolyline, occurrences);
+        return constrain(sourcePolyline, previewPolyline, occurrences, false);
+    }
+
+    /** Inserts topology targets while preserving the caller-owned fixed closing pair. */
+    public static List<ProjectedPoint> constrain(List<ProjectedPoint> sourcePolyline,
+            List<ProjectedPoint> previewPolyline, List<Occurrence> occurrences, boolean closingPair) {
+        List<Assignment> assignments = preciseAssignments(sourcePolyline, previewPolyline, occurrences, closingPair);
         Assignment first = assignments.stream().filter(item -> item.sourceIndex() == 0).findFirst()
                 .orElseThrow(() -> new IllegalStateException("Selected start node has no preview assignment"));
         Assignment last = assignments.stream()
