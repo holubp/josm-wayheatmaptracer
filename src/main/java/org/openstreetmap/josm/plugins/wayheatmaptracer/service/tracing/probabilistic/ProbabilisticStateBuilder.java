@@ -8,9 +8,79 @@ import java.util.Map;
 import java.util.Optional;
 
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.AttemptMemoryLedger;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.CancellationProbe;
 
 /** Constructs a stable bounded full-profile lattice without consulting Corridor A tracks. */
 public final class ProbabilisticStateBuilder {
+    /** Explicit original-domain coordinate contract; the experimental choice is never a source observation. */
+    public enum OriginalStatePolicy {
+        BASELINE("half-native-baseline-v1"),
+        EXPERIMENTAL_AXIS_ZERO_REQUIRED_V1("experimental-source-axis-zero-required-v1");
+        private final String version;
+        OriginalStatePolicy(String version){this.version=version;}
+        public String version(){return version;}
+    }
+    /**
+     * Opaque original-domain proof, minted only by this builder's complete real
+     * build. A caller cannot create one from a retained lattice/evaluated pair.
+     */
+    public static final class OriginalDomain {
+        private final SourceContinuitySnapshot source;
+        private final int row,maximumStates;
+        private final ProbabilisticProfile profile;
+        private final ProbabilisticStateLattice lattice;
+        private final AttemptMemoryLedger.Owner owner;
+        private final OriginalStatePolicy policy;
+        private OriginalDomain(SourceContinuitySnapshot source,int row,int maximumStates,
+                ProbabilisticProfile profile,ProbabilisticStateLattice lattice,AttemptMemoryLedger.Owner owner) {
+            this.source=source;this.row=row;this.maximumStates=maximumStates;this.profile=profile;this.lattice=lattice;this.owner=owner;this.policy=source.originalStatePolicy();
+        }
+        private void open(){if(owner.isClosed())throw new IllegalStateException("Closed original-domain owner");source.profiles();}
+        /** Returns the exact complete lattice from the witnessed builder invocation. */
+        public ProbabilisticStateLattice lattice(){open();return lattice;}
+        /** Original source row, including genuine singleton exact-anchor rows. */
+        public int sourceRow(){open();return row;}
+        /** Effective hard state limit used by this actual build, never above96. */
+        public int maximumStates(){open();return maximumStates;}
+        /** The source-request policy actually used to mint this complete original domain. */
+        public String samplingPolicyVersion(){open();return policy.version();}
+        /** Exact opt-in scope ownership; ordinary builders gain no allocation or branch. */
+        boolean belongsTo(AttemptMemoryLedger.Owner expected){open();return owner==expected;}
+        void requireOriginal(SourceContinuitySnapshot expected,int expectedRow,ProbabilisticStateLattice actual) {
+            open();if(source!=expected||policy!=expected.originalStatePolicy()||row!=expectedRow||profile!=expected.profiles().get(expectedRow)||lattice!=actual)
+                throw new IllegalArgumentException("Not the producer-owned original state domain");
+        }
+    }
+
+    /** Explicit refusal to publish a domain handle from an incomplete builder result. */
+    public static final class OriginalDomainUnavailableException extends IllegalArgumentException {
+        private final StateSpaceBuildResult.Status status;
+        private OriginalDomainUnavailableException(StateSpaceBuildResult.Status status){super("Original state domain unavailable: "+status);this.status=status;}
+        /** Existing builder refusal status; no partial domain is published. */
+        public StateSpaceBuildResult.Status status(){return status;}
+    }
+
+    /**
+     * Builds the elementary family once from the exact captured source row and publishes an opaque full
+     * original-domain handle transactionally. No existing builder path calls this
+     * opt-in entry. Refusal/cancellation leaves caller charges unchanged.
+     */
+    public OriginalDomain buildOriginalDomain(SourceContinuitySnapshot source,int row,int maximumStates,
+            CancellationProbe cancellation,AttemptMemoryLedger.Owner owner) {
+        if(source==null||cancellation==null||owner==null)throw new IllegalArgumentException("Original-domain source/control inputs required");
+        cancellation.checkpoint();var profiles=source.profiles();
+        if(row<0||row>=profiles.size())throw new IllegalArgumentException("Original source row required");
+        var profile=profiles.get(row);
+        try(var transaction=owner.child("source-original-state-domain")) {
+            var policy=source.originalStatePolicy();var built=policy==OriginalStatePolicy.BASELINE?build(profile,maximumStates,transaction):build(profile,maximumStates,ObservationFamily.ELEMENTARY,transaction,policy);
+            cancellation.checkpoint();
+            if(built.status()!=StateSpaceBuildResult.Status.COMPLETE)throw new OriginalDomainUnavailableException(built.status());
+            var lattice=built.lattice().orElseThrow();
+            var domain=ProbabilisticInference.allocated(transaction,AttemptMemoryLedger.objectBytes(64),"original state-domain handle",
+                    ()->new OriginalDomain(source,row,Math.min(maximumStates,96),profile,lattice,owner));
+            cancellation.checkpoint();source.profiles();transaction.transferTo(owner);return domain;
+        }
+    }
     /** Version of the unaugmented half-native baseline lattice built here. */
     public static String baselineStateSamplingPolicyVersion() {
         return "half-native-baseline-v1";
@@ -92,6 +162,10 @@ public final class ProbabilisticStateBuilder {
 
     private StateSpaceBuildResult build(ProbabilisticProfile profile, int maximumStates,
         ObservationFamily family, AttemptMemoryLedger.Owner owner) {
+        return build(profile,maximumStates,family,owner,OriginalStatePolicy.BASELINE);
+    }
+    private StateSpaceBuildResult build(ProbabilisticProfile profile,int maximumStates,
+        ObservationFamily family,AttemptMemoryLedger.Owner owner,OriginalStatePolicy policy) {
         if (profile == null || family == null || maximumStates <= 0) {
             throw new IllegalArgumentException("State construction requires a profile and positive budget");
         }
@@ -122,6 +196,15 @@ public final class ProbabilisticStateBuilder {
         double tolerance = 1e-6 * Math.max(profile.sourcePitchMeters(), 1.0);
         List<RequiredOffset> required = requiredOffsets(profile, tolerance, family,
                 temporaryOwner);
+        if(policy==OriginalStatePolicy.EXPERIMENTAL_AXIS_ZERO_REQUIRED_V1
+                &&profile.minimumOffsetMeters()<=0&&profile.maximumOffsetMeters()>=0
+                &&required.stream().noneMatch(value->value.offset()==0.0)) {
+            // Coordinate-only reservation BEFORE free-grid count. No new mode/component,
+            // exact-anchor flag, evidence or cost bonus. Existing observed coordinates stay.
+            if(temporaryOwner!=null)temporaryOwner.reserve(ProbabilisticInference.listBytes(2*required.size()+2)+AttemptMemoryLedger.objectBytes(16));
+            required.add(new RequiredOffset(0.0,true,false));
+            required.sort(Comparator.comparingDouble(RequiredOffset::offset));
+        }
         // The empty immutable list is a borrowed JVM singleton, not an attempt allocation.
         List<Double> retained = owner == null || required.isEmpty()
                 ? required.stream().map(RequiredOffset::offset).toList()

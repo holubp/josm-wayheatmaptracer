@@ -25,14 +25,12 @@ public final class ProbabilisticInference {
     private static final double LOG_ZERO = Double.NEGATIVE_INFINITY;
     private static final int ADMISSION_MEMO_CAPACITY = 32_768;
 
-    /**
-     * Solves one complete admitted state graph without score-based beam pruning.
-     *
-     * @param profiles ordered physical profiles with unary mixture costs
-     * @param parameters versioned objective parameters
-     * @param budgets hard per-run resource limits
-     * @return exact result for the retained graph or a typed resource/numerical failure
-     */
+    @FunctionalInterface
+    interface WorkProgress {
+        WorkProgress NONE = (pairs, scores) -> { };
+        void computed(long pairVisits, long computedScores);
+    }
+
     public ProbabilisticInferenceResult solve(List<InferenceProfile> profiles,
         EvidenceModelParameters parameters, TraceBudgets budgets) {
         return solve(profiles, parameters, budgets, null);
@@ -68,6 +66,38 @@ public final class ProbabilisticInference {
         EvidenceModelParameters parameters, TraceBudgets budgets, MetricRegion decisionRegion,
         CancellationProbe cancellation, AttemptMemoryLedger.Owner resultOwner,
         ProbabilisticExecutionPolicy.Mode mode) {
+        return solve(profiles, parameters, budgets, decisionRegion, cancellation, resultOwner, mode, null, null);
+    }
+
+    /**
+     * Solves the original source-bound state grid with one sealed, physically integrated objective.
+     * The same objective supplies forward/backward, raw alternatives and exceptional mass replay.
+     */
+    ProbabilisticInferenceResult solveSealedCosts(List<InferenceProfile> profiles,
+        EvidenceModelParameters parameters, TraceBudgets budgets, MetricRegion decisionRegion,
+        CancellationProbe cancellation, AttemptMemoryLedger.Owner owner,
+        BExperimentalCostView costs, WorkProgress progress) {
+        if (costs == null || profiles.size() < 2) {
+            throw new IllegalArgumentException("Sealed multi-row source costs are required");
+        }
+        costs.requireAttemptOwner(owner);
+        costs.validate(profiles, parameters, decisionRegion, cancellation);
+        costs.beginNativeEvaluation(budgets);
+        CancellationProbe guarded = allocated(owner, AttemptMemoryLedger.objectBytes(16),
+                "sealed source lifetime", () -> () -> {
+                    costs.requireAlive();
+                    return cancellation.cancelled();
+                });
+        var result = solve(costs.profiles(), parameters, budgets, decisionRegion, guarded, owner,
+                ProbabilisticExecutionPolicy.Mode.CACHED_EXACT_V4, progress, costs);
+        guarded.checkpoint();
+        return result;
+    }
+
+    private ProbabilisticInferenceResult solve(List<InferenceProfile> profiles,
+        EvidenceModelParameters parameters, TraceBudgets budgets, MetricRegion decisionRegion,
+        CancellationProbe cancellation, AttemptMemoryLedger.Owner resultOwner,
+        ProbabilisticExecutionPolicy.Mode mode, WorkProgress progress, BExperimentalCostView experimentalCosts) {
         if (cancellation == null) {
             throw new IllegalArgumentException("Cancellation probe is required");
         }
@@ -80,21 +110,33 @@ public final class ProbabilisticInference {
         WorkCounter workCounter = null;
         if (parameters.orientationWeight() > 0.0
             && profiles.stream().anyMatch(InferenceProfile::orientationResourceLimited)) {
-            return failureOwned(ProbabilisticInferenceResult.Status.RESOURCE_LIMIT, 0, 0,
-                "orientation descriptor resource limit", profiles, resultOwner);
+            return preEntryRefusal("orientation descriptor resource limit",profiles,resultOwner,mode,progress);
         }
         if (profiles.stream().anyMatch(profile -> profile.cells().size() > budgets.maximumStatesPerProfile())) {
-            return failureOwned(ProbabilisticInferenceResult.Status.RESOURCE_LIMIT, 0, 0,
-                "state budget exceeded", profiles, resultOwner);
+            return preEntryRefusal("state budget exceeded",profiles,resultOwner,mode,progress);
         }
         AttemptMemoryLedger.Owner workOwner = resultOwner.child("b-exact-inference");
         try (workOwner) {
             workCounter = allocated(workOwner, AttemptMemoryLedger.objectBytes(80),
                     "execution accounting", () -> new WorkCounter(mode, budgets.maximumTransitions()));
+            if (mode.cached()) {
+                PreparedBKernel cache = experimentalCosts==null
+                        ? PreparedBKernel.prepare(profiles, parameters, decisionRegion,
+                            cancellation, workOwner.child("primitive-exact-kernel"))
+                        : PreparedBKernel.prepareExperimental(profiles,parameters,decisionRegion,
+                            cancellation,workOwner.child("primitive-exact-kernel"),experimentalCosts);
+                workCounter = mode == ProbabilisticExecutionPolicy.Mode.CACHED_EXACT_V4
+                        ? allocated(workOwner,AttemptMemoryLedger.objectBytes(144),
+                            "merged execution accounting",() -> new MergedWorkCounter(mode,budgets.maximumTransitions(),cache))
+                        : allocated(workOwner, AttemptMemoryLedger.objectBytes(88),
+                        "cached execution accounting", () -> new CachedWorkCounter(mode,
+                                budgets.maximumTransitions(), cache));
+            }
             long inferenceStarted = System.nanoTime();
             AttemptMemoryLedger.Owner admissionOwner = workOwner.child("transition-admission-memo");
-            TransitionAdmissionMemo admissions = new TransitionAdmissionMemo(
-                    ADMISSION_MEMO_CAPACITY, admissionOwner);
+            PreparedBKernel prepared = workCounter.kernel();
+            BTransitionAdmission admissions = prepared == null ? new TransitionAdmissionMemo(
+                    ADMISSION_MEMO_CAPACITY, admissionOwner) : prepared;
             AttemptMemoryLedger.Owner messagesOwner = workOwner.child("forward-backward");
             GraphMessages messages = forwardBackward(profiles, parameters, budgets, decisionRegion,
                     cancellation, admissions, messagesOwner, workCounter);
@@ -127,7 +169,7 @@ public final class ProbabilisticInference {
             long alternativesStarted = System.nanoTime();
             AttemptMemoryLedger.Owner retainedOwner = workOwner.child("inference-result");
             List<ProbabilisticPath> rawPaths = materialize(kBest.paths(), profiles, parameters,
-                messages, cancellation, retainedOwner);
+                messages, cancellation, retainedOwner,experimentalCosts==null?null:prepared);
             kBest.close();
             double pitch = representativePitch(profiles);
             int distinctCap = Math.min(8, budgets.maximumDistinctAlternatives());
@@ -221,6 +263,26 @@ public final class ProbabilisticInference {
                     workCounter == null ? 0 : workCounter.transitions, "numeric failure", profiles,
                     resultOwner, workCounter);
         } finally {
+            if (progress != null && workCounter != null) {
+                progress.computed(workCounter.pairVisits,
+                        Math.addExact(workCounter.forwardBackwardScores,workCounter.kBestScores));
+            }
+            if (workCounter instanceof MergedWorkCounter merged) {
+                org.openstreetmap.josm.plugins.wayheatmaptracer.util.ModernDiagnosticCounters.add("b.merge.headScores",merged.headScores);
+                org.openstreetmap.josm.plugins.wayheatmaptracer.util.ModernDiagnosticCounters.add("b.merge.advances",merged.advances);
+                org.openstreetmap.josm.plugins.wayheatmaptracer.util.ModernDiagnosticCounters.add("b.merge.pops",merged.pops);
+                org.openstreetmap.josm.plugins.wayheatmaptracer.util.ModernDiagnosticCounters.add("b.merge.cutoffEnergyTies",merged.cutoffEnergyTies);
+                org.openstreetmap.josm.plugins.wayheatmaptracer.util.ModernDiagnosticCounters.add("b.merge.pendingPruned",merged.pendingPruned);
+                org.openstreetmap.josm.plugins.wayheatmaptracer.util.ModernDiagnosticCounters.add("b.merge.closedStreams",merged.closedStreams);
+                org.openstreetmap.josm.plugins.wayheatmaptracer.util.ModernDiagnosticCounters.add("b.merge.scratchBytes",merged.scratchBytes);
+                org.openstreetmap.josm.plugins.wayheatmaptracer.util.ModernDiagnosticCounters.record("b.merge.lastPass.headScores",merged.headScores);
+                org.openstreetmap.josm.plugins.wayheatmaptracer.util.ModernDiagnosticCounters.record("b.merge.lastPass.advances",merged.advances);
+                org.openstreetmap.josm.plugins.wayheatmaptracer.util.ModernDiagnosticCounters.record("b.merge.lastPass.pops",merged.pops);
+                org.openstreetmap.josm.plugins.wayheatmaptracer.util.ModernDiagnosticCounters.record("b.merge.lastPass.cutoffEnergyTies",merged.cutoffEnergyTies);
+                org.openstreetmap.josm.plugins.wayheatmaptracer.util.ModernDiagnosticCounters.record("b.merge.lastPass.pendingPruned",merged.pendingPruned);
+                org.openstreetmap.josm.plugins.wayheatmaptracer.util.ModernDiagnosticCounters.record("b.merge.lastPass.closedStreams",merged.closedStreams);
+                org.openstreetmap.josm.plugins.wayheatmaptracer.util.ModernDiagnosticCounters.record("b.merge.lastPass.scratchBytes",merged.scratchBytes);
+            }
             org.openstreetmap.josm.plugins.wayheatmaptracer.util.ModernDiagnosticCounters.record(
                 "inference.extensionDescriptors", workCounter == null ? 0 : workCounter.extensionDescriptors);
             org.openstreetmap.josm.plugins.wayheatmaptracer.util.ModernDiagnosticCounters.record(
@@ -230,10 +292,10 @@ public final class ProbabilisticInference {
 
     private static GraphMessages forwardBackward(List<InferenceProfile> profiles,
         EvidenceModelParameters parameters, TraceBudgets budgets, MetricRegion decisionRegion,
-        CancellationProbe cancellation, TransitionAdmissionMemo admissions,
+        CancellationProbe cancellation, BTransitionAdmission admissions,
         AttemptMemoryLedger.Owner owner, WorkCounter workCounter) {
         cancellation.checkpoint();
-        boolean boundedPairAdmission = workCounter.mode == ProbabilisticExecutionPolicy.Mode.EXACT_DOMINANCE_V2;
+        boolean boundedPairAdmission = workCounter.mode.exactDominance();
         if (profiles.size() == 1) {
             InferenceProfile profile = profiles.get(0);
             if (profile.cells().size() > budgets.maximumPairVisits()) {
@@ -244,8 +306,8 @@ public final class ProbabilisticInference {
                     AttemptMemoryLedger.arrayBytes(profile.cells().size(), Double.BYTES),
                     "forward/backward", () -> new double[profile.cells().size()]);
             for (int state = 0; state < alpha.length; state++) {
-                alpha[state] = -profileEnergy(profiles, 0, state, parameters) / parameters.temperature()
-                    + logMeasure(profile.cells().get(state));
+                alpha[state] = -workCounter.unary(profiles, 0, state, parameters) / parameters.temperature()
+                    + workCounter.measure(profiles, 0, state);
             }
             return GraphMessages.single(logSumExp(alpha), alpha, profile.cells().size());
         }
@@ -269,12 +331,12 @@ public final class ProbabilisticInference {
                 if (!transitionAllowed(profiles, 0, first, second, decisionRegion, admissions)) {
                     continue;
                 }
-                double energy = profileEnergy(profiles, 0, first, parameters)
-                    + profileEnergy(profiles, 1, second, parameters)
-                    + pairEnergy(profiles, 0, first, second, parameters);
+                double energy = workCounter.unary(profiles, 0, first, parameters)
+                    + workCounter.unary(profiles, 1, second, parameters)
+                    + workCounter.pair(profiles, 0, first, second, parameters);
                 initial[first][second] = -energy / parameters.temperature()
-                    + logMeasure(profiles.get(0).cells().get(first))
-                    + logMeasure(profiles.get(1).cells().get(second));
+                    + workCounter.measure(profiles, 0, first)
+                    + workCounter.measure(profiles, 1, second);
             }
         }
         forward.add(initial);
@@ -315,11 +377,11 @@ public final class ProbabilisticInference {
                             return GraphMessages.limit(pairVisits, transitions,
                                 "transition budget exceeded");
                         }
-                        double increment = profileEnergy(profiles, profileIndex, state, parameters)
-                            + pairEnergy(profiles, profileIndex - 1, prior, state, parameters)
-                            + tripleEnergy(profiles, profileIndex, before, prior, state, parameters);
+                        double increment = workCounter.unary(profiles, profileIndex, state, parameters)
+                            + workCounter.pair(profiles, profileIndex - 1, prior, state, parameters)
+                            + workCounter.turn(profiles, profileIndex, before, prior, state, parameters);
                         double term = prefix - increment / parameters.temperature()
-                            + logMeasure(profiles.get(profileIndex).cells().get(state));
+                            + workCounter.measure(profiles, profileIndex, state);
                         current[prior][state] = logAdd(current[prior][state], term);
                     }
                 }
@@ -361,11 +423,11 @@ public final class ProbabilisticInference {
                             return GraphMessages.limit(pairVisits, transitions,
                                 "transition budget exceeded during backward inference");
                         }
-                        double increment = profileEnergy(profiles, nextProfile, next, parameters)
-                            + pairEnergy(profiles, currentProfile, currentState, next, parameters)
-                            + tripleEnergy(profiles, nextProfile, before, currentState, next, parameters);
+                        double increment = workCounter.unary(profiles, nextProfile, next, parameters)
+                            + workCounter.pair(profiles, currentProfile, currentState, next, parameters)
+                            + workCounter.turn(profiles, nextProfile, before, currentState, next, parameters);
                         double term = -increment / parameters.temperature()
-                            + logMeasure(profiles.get(nextProfile).cells().get(next))
+                            + workCounter.measure(profiles, nextProfile, next)
                             + nextBackward[currentState][next];
                         accumulated = logAdd(accumulated, term);
                     }
@@ -387,9 +449,10 @@ public final class ProbabilisticInference {
     private static KBestResult enumerateKBest(List<InferenceProfile> profiles,
         EvidenceModelParameters parameters, TraceBudgets budgets,
         MetricRegion decisionRegion,
-        CancellationProbe cancellation, TransitionAdmissionMemo admissions,
+        CancellationProbe cancellation, BTransitionAdmission admissions,
         AttemptMemoryLedger.Owner owner, WorkCounter workCounter) {
         cancellation.checkpoint();
+        boolean experimental=workCounter.kernel()!=null&&workCounter.kernel().experimental();
         int cap = Math.min(32, budgets.maximumRawAlternatives());
         PathArena arena = new PathArena(owner.child("reachable-ancestry"), workCounter);
         if (profiles.size() == 1) {
@@ -399,7 +462,7 @@ public final class ProbabilisticInference {
                     () -> new ArrayList<>(profiles.get(0).cells().size()));
             InferenceProfile profile = profiles.get(0);
             for (int state = 0; state < profile.cells().size(); state++) {
-                paths.add(arena.start(state, profileEnergy(profiles, 0, state, parameters),
+                paths.add(arena.start(state, experimental?workCounter.unary(profiles,0,state,parameters):profileEnergy(profiles, 0, state, parameters),
                     logMeasure(profile.cells().get(state))));
             }
             paths.sort(PATH_ORDER);
@@ -423,7 +486,9 @@ public final class ProbabilisticInference {
                     current[first][second] = List.of();
                     continue;
                 }
-                double energy = profileEnergy(profiles, 0, first, parameters)
+                double energy = experimental
+                    ? workCounter.unary(profiles,0,first,parameters)+workCounter.unary(profiles,1,second,parameters)+workCounter.pair(profiles,0,first,second,parameters)
+                    : profileEnergy(profiles, 0, first, parameters)
                     + profileEnergy(profiles, 1, second, parameters)
                     + pairEnergy(profiles, 0, first, second, parameters);
                 PathRecord record = arena.initial(first, second, energy,
@@ -446,9 +511,14 @@ public final class ProbabilisticInference {
             int beforeStates = current.length;
             int streamCapacity = Math.multiplyExact(beforeStates, cap);
             AttemptMemoryLedger.Owner scratchOwner = nextOwner.child("extension-merge-scratch");
-            boolean exact = workCounter.mode == ProbabilisticExecutionPolicy.Mode.EXACT_DOMINANCE_V2;
+            boolean exact = workCounter.mode.exactDominance();
             DescriptorHeap descriptors = exact ? allocated(scratchOwner, AttemptMemoryLedger.objectBytes(48),
                     "k-best descriptors", () -> new DescriptorHeap(cap, cancellation, scratchOwner)) : null;
+            boolean merge = workCounter.mode == ProbabilisticExecutionPolicy.Mode.CACHED_EXACT_V4;
+            PredecessorHeadHeap heads = merge ? allocated(scratchOwner,AttemptMemoryLedger.objectBytes(56),
+                    "k-best predecessor heads",() -> new PredecessorHeadHeap(beforeStates,cancellation,scratchOwner)) : null;
+            if (merge) ((MergedWorkCounter)workCounter).scratchBytes = Math.addExact(
+                    ((MergedWorkCounter)workCounter).scratchBytes,PredecessorHeadHeap.allocationBytes(beforeStates));
             double[] extensionEnergy = exact ? null : allocated(scratchOwner,
                 AttemptMemoryLedger.arrayBytes(streamCapacity, Double.BYTES), "k-best descriptors",
                 () -> new double[streamCapacity]);
@@ -468,6 +538,7 @@ public final class ProbabilisticInference {
                 for (int state = 0; state < nextStates; state++) {
                     if (exact) {
                         descriptors.reset(state);
+                        if (merge) heads.reset();
                         boolean pairReady = false;
                         double unaryPair = 0.0;
                         boolean headingReady = false;
@@ -483,9 +554,11 @@ public final class ProbabilisticInference {
                             // First use stays after admission and logical-extension accounting.
                             // These immutable pair terms keep their original rounded sum.
                             if (!pairReady) {
-                                double unary = profileEnergy(profiles, profileIndex, state, parameters);
+                                double unary = workCounter.unary(profiles, profileIndex, state, parameters);
                                 double pair = 0.0;
-                                if (parameters.orientationWeight() != 0.0) {
+                                if (workCounter.kernel() != null) {
+                                    pair = workCounter.kernel().pair(profileIndex - 1, prior, state);
+                                } else if (parameters.orientationWeight() != 0.0) {
                                     InferenceProfile start = profiles.get(profileIndex - 1);
                                     InferenceProfile end = profiles.get(profileIndex);
                                     MetricPoint first = start.point(prior);
@@ -499,7 +572,9 @@ public final class ProbabilisticInference {
                                 pairReady = true;
                             }
                             double triple = 0.0;
-                            if (parameters.turnWeight() != 0.0) {
+                            if (workCounter.kernel() != null) {
+                                triple = workCounter.kernel().turn(profileIndex, before, prior, state);
+                            } else if (parameters.turnWeight() != 0.0) {
                                 // Keep all three point validations and their original order,
                                 // even when the second heading has already been evaluated.
                                 MetricPoint beforePoint = profiles.get(profileIndex - 2).point(before);
@@ -518,6 +593,16 @@ public final class ProbabilisticInference {
                                         firstHeading, secondHeading);
                             }
                             double increment = unaryPair + triple;
+                            if (merge) {
+                                cancellation.checkpoint();
+                                if (!workCounter.score(false)) return new KBestResult(List.of(),0,true,transitions,
+                                        "transition budget exceeded during k-best head preparation");
+                                transitions++; workCounter.extensionDescriptors++;
+                                var first = prefixes.get(0);
+                                ((MergedWorkCounter)workCounter).headScores++;
+                                heads.offer(before,0,first.energy()+increment,increment,first.lexicalRank);
+                                continue;
+                            }
                             for (int index = 0; index < prefixes.size(); index++) {
                                 cancellation.checkpoint();
                                 if (!workCounter.score(false)) {
@@ -532,10 +617,46 @@ public final class ProbabilisticInference {
                                 descriptors.offer(before, index, energy, prefix.lexicalRank);
                             }
                         }
+                        if (merge) {
+                            var metrics = (MergedWorkCounter)workCounter;
+                            while (heads.size > 0) {
+                                cancellation.checkpoint();
+                                // Prefix energies are sorted. Adding one fixed finite increment is
+                                // monotone in binary64 ENERGY, not necessarily in lexical order after
+                                // rounded collapse. Therefore every cutoff-energy tie is exhausted.
+                                // No early cutoff is permitted while a pending head/increment is nonfinite.
+                                if (heads.allFinite() && descriptors.strictlyDominated(heads.energy[0],heads.increment[0])) {
+                                    metrics.pendingPruned = Math.addExact(metrics.pendingPruned,heads.size);
+                                    break;
+                                }
+                                int before=heads.before[0],index=heads.prefix[0];
+                                double energy=heads.energy[0],increment=heads.increment[0];
+                                long rank=heads.rank[0];
+                                if (descriptors.size==cap && energy==descriptors.energy[0]) metrics.cutoffEnergyTies++;
+                                descriptors.offer(before,index,energy,rank); // Reuse the already scored head.
+                                heads.pop(); metrics.pops++;
+                                List<PathRecord> prefixes=current[before][prior];
+                                int nextIndex=index+1;
+                                if (nextIndex < prefixes.size()) {
+                                    cancellation.checkpoint();
+                                    if (!workCounter.score(false)) return new KBestResult(List.of(),0,true,transitions,
+                                            "transition budget exceeded during k-best stream advance");
+                                    transitions++; workCounter.extensionDescriptors++; metrics.advances++;
+                                    var nextPrefix=prefixes.get(nextIndex);
+                                    double nextEnergy=nextPrefix.energy()+increment;
+                                    if (Double.isFinite(energy) && Double.isFinite(nextEnergy)
+                                            && Double.isFinite(increment) && Double.compare(nextEnergy,energy)<0)
+                                        throw new ArithmeticException("non-monotone predecessor stream energy");
+                                    heads.offer(before,nextIndex,nextEnergy,increment,nextPrefix.lexicalRank);
+                                } else {
+                                    heads.closeStream(); metrics.closedStreams++;
+                                }
+                            }
+                        }
                         descriptors.sortWinners();
                         List<PathRecord> selected = allocated(nextOwner, listBytes(cap),
                                 "k-best frontier", () -> new ArrayList<>(cap));
-                        double measure = logMeasure(profiles.get(profileIndex).cells().get(state));
+                        double measure = workCounter.measure(profiles, profileIndex, state);
                         for (int index = 0; index < descriptors.size; index++) {
                             cancellation.checkpoint();
                             PathRecord prefix = current[descriptors.before[index]][prior]
@@ -689,7 +810,7 @@ public final class ProbabilisticInference {
 
     private static List<ProbabilisticPath> materialize(List<PathRecord> paths,
         List<InferenceProfile> profiles, EvidenceModelParameters parameters, GraphMessages messages,
-        CancellationProbe cancellation, AttemptMemoryLedger.Owner owner) {
+        CancellationProbe cancellation, AttemptMemoryLedger.Owner owner,PreparedBKernel experimentalKernel) {
         AttemptMemoryLedger.Owner builder = owner.child("path-list-builder");
         try {
             List<ProbabilisticPath> result = allocated(builder, listBytes(paths.size()),
@@ -720,8 +841,9 @@ public final class ProbabilisticInference {
                             "materialization",
                             () -> profiles.get(profileIndex).point(states[profileIndex])));
                 }
-                double mass = materializedPosteriorMass(record, states, profiles, parameters,
-                        messages, cancellation);
+                double mass = experimentalKernel==null
+                        ? materializedPosteriorMass(record, states, profiles, parameters,messages,cancellation)
+                        : experimentalMaterializedMass(record,states,parameters,messages,cancellation,experimentalKernel);
                 ProbabilisticPath path = new ProbabilisticPath(states, points,
                         branchSignature(states, profiles, temporary), record.energy(),
                         record.logMeasure(), mass);
@@ -793,6 +915,22 @@ public final class ProbabilisticInference {
                 || Double.doubleToRawLongBits(measure) != Double.doubleToRawLongBits(record.logMeasure())
                 || !Double.isFinite(messages.logPartition()) || logWeight > messages.logPartition()) return mass;
         return StrictMath.exp(logWeight - messages.logPartition());
+    }
+
+    // Same exceptional prefix certification as the historical mass path, with
+    // the exact experimental cache used by both message passes and K records.
+    private static double experimentalMaterializedMass(PathRecord record,int[] states,
+            EvidenceModelParameters parameters,GraphMessages messages,CancellationProbe cancellation,
+            PreparedBKernel kernel) {
+        double mass=StrictMath.exp(-record.energy()/parameters.temperature()+record.logMeasure()-messages.logPartition());
+        if(!Double.isFinite(mass)||mass<=1.0||record.length()!=states.length)return mass;
+        cancellation.checkpoint();double energy,measure,logWeight,bound;
+        if(states.length==1){energy=kernel.unary(0,states[0]);measure=kernel.measure(0,states[0]);logWeight=-energy/parameters.temperature()+measure;bound=messages.singleAlpha()[states[0]];}
+        else{energy=kernel.unary(0,states[0])+kernel.unary(1,states[1])+kernel.pair(0,states[0],states[1]);double first=kernel.measure(0,states[0]),second=kernel.measure(1,states[1]);measure=first+second;logWeight=-energy/parameters.temperature()+first+second;bound=messages.forward().get(0)[states[0]][states[1]];}
+        if(!Double.isFinite(logWeight)||!Double.isFinite(bound)||logWeight>bound)return mass;
+        for(int i=2;i<states.length;i++){cancellation.checkpoint();double increment=kernel.unary(i,states[i])+kernel.pair(i-1,states[i-1],states[i])+kernel.turn(i,states[i-2],states[i-1],states[i]);double next=kernel.measure(i,states[i]);energy=energy+increment;measure=measure+next;logWeight=logWeight-increment/parameters.temperature()+next;bound=messages.forward().get(i-1)[states[i-1]][states[i]];if(!Double.isFinite(logWeight)||!Double.isFinite(bound)||logWeight>bound)return mass;}
+        if(Double.doubleToRawLongBits(energy)!=Double.doubleToRawLongBits(record.energy())||Double.doubleToRawLongBits(measure)!=Double.doubleToRawLongBits(record.logMeasure())||!Double.isFinite(messages.logPartition())||logWeight>messages.logPartition())return mass;
+        return StrictMath.exp(logWeight-messages.logPartition());
     }
 
     private static List<double[]> positionalMarginals(List<InferenceProfile> profiles,
@@ -986,7 +1124,7 @@ public final class ProbabilisticInference {
             && distinct.get(1).energy() - distinct.get(0).energy() <= parameters.ambiguityEnergyDelta();
     }
 
-    private static double profileEnergy(List<InferenceProfile> profiles, int profileIndex, int state,
+    static double profileEnergy(List<InferenceProfile> profiles, int profileIndex, int state,
         EvidenceModelParameters parameters) {
         InferenceProfile profile = profiles.get(profileIndex);
         return profileQuadrature(profiles, profileIndex) * (parameters.dataWeight()
@@ -1019,7 +1157,7 @@ public final class ProbabilisticInference {
                 * support.mismatchSquared(heading);
     }
 
-    private static double pairEnergyAtHeading(InferenceProfile start, InferenceProfile end,
+    static double pairEnergyAtHeading(InferenceProfile start, InferenceProfile end,
             int startState, int endState, EvidenceModelParameters parameters, double heading) {
         double span = end.chainageMeters() - start.chainageMeters();
         return parameters.orientationWeight() * span * 0.5
@@ -1090,7 +1228,7 @@ public final class ProbabilisticInference {
     }
 
     private static boolean transitionAllowed(List<InferenceProfile> profiles, int startProfile,
-        int startState, int endState, MetricRegion decisionRegion, TransitionAdmissionMemo admissions) {
+        int startState, int endState, MetricRegion decisionRegion, BTransitionAdmission admissions) {
         return admissions.allowed(startProfile, startState, endState, profiles, decisionRegion);
     }
 
@@ -1100,6 +1238,24 @@ public final class ProbabilisticInference {
             AttemptMemoryLedger.Owner resultOwner, WorkCounter workCounter) {
         workOwner.close();
         return failureOwned(status, pairVisits, transitions, explanation, profiles, resultOwner, workCounter);
+    }
+
+    /** Only these gates precede all inference work; historical exact receipts stay unattested. */
+    private static ProbabilisticInferenceResult preEntryRefusal(String reason,List<InferenceProfile> profiles,
+            AttemptMemoryLedger.Owner resultOwner,ProbabilisticExecutionPolicy.Mode mode,WorkProgress progress) {
+        if (!mode.cached()) return failureOwned(ProbabilisticInferenceResult.Status.RESOURCE_LIMIT,
+                0,0,reason,profiles,resultOwner);
+        if (progress != null) progress.computed(0,0);
+        try (var scratch=resultOwner.child("cached-pre-entry-refusal")) {
+            var zero=allocated(scratch,AttemptMemoryLedger.objectBytes(80),"zero execution accounting",
+                    () -> new WorkCounter(mode,0));
+            return failureOwned(ProbabilisticInferenceResult.Status.RESOURCE_LIMIT,0,0,
+                    reason,profiles,resultOwner,zero);
+        } catch (MemoryLimit diagnosticFailure) {
+            var refusal=diagnosticFailure.limitCause();
+            throw new TraceMemoryLimitException(reason,0,0,resultOwner.currentBytes(),
+                    resultOwner.peakBytes(),refusal.limitBytes(),refusal);
+        }
     }
 
     private static ProbabilisticInferenceResult failureOwned(
@@ -1174,7 +1330,7 @@ public final class ProbabilisticInference {
         return java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(nanos);
     }
 
-    private static double logMeasure(LateralStateCell cell) {
+    static double logMeasure(LateralStateCell cell) {
         return cell.exactAnchor() ? 0.0 : StrictMath.log(cell.quadratureWidthMeters());
     }
 
@@ -1583,7 +1739,7 @@ public final class ProbabilisticInference {
         }
     }
 
-    private static final class WorkCounter {
+    private static class WorkCounter {
         private final ProbabilisticExecutionPolicy.Mode mode;
         private final long maximumTransitions;
         private long pairVisits;
@@ -1594,6 +1750,20 @@ public final class ProbabilisticInference {
         private long kBestScores;
         private long logicalKBestExtensions;
         private long refusedScoreAttempts;
+        PreparedBKernel kernel() { return null; }
+
+        double unary(List<InferenceProfile> p, int row, int state, EvidenceModelParameters parameters) {
+            return kernel() == null ? profileEnergy(p, row, state, parameters) : kernel().unary(row, state);
+        }
+        double pair(List<InferenceProfile> p, int row, int a, int b, EvidenceModelParameters parameters) {
+            return kernel() == null ? pairEnergy(p, row, a, b, parameters) : kernel().pair(row, a, b);
+        }
+        double turn(List<InferenceProfile> p, int row, int a, int b, int c, EvidenceModelParameters parameters) {
+            return kernel() == null ? tripleEnergy(p, row, a, b, c, parameters) : kernel().turn(row, a, b, c);
+        }
+        double measure(List<InferenceProfile> p, int row, int state) {
+            return kernel() == null ? logMeasure(p.get(row).cells().get(state)) : kernel().measure(row, state);
+        }
 
         private WorkCounter(ProbabilisticExecutionPolicy.Mode mode, long maximumTransitions) {
             this.mode = mode; this.maximumTransitions = maximumTransitions;
@@ -1607,12 +1777,91 @@ public final class ProbabilisticInference {
             }
             if (forwardBackward) forwardBackwardScores = Math.addExact(forwardBackwardScores, 1L);
             else kBestScores = Math.addExact(kBestScores, 1L);
-            if (mode == ProbabilisticExecutionPolicy.Mode.EXACT_DOMINANCE_V2) transitions = Math.addExact(transitions, 1L);
+            if (mode.exactDominance()) transitions = Math.addExact(transitions, 1L);
             return true;
         }
 
         void recordLogicalKBestExtensions(long count) {
             logicalKBestExtensions = Math.addExact(logicalKBestExtensions, count);
+        }
+    }
+
+    private static class CachedWorkCounter extends WorkCounter {
+        private final PreparedBKernel cache;
+        CachedWorkCounter(ProbabilisticExecutionPolicy.Mode mode, long limit, PreparedBKernel cache) {
+            super(mode, limit);
+            this.cache = cache;
+        }
+        @Override PreparedBKernel kernel() { return cache; }
+    }
+
+    private static final class MergedWorkCounter extends CachedWorkCounter {
+        private long headScores,advances,pops,cutoffEnergyTies,pendingPruned,closedStreams,scratchBytes;
+        MergedWorkCounter(ProbabilisticExecutionPolicy.Mode mode,long limit,PreparedBKernel cache) {
+            super(mode,limit,cache);
+        }
+    }
+
+    /** One pending rounded descriptor per predecessor; no path records or cubic storage. */
+    private static final class PredecessorHeadHeap {
+        private final int[] before,prefix;
+        private final double[] energy,increment;
+        private final long[] rank;
+        private final CancellationProbe cancellation;
+        private int size,nonfinite;
+        PredecessorHeadHeap(int cap,CancellationProbe cancellation,AttemptMemoryLedger.Owner owner) {
+            this.cancellation=cancellation;cancellation.checkpoint();
+            before=allocated(owner,AttemptMemoryLedger.arrayBytes(cap,Integer.BYTES),"k-best predecessor heads",() -> new int[cap]);
+            prefix=allocated(owner,AttemptMemoryLedger.arrayBytes(cap,Integer.BYTES),"k-best predecessor heads",() -> new int[cap]);
+            energy=allocated(owner,AttemptMemoryLedger.arrayBytes(cap,Double.BYTES),"k-best predecessor heads",() -> new double[cap]);
+            increment=allocated(owner,AttemptMemoryLedger.arrayBytes(cap,Double.BYTES),"k-best predecessor heads",() -> new double[cap]);
+            rank=allocated(owner,AttemptMemoryLedger.arrayBytes(cap,Long.BYTES),"k-best predecessor heads",() -> new long[cap]);
+        }
+        static long allocationBytes(int n) {
+            return Math.addExact(AttemptMemoryLedger.objectBytes(56),Math.addExact(
+                    Math.multiplyExact(2,AttemptMemoryLedger.arrayBytes(n,Integer.BYTES)),
+                    Math.multiplyExact(3,AttemptMemoryLedger.arrayBytes(n,Double.BYTES))));
+        }
+        void reset() { cancellation.checkpoint();size=0;nonfinite=0; }
+        boolean allFinite() { return nonfinite==0; }
+        void offer(int predecessor,int index,double rounded,double step,long lexicalRank) {
+            cancellation.checkpoint();
+            if(size==before.length) throw new IllegalStateException("predecessor head capacity exceeded");
+            int at=size++;before[at]=predecessor;prefix[at]=index;energy[at]=rounded;
+            increment[at]=step;rank[at]=lexicalRank;
+            if(!Double.isFinite(rounded)||!Double.isFinite(step)) nonfinite++;
+            while(at>0) {
+                cancellation.checkpoint();int parent=(at-1)>>>1;
+                if(compare(at,parent)>=0) break;
+                swapHeads(at,parent);at=parent;
+            }
+        }
+        void pop() {
+            cancellation.checkpoint();
+            if(size==0) throw new IllegalStateException("empty predecessor frontier");
+            if(!Double.isFinite(energy[0])||!Double.isFinite(increment[0])) nonfinite--;
+            int last=--size;if(last==0) return;
+            before[0]=before[last];prefix[0]=prefix[last];energy[0]=energy[last];
+            increment[0]=increment[last];rank[0]=rank[last];
+            int at=0;
+            while(true) {
+                cancellation.checkpoint();int left=2*at+1;if(left>=size) break;
+                int right=left+1,best=right<size&&compare(right,left)<0?right:left;
+                if(compare(at,best)<=0) break;
+                swapHeads(at,best);at=best;
+            }
+        }
+        void closeStream() { cancellation.checkpoint(); }
+        private int compare(int a,int b) {
+            int value=Double.compare(energy[a],energy[b]);if(value!=0)return value;
+            value=Long.compare(rank[a],rank[b]);if(value!=0)return value;
+            value=Integer.compare(before[a],before[b]);return value!=0?value:Integer.compare(prefix[a],prefix[b]);
+        }
+        private void swapHeads(int a,int b) {
+            swap(before,a,b);swap(prefix,a,b);
+            double v=energy[a];energy[a]=energy[b];energy[b]=v;
+            v=increment[a];increment[a]=increment[b];increment[b]=v;
+            long r=rank[a];rank[a]=rank[b];rank[b]=r;
         }
     }
 
