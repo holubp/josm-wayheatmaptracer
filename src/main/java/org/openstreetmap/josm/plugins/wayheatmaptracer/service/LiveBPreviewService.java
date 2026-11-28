@@ -86,13 +86,25 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.imagery.VisibleSourceEpoc
 /** Detached live producer for the supported modern alignment engines. */
 public final class LiveBPreviewService {
     private final RasterEvidenceCapture evidenceCapture;
+    private final boolean currentBCaptures;
 
+    /** Preserves detached callers' original capture and exact B policy. */
     public LiveBPreviewService() {
         this(new RasterEvidenceCapture());
     }
 
     LiveBPreviewService(RasterEvidenceCapture evidenceCapture) {
+        this(evidenceCapture, false);
+    }
+
+    private LiveBPreviewService(RasterEvidenceCapture evidenceCapture, boolean currentBCaptures) {
         this.evidenceCapture = Objects.requireNonNull(evidenceCapture, "evidenceCapture");
+        this.currentBCaptures = currentBCaptures;
+    }
+
+    /** Creates the ordinary interactive capture policy with source-bound B dispatch. */
+    public static LiveBPreviewService current() {
+        return new LiveBPreviewService(new RasterEvidenceCapture(), true);
     }
     private static final double WEB_MERCATOR_RADIUS = 6_378_137.0;
     private static final double MAXIMUM_JUNCTION_RELOCATION_METERS = 20.0;
@@ -717,7 +729,7 @@ public final class LiveBPreviewService {
         TrackerMode engine = config.heatmap().trackerMode();
         String settingsHash = hash(config.heatmap().toRedactedJson(), config.cleanup().toRedactedJson(),
                 permissions.canonicalIdentity());
-        String parameterHash = newCaptureParameterHash(engine, config.heatmap().alignmentMode(), false);
+        String parameterHash = captureParameterHash(engine, config.heatmap().alignmentMode(), false);
         String snapshotId = "live-modern-network-" + hash(Long.toString(selection.way().getUniqueId()),
                 source.toString(), settingsHash).substring(0, 16);
         NetworkSnapshotCapture.Specification specification = new NetworkSnapshotCapture.Specification(
@@ -1363,7 +1375,7 @@ public final class LiveBPreviewService {
             throw new IllegalArgumentException("Managed preview recovery permissions are required");
         }
         requireManagedSupported(selection, config);
-        String parameterHash = newCaptureParameterHash(config.heatmap().trackerMode(), config.heatmap().alignmentMode(), true);
+        String parameterHash = captureParameterHash(config.heatmap().trackerMode(), config.heatmap().alignmentMode(), true);
         List<GeographicPoint> source = selection.segmentNodes().stream()
                 .map(LiveBPreviewService::geographic).toList();
         LocalMetricFrame frame = ManagedModernPreviewSource.managedFrame(source,
@@ -1807,7 +1819,7 @@ public final class LiveBPreviewService {
                         ModernDiagnosticCounters.snapshot()).withProducedEvidenceProof(proof[0]), batch.totalUsage());
             }
             var produced=producedRequest(captured,evidence,null,budget);TraceRequest request=produced.request();
-            ModernTracePipeline.PipelineRun run = new ModernTracePipeline(new CorridorEngineAdapter(FIELD))
+            ModernTracePipeline.PipelineRun run = new ModernTracePipeline(new CorridorEngineAdapter(FIELD), usesCurrentB(captured))
                     .runWithUsage(request, evidence, captured.network(), options, cancellation,
                             request.corridorInput().filter(CorridorTraceInput::boundedBridgePolicy)
                                     .map(CorridorTraceInput::additionalFixedOccurrences).orElse(Set.of()));
@@ -2019,7 +2031,7 @@ public final class LiveBPreviewService {
         }
         cancellation.checkpoint();
             var produced=producedRequest(captured,evidence,partition,budget);TraceRequest fullRequest=produced.request();
-            ModernTracePipeline pipeline = new ModernTracePipeline(new CorridorEngineAdapter(FIELD));
+            ModernTracePipeline pipeline = new ModernTracePipeline(new CorridorEngineAdapter(FIELD), usesCurrentB(captured));
             IntervalTraceRequestFactory factory = new IntervalTraceRequestFactory();
             List<IntervalTraceBatch.IntervalRun> runs = new ArrayList<>();
             long remainingPairs = fullRequest.budgets().maximumPairVisits();
@@ -2522,9 +2534,20 @@ public final class LiveBPreviewService {
                 parameterIdentity(TrackerMode.CORRIDOR_AWARE)));
     }
 
+    private String captureParameterHash(TrackerMode engine, AlignmentMode mode, boolean managed) {
+        String baseline = newCaptureParameterHash(engine, mode, managed);
+        return currentBCaptures && engine == TrackerMode.PROBABILISTIC
+            ? hash(SOURCE_COHORT_B_CAPTURE_ID, baseline) : baseline;
+    }
+
+    static boolean usesCurrentB(Captured captured) {
+        if (captured.engine() != TrackerMode.PROBABILISTIC) return false;
+        var baseline = newCaptureParameterHash(captured.engine(), captured.geometryMode(), captured.managedRaster() != null);
+        return captured.parameterHash().equals(hash(SOURCE_COHORT_B_CAPTURE_ID, baseline));
+    }
+
     private static String newCaptureParameterHash(TrackerMode engine, AlignmentMode mode, boolean managed) {
         String historical=hash((managed?"managed-live-":"live-")+engine.name().toLowerCase(java.util.Locale.ROOT)+"-v2",parameterIdentity(engine));
-        if (engine == TrackerMode.PROBABILISTIC) return hash(SOURCE_COHORT_B_CAPTURE_ID, historical);
         if(engine==TrackerMode.CORRIDOR_AWARE && mode==AlignmentMode.PRECISE_SHAPE) return hash(CORRIDOR_A_CAPTURE_ID, historical);
         return historical;
     }

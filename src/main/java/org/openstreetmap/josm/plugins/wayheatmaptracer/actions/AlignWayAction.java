@@ -17,6 +17,7 @@ import java.util.Locale;
 import java.util.List;
 import java.util.ArrayList;
 import java.util.Optional;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.BenchmarkComparisonContract;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.diagnostics.replay.format15.FrozenReplayCodec;
 import java.util.Map;
 import java.util.Set;
@@ -214,9 +215,23 @@ public class AlignWayAction extends JosmAction {
                 ModernAlignmentInvocation invocation, AlignmentJob.JobContext context) throws Exception;
     }
 
+    /** Set by the offline host for a named frozen comparison. Preview observation is independent. */
+    public static final String FROZEN_B_BENCHMARK_INTENT_PROPERTY =
+        "wayheatmaptracer.benchmark.frozenBCaptureIntent";
+
+    static boolean frozenBCaptureRequested() {
+        String contract = System.getProperty(FROZEN_B_BENCHMARK_INTENT_PROPERTY);
+        return BenchmarkComparisonContract.STRICT.identity().equals(contract)
+            || BenchmarkComparisonContract.RC10_APPROVED.identity().equals(contract);
+    }
+
+    private static LiveBPreviewService ordinaryPreviewService() {
+        return frozenBCaptureRequested() ? new LiveBPreviewService() : LiveBPreviewService.current();
+    }
+
     /** Production ordinary capture, compute, and current-owner publication assembly. */
     static final class OrdinaryModernAttemptAssembly {
-        private final LiveBPreviewService previewService = new LiveBPreviewService();
+        private final LiveBPreviewService previewService = ordinaryPreviewService();
 
         <S> AlignmentJob.StartResult<LiveBPreviewService.Computed> start(
                 PreviewSessionController<LiveBPreviewService.Computed> session,
@@ -478,7 +493,7 @@ public class AlignWayAction extends JosmAction {
     /** Whether this action created and therefore closes its private fallback preview session. */
     private final boolean ownsLivePreviewSession;
     /** Stateless exact capture and production B pipeline adapter. */
-    private final LiveBPreviewService livePreviewService = new LiveBPreviewService();
+    private final LiveBPreviewService livePreviewService = ordinaryPreviewService();
     /** Real ordinary capture/compute assembly shared by every modern engine. */
     private final OrdinaryModernAttemptAssembly ordinaryAttemptAssembly =
             new OrdinaryModernAttemptAssembly();

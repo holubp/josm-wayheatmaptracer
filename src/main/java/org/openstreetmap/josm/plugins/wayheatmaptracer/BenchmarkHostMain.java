@@ -27,6 +27,7 @@ import org.openstreetmap.josm.gui.progress.NullProgressMonitor;
 import org.openstreetmap.josm.io.OsmReader;
 import org.openstreetmap.josm.plugins.PluginInformation;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.config.PluginPreferences;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.actions.AlignWayAction;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.actions.OrdinaryActionBenchmarkObserver;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.diagnostics.replay.format15.Format15ArchiveReader;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.diagnostics.replay.format15.FrozenReplayCodec;
@@ -114,6 +115,9 @@ public final class BenchmarkHostMain {
             throw new IllegalArgumentException("Unknown benchmark host mode");
         }
         System.setProperty("wayheatmaptracer.benchmark.mode", args[7]);
+        BenchmarkComparisonContract contract = BenchmarkComparisonContract.parse(System.getProperty(
+                "wayheatmaptracer.benchmark.comparisonContract", BenchmarkComparisonContract.STRICT.identity()));
+        System.setProperty(AlignWayAction.FROZEN_B_BENCHMARK_INTENT_PROPERTY, contract.identity());
         if (java.awt.GraphicsEnvironment.isHeadless()) {
             throw new IllegalStateException("Real JOSM GUI display is unavailable");
         }
@@ -173,8 +177,6 @@ public final class BenchmarkHostMain {
                 slideConfig, fixtureSource.sourceIdentity()));
         var actual = seed.network();
         var frozen = historical.network();
-        BenchmarkComparisonContract contract = BenchmarkComparisonContract.parse(System.getProperty(
-                "wayheatmaptracer.benchmark.comparisonContract", BenchmarkComparisonContract.STRICT.identity()));
         if (contract == BenchmarkComparisonContract.RC10_APPROVED) {
             var reference = readBaselineReference(historical, args[6].split(":", 2)[0]);
             requireNativeBaselineCapture(reference, seed);
@@ -206,7 +208,7 @@ public final class BenchmarkHostMain {
             var menu = MainApplication.getMenu().moreToolsMenu;
             for (var component : menu.getMenuComponents()) {
                 if (component instanceof javax.swing.JMenuItem item
-                        && item.getAction() instanceof org.openstreetmap.josm.plugins.wayheatmaptracer.actions.AlignWayAction action
+                        && item.getAction() instanceof AlignWayAction action
                         && action.forcedAlignmentMode() == null) {
                     action.actionPerformed(null);
                     return;

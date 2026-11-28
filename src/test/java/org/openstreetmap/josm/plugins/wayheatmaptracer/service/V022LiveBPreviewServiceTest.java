@@ -1465,7 +1465,8 @@ class V022LiveBPreviewServiceTest {
     @Test
     void normalBCapturePinsDispatchIntentAndRetainsCompoundCaptureHashes() throws Exception {
         Fixture fixture = fixture();
-        LiveBPreviewService service = new LiveBPreviewService();
+        LiveBPreviewService historical = new LiveBPreviewService();
+        LiveBPreviewService current = LiveBPreviewService.current();
         for (TrackerMode engine : List.of(TrackerMode.PROBABILISTIC, TrackerMode.LEGACY_THEN_B)) {
             for (AlignmentMode mode : List.of(AlignmentMode.PRECISE_SHAPE, AlignmentMode.MOVE_EXISTING_NODES)) {
                 var base = config(engine);
@@ -1473,25 +1474,32 @@ class V022LiveBPreviewServiceTest {
                 var managedBase = managedConfig();
                 var managedConfig = new AlignmentConfig(managedBase.heatmap().withTrackerMode(engine)
                         .withAlignmentMode(mode), managedBase.cleanup());
-                var visible = new LiveBPreviewService.Captured[1];
-                var managed = new LiveBPreviewService.ManagedCaptureSeed[1];
+                var visible = new LiveBPreviewService.Captured[2];
+                var managed = new LiveBPreviewService.ManagedCaptureSeed[2];
                 SwingUtilities.invokeAndWait(() -> {
-                    visible[0] = service.capture(fixture.dataSet(), fixture.selection(), raster(), visibleConfig);
-                    managed[0] = service.captureManagedSeed(fixture.dataSet(), fixture.selection(),
+                    visible[0] = historical.capture(fixture.dataSet(), fixture.selection(), raster(), visibleConfig);
+                    managed[0] = historical.captureManagedSeed(fixture.dataSet(), fixture.selection(),
+                            managedConfig, "synthetic-released-b-source");
+                    visible[1] = current.capture(fixture.dataSet(), fixture.selection(), raster(), visibleConfig);
+                    managed[1] = current.captureManagedSeed(fixture.dataSet(), fixture.selection(),
                             managedConfig, "synthetic-released-b-source");
                 });
                 String name = engine.name().toLowerCase(java.util.Locale.ROOT);
                 String identity = LiveBPreviewService.parameterIdentity(engine);
                 String visibleHistorical = independentHash("live-" + name + "-v2", identity);
                 String managedHistorical = independentHash("managed-live-" + name + "-v2", identity);
+                assertEquals(visibleHistorical, visible[0].parameterHash());
+                assertEquals(managedHistorical, managed[0].parameterHash());
+                assertFalse(LiveBPreviewService.usesCurrentB(visible[0]));
+                assertEquals(engine == TrackerMode.PROBABILISTIC, LiveBPreviewService.usesCurrentB(visible[1]));
                 if (engine == TrackerMode.PROBABILISTIC) {
                     assertEquals(independentHash("engine-b-source-cohort-dispatch-v1", visibleHistorical),
-                        visible[0].parameterHash());
+                        visible[1].parameterHash());
                     assertEquals(independentHash("engine-b-source-cohort-dispatch-v1", managedHistorical),
-                        managed[0].parameterHash());
+                        managed[1].parameterHash());
                 } else {
-                    assertEquals(visibleHistorical, visible[0].parameterHash());
-                    assertEquals(managedHistorical, managed[0].parameterHash());
+                    assertEquals(visibleHistorical, visible[1].parameterHash());
+                    assertEquals(managedHistorical, managed[1].parameterHash());
                 }
             }
         }

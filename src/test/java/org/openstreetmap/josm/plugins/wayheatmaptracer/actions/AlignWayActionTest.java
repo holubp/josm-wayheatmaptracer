@@ -32,6 +32,7 @@ import org.openstreetmap.josm.data.projection.Projections;
 import org.openstreetmap.josm.spi.preferences.Config;
 import org.openstreetmap.josm.spi.preferences.MemoryPreferences;
 
+import org.openstreetmap.josm.plugins.wayheatmaptracer.BenchmarkComparisonContract;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.LiveBPreviewService;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.AlignmentService;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.CancellationProbe;
@@ -89,6 +90,30 @@ import org.openstreetmap.josm.spi.preferences.IBaseDirectories;
 import org.openstreetmap.josm.spi.preferences.MemoryPreferences;
 /** Verifies action-level candidate selection before the modeless preview opens. */
 class AlignWayActionTest {
+    @Test
+    void observingTheOrdinaryActionDoesNotSelectFrozenB() {
+        String receiptKey = "wayheatmaptracer.benchmark.receipt";
+        String intentKey = AlignWayAction.FROZEN_B_BENCHMARK_INTENT_PROPERTY;
+        String oldReceipt = System.getProperty(receiptKey);
+        String oldIntent = System.getProperty(intentKey);
+        try {
+            System.setProperty(receiptKey, "observer-only");
+            System.clearProperty(intentKey);
+            assertFalse(AlignWayAction.frozenBCaptureRequested());
+            System.setProperty(intentKey, "current-production-preview");
+            assertFalse(AlignWayAction.frozenBCaptureRequested());
+            for (var contract : List.of(BenchmarkComparisonContract.STRICT, BenchmarkComparisonContract.RC10_APPROVED)) {
+                System.setProperty(intentKey, contract.identity());
+                assertTrue(AlignWayAction.frozenBCaptureRequested());
+            }
+        } finally {
+            if (oldReceipt == null) System.clearProperty(receiptKey);
+            else System.setProperty(receiptKey, oldReceipt);
+            if (oldIntent == null) System.clearProperty(intentKey);
+            else System.setProperty(intentKey, oldIntent);
+        }
+    }
+
     @Test
     void refinementApplyFailureDiagnosticsKeepBoundedSafeCauseAndBoundary() throws Exception {
         var method = AlignWayAction.class.getDeclaredMethod("recordRefinementApplyFailure", Throwable.class, boolean.class);
