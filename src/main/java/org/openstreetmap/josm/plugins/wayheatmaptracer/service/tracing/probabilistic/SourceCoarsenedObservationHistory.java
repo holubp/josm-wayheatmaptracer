@@ -179,25 +179,120 @@ final class SourceCoarsenedObservationHistory {
         UnprovedChart(String reason) { super(reason); }
     }
 
-    static QueryManifest freezeQueries(Context c,SourceContinuitySnapshot.Budget b,boolean requireDirect){
-        c.open(b);List<List<Band>> rows=new ArrayList<>();var profiles=c.scope.source().profiles();
-        for(var p:profiles){b.step();List<Band> values=new ArrayList<>();for(int i=0;i<p.modes().size();i++){b.step();var ref=new SourceContinuitySnapshot.SourceBandRef(p.profileIndex(),i);var mode=p.modes().get(i);if(mode.groupedParent()||c.produced.footprints().status(ref)!=SourceBandFootprints.Status.MEASURED)throw new UnprovedChart("Incomplete observed source footprint");var f=c.produced.footprints().measured(c.bound,ref);if(f.minimumOffset()>mode.coreMaximumMeters()||f.maximumOffset()<mode.coreMinimumMeters())throw new UnprovedChart("Disjoint observed footprint and core");values.add(new Band(ref,p.chainageMeters(),p.anchor(),p.normalUnit(),mode.coreMinimumMeters(),mode.coreMaximumMeters(),Math.min(f.minimumOffset(),mode.coreMinimumMeters()),Math.max(f.maximumOffset(),mode.coreMaximumMeters()),p.sourcePitchMeters(),"EXACT_TWO_SIDED_FLANK".equals(f.reason())));}values.sort(Comparator.comparingDouble(Band::coreMinimum));rows.add(List.copyOf(values));}
-        var proposal=orderedProposal(rows,b);if(proposal.status!=Status.COMPLETE)throw new UnprovedChart(proposal.status+" participating event chart");List<Link> links=new ArrayList<>();List<Approach> approaches=new ArrayList<>();Set<ProbabilisticProfileFactory.SourceEndpointScope.Query> all=new LinkedHashSet<>();
-        for(var edge:proposal.candidates(b)){b.step();var a=rows.get(edge.from.row()).stream().filter(x->x.ref.equals(edge.from)).findFirst().orElseThrow();var z=rows.get(edge.to.row()).stream().filter(x->x.ref.equals(edge.to)).findFirst().orElseThrow();
-            var purpose=edge.gap?ProbabilisticProfileFactory.SourceEndpointScope.Purpose.BOUNDED_MISSING:rows.get(edge.from.row()).size()==rows.get(edge.to.row()).size()?ProbabilisticProfileFactory.SourceEndpointScope.Purpose.OBSERVED_CONTINUATION:ProbabilisticProfileFactory.SourceEndpointScope.Purpose.SHARED_OBSERVATION;
-
-            var existing=existing(c,a,z,purpose);
-            if(requireDirect&&existing==null)throw new UnprovedChart("Missing current direct continuation");
-            var q=existing==null?nodePairs(c,purpose,c.scope.mode(a.ref),c.scope.mode(z.ref),b):List.<ProbabilisticProfileFactory.SourceEndpointScope.Query>of();all.addAll(q);links.add(new Link(a.ref,z.ref,edge.gap,q,existing));
+    static QueryManifest freezeQueries(Context c, SourceContinuitySnapshot.Budget b, boolean requireDirect) {
+        c.open(b);
+        var profiles = c.scope.source().profiles();
+        b.owner.reserve(Math.addExact(768L, Math.multiplyExact(128L, profiles.size())));
+        List<List<Band>> rows = new ArrayList<>(profiles.size());
+        for (var profile : profiles) {
+            b.step();
+            int modes = profile.modes().size();
+            b.owner.reserve(Math.addExact(128L, Math.multiplyExact(192L, modes)));
+            List<Band> values = new ArrayList<>(modes);
+            for (int index = 0; index < modes; index++) {
+                b.step();
+                var ref = new SourceContinuitySnapshot.SourceBandRef(profile.profileIndex(), index);
+                var mode = profile.modes().get(index);
+                if (mode.groupedParent() || c.produced.footprints().status(ref) != SourceBandFootprints.Status.MEASURED) {
+                    throw new UnprovedChart("Incomplete observed source footprint");
+                }
+                var footprint = c.produced.footprints().measured(c.bound, ref);
+                if (footprint.minimumOffset() > mode.coreMaximumMeters() || footprint.maximumOffset() < mode.coreMinimumMeters()) {
+                    throw new UnprovedChart("Disjoint observed footprint and core");
+                }
+                values.add(new Band(ref, profile.chainageMeters(), profile.anchor(), profile.normalUnit(),
+                    mode.coreMinimumMeters(), mode.coreMaximumMeters(),
+                    Math.min(footprint.minimumOffset(), mode.coreMinimumMeters()),
+                    Math.max(footprint.maximumOffset(), mode.coreMaximumMeters()), profile.sourcePitchMeters(),
+                    "EXACT_TWO_SIDED_FLANK".equals(footprint.reason())));
+            }
+            values.sort(Comparator.comparingDouble(Band::coreMinimum));
+            rows.add(List.copyOf(values));
         }
-        for(int port:new int[]{0,rows.size()-1})if(profiles.get(port).exactAnchorOffsetMeters().isPresent()){int step=port==0?1:-1,target=port+step;while(target>=0&&target<rows.size()&&rows.get(target).isEmpty()&&Math.abs(target-port)<=16)target+=step;if(target<0||target>=rows.size()||Math.abs(target-port)>16)throw new UnprovedChart("Incomplete current topology approach");for(var band:rows.get(target)){b.step();var anchor=c.scope.anchor(port,0);var mode=c.scope.mode(band.ref());var q=port<target?nodePairs(c,ProbabilisticProfileFactory.SourceEndpointScope.Purpose.TOPOLOGY_APPROACH,anchor,mode,b):nodePairs(c,ProbabilisticProfileFactory.SourceEndpointScope.Purpose.TOPOLOGY_APPROACH,mode,anchor,b);all.addAll(q);approaches.add(new Approach(port,band.ref(),q));}}
-        b.owner.reserve(256L+rows.size()*64L+links.size()*192L+all.size()*32L);return new QueryManifest(c,rows,links,approaches,new ArrayList<>(all),proposal);
+        var proposal = orderedProposal(rows, b);
+        if (proposal.status != Status.COMPLETE) throw new UnprovedChart(proposal.status + " participating event chart");
+        var candidates = proposal.candidates(b);
+        b.owner.reserve(Math.multiplyExact(192L, candidates.size()));
+        List<Link> links = new ArrayList<>(candidates.size());
+        List<Approach> approaches = new ArrayList<>();
+        Set<ProbabilisticProfileFactory.SourceEndpointScope.Query> all = new LinkedHashSet<>();
+        for (var edge : candidates) {
+            b.step();
+            var left = rows.get(edge.from.row());
+            var right = rows.get(edge.to.row());
+            var a = left.stream().filter(x -> x.ref.equals(edge.from)).findFirst().orElseThrow();
+            var z = right.stream().filter(x -> x.ref.equals(edge.to)).findFirst().orElseThrow();
+            var purpose = edge.gap ? ProbabilisticProfileFactory.SourceEndpointScope.Purpose.BOUNDED_MISSING
+                : left.size() == right.size() ? ProbabilisticProfileFactory.SourceEndpointScope.Purpose.OBSERVED_CONTINUATION
+                : ProbabilisticProfileFactory.SourceEndpointScope.Purpose.SHARED_OBSERVATION;
+            var existing = existing(c, a, z, purpose);
+            if (requireDirect && existing == null) throw new UnprovedChart("Missing current direct continuation");
+            var queries = existing == null ? nodePairs(c, purpose, c.scope.mode(a.ref), c.scope.mode(z.ref), b)
+                : List.<ProbabilisticProfileFactory.SourceEndpointScope.Query>of();
+            // The manifest's set and frozen query list are independent of each link's list.
+            if (!queries.isEmpty()) b.owner.reserve(Math.multiplyExact(128L, queries.size()));
+            all.addAll(queries);
+            links.add(new Link(a.ref, z.ref, edge.gap, queries, existing));
+        }
+        for (int port : new int[]{0, rows.size() - 1}) {
+            if (profiles.get(port).exactAnchorOffsetMeters().isEmpty()) continue;
+            int step = port == 0 ? 1 : -1;
+            int target = port + step;
+            while (target >= 0 && target < rows.size() && rows.get(target).isEmpty() && Math.abs(target - port) <= 16) {
+                target += step;
+            }
+            if (target < 0 || target >= rows.size() || Math.abs(target - port) > 16) {
+                throw new UnprovedChart("Incomplete current topology approach");
+            }
+            for (var band : rows.get(target)) {
+                b.step();
+                var anchor = c.scope.anchor(port, 0);
+                var mode = c.scope.mode(band.ref());
+                var purpose = ProbabilisticProfileFactory.SourceEndpointScope.Purpose.TOPOLOGY_APPROACH;
+                var queries = port < target ? nodePairs(c, purpose, anchor, mode, b)
+                    : nodePairs(c, purpose, mode, anchor, b);
+                b.owner.reserve(Math.addExact(192L, Math.multiplyExact(128L, queries.size())));
+                all.addAll(queries);
+                approaches.add(new Approach(port, band.ref(), queries));
+            }
+        }
+        return new QueryManifest(c, rows, links, approaches, new ArrayList<>(all), proposal);
     }
-    private static List<ProbabilisticProfileFactory.SourceEndpointScope.Query> nodePairs(Context c,ProbabilisticProfileFactory.SourceEndpointScope.Purpose purpose,ProbabilisticProfileFactory.SourceEndpointScope.Endpoint a,ProbabilisticProfileFactory.SourceEndpointScope.Endpoint z,SourceContinuitySnapshot.Budget b){List<ProbabilisticProfileFactory.SourceEndpointScope.Query> q=new ArrayList<>();for(var x:a.nodes())for(var y:z.nodes()){b.step();q.add(c.scope.query(purpose,x,y,b));}b.owner.reserve(64L+q.size()*16L);return List.copyOf(q);}
+
+    private static List<ProbabilisticProfileFactory.SourceEndpointScope.Query> nodePairs(Context c,
+            ProbabilisticProfileFactory.SourceEndpointScope.Purpose purpose,
+            ProbabilisticProfileFactory.SourceEndpointScope.Endpoint a,
+            ProbabilisticProfileFactory.SourceEndpointScope.Endpoint z, SourceContinuitySnapshot.Budget b) {
+        var from = a.nodes();
+        var to = z.nodes();
+        long pairs = Math.multiplyExact((long) from.size(), to.size());
+        b.owner.reserve(Math.addExact(96L, Math.multiplyExact(24L, pairs)));
+        List<ProbabilisticProfileFactory.SourceEndpointScope.Query> queries = new ArrayList<>(Math.toIntExact(pairs));
+        for (var x : from) {
+            for (var y : to) {
+                b.step();
+                queries.add(c.scope.query(purpose, x, y, b));
+            }
+        }
+        return List.copyOf(queries);
+    }
+
     /** MODE_CENTRE maps only to its original adjacent ordinary continuation, never an event/port/gap. */
     private static SourceBandFootprints.QueryContext existing(Context c,Band a,Band z,ProbabilisticProfileFactory.SourceEndpointScope.Purpose purpose){if(purpose!=ProbabilisticProfileFactory.SourceEndpointScope.Purpose.OBSERVED_CONTINUATION||z.ref().row()!=a.ref().row()+1)return null;var source=c.scope.source();var left=source.profiles().get(a.ref().row()).modes().get(a.ref().localOrdinal());var right=source.profiles().get(z.ref().row()).modes().get(z.ref().localOrdinal());for(var fact:c.produced.footprints().contexts()){c.budget.step();if(fact.kind()==SourceContinuitySnapshot.QueryKind.MODE_CENTRE&&fact.leftRow()==a.ref().row()&&fact.rightRow()==z.ref().row()&&fact.leftId().equals(left.id())&&fact.rightId().equals(right.id())&&fact.evidence()==source.evidence()&&fact.field()==source.field()&&fact.localization()==c.produced.footprints().parameters().localization()&&a.centre().equals(fact.left())&&z.centre().equals(fact.right())&&fact.result()>0)return fact;}return null;}
     static void preflightQueries(Context c,QueryManifest manifest,SourceContinuitySnapshot.Budget b){c.open(b);if(manifest.context!=c)throw new IllegalArgumentException("Foreign query manifest");c.query.admitQueries(manifest.queries,b);}
-    static List<ProbabilisticProfileFactory.SourceMeasurement> measureAll(Context c,QueryManifest manifest,SourceContinuitySnapshot.Budget b){preflightQueries(c,manifest,b);List<ProbabilisticProfileFactory.SourceMeasurement> result=new ArrayList<>();for(var q:manifest.queries){b.step();result.add(c.query.measureQuery(q,b));}b.owner.reserve(64L+result.size()*16L);return List.copyOf(result);}
+    static List<ProbabilisticProfileFactory.SourceMeasurement> measureAll(Context c, QueryManifest manifest,
+            SourceContinuitySnapshot.Budget b) {
+        preflightQueries(c, manifest, b);
+        int size = manifest.queries.size();
+        b.owner.reserve(Math.addExact(96L, Math.multiplyExact(24L, size)));
+        List<ProbabilisticProfileFactory.SourceMeasurement> result = new ArrayList<>(size);
+        for (var query : manifest.queries) {
+            b.step();
+            result.add(c.query.measureQuery(query, b));
+        }
+        return List.copyOf(result);
+    }
+
     record EventEdge(SourceContinuitySnapshot.SourceBandRef from,SourceContinuitySnapshot.SourceBandRef to,boolean gap){}
 
     enum EventKind { CONTINUATION, SPLIT, MERGE, DISAPPEARANCE, RETURN }
@@ -219,38 +314,159 @@ final class SourceCoarsenedObservationHistory {
     }
     private record Slot(OrderedAlternative alternative,SourceContinuitySnapshot.SourceBandRef flank,SourceContinuitySnapshot.SourceBandRef left,SourceContinuitySnapshot.SourceBandRef right,boolean valid){}
     private record SlotSide(SourceContinuitySnapshot.SourceBandRef ref,boolean known){}
-    static OrderedProposal orderedProposal(List<List<Band>> input,SourceContinuitySnapshot.Budget b){
-        b.step();if(b.owner.isClosed())throw new IllegalStateException("Closed proposal owner");
-        List<List<Band>> rows=new ArrayList<>();for(int r=0;r<input.size();r++){List<Band> row=new ArrayList<>();Set<SourceContinuitySnapshot.SourceBandRef> refs=new HashSet<>();for(var band:input.get(r)){b.step();if(band.ref.row()!=r||!refs.add(band.ref))throw new IllegalArgumentException("Foreign/duplicate proposal band");row.add(band);}row.sort((a,z)->{b.step();return Double.compare(a.coreMinimum,z.coreMinimum);});rows.add(List.copyOf(row));}
-        List<List<OrderedAlternative>> boundaries=new ArrayList<>();Set<EventEdge> edges=new LinkedHashSet<>();List<Slot> deletes=new ArrayList<>(),returns=new ArrayList<>();
-        Status status=participatingChart(rows,b)?Status.COMPLETE:Status.INCOMPLETE;
-        for(int r=0;r+1<rows.size();r++){b.step();var left=rows.get(r);var right=rows.get(r+1);List<OrderedAlternative> alternatives=new ArrayList<>();
-            if(left.size()==right.size()){List<Primitive> primitives=new ArrayList<>();List<EventEdge> ordinary=new ArrayList<>();for(int i=0;i<left.size();i++)for(int j=0;j<right.size();j++){b.step();var a=left.get(i);var z=right.get(j);if(projectedOverlap(a,z)||i==j&&compatibleMotion(left,right,b)){ordinary.add(new EventEdge(a.ref,z.ref,false));primitives.add(new Primitive(EventKind.CONTINUATION,List.of(a.ref),List.of(z.ref)));}}alternatives.add(new OrderedAlternative("ordinary:"+r,r,primitives,ordinary));}
-            else if(!left.isEmpty()&&!right.isEmpty())edits(left,right,r,0,0,new ArrayList<>(),alternatives,b);
-            else alternatives.add(new OrderedAlternative("unavailable:"+r,r,List.of(),List.of()));
-            for(var alternative:alternatives){b.step();edges.addAll(alternative.edges);slots(alternative,left,right,deletes,returns,b);}
+    static OrderedProposal orderedProposal(List<List<Band>> input, SourceContinuitySnapshot.Budget b) {
+        b.step();
+        if (b.owner.isClosed()) throw new IllegalStateException("Closed proposal owner");
+        // Supports both the working containers and the frozen outer row/boundary arrays.
+        b.owner.reserve(Math.addExact(512L, Math.multiplyExact(128L, input.size())));
+        List<List<Band>> rows = new ArrayList<>(input.size());
+        for (int r = 0; r < input.size(); r++) {
+            var original = input.get(r);
+            b.owner.reserve(Math.addExact(128L, Math.multiplyExact(160L, original.size())));
+            List<Band> row = new ArrayList<>(original.size());
+            Set<SourceContinuitySnapshot.SourceBandRef> refs = new HashSet<>();
+            for (var band : original) {
+                b.step();
+                if (band.ref.row() != r || !refs.add(band.ref)) {
+                    throw new IllegalArgumentException("Foreign/duplicate proposal band");
+                }
+                row.add(band);
+            }
+            row.sort((a, z) -> {
+                b.step();
+                return Double.compare(a.coreMinimum, z.coreMinimum);
+            });
+            rows.add(List.copyOf(row));
+        }
+        List<List<OrderedAlternative>> boundaries = new ArrayList<>(Math.max(0, rows.size() - 1));
+        Set<EventEdge> edges = new LinkedHashSet<>();
+        List<Slot> deletes = new ArrayList<>();
+        List<Slot> returns = new ArrayList<>();
+        Status status = participatingChart(rows, b) ? Status.COMPLETE : Status.INCOMPLETE;
+        for (int r = 0; r + 1 < rows.size(); r++) {
+            b.step();
+            var left = rows.get(r);
+            var right = rows.get(r + 1);
+            // Working branch containers, including the largest temporary recursive prefix.
+            b.owner.reserve(256L + 16L * (left.size() + (long) right.size()));
+            List<OrderedAlternative> alternatives = new ArrayList<>();
+            if (left.size() == right.size()) {
+                List<Primitive> primitives = new ArrayList<>();
+                List<EventEdge> ordinary = new ArrayList<>();
+                for (int i = 0; i < left.size(); i++) {
+                    for (int j = 0; j < right.size(); j++) {
+                        b.step();
+                        var a = left.get(i);
+                        var z = right.get(j);
+                        if (projectedOverlap(a, z) || i == j && compatibleMotion(left, right, b)) {
+                            b.owner.reserve(320L);
+                            ordinary.add(new EventEdge(a.ref, z.ref, false));
+                            primitives.add(new Primitive(EventKind.CONTINUATION, List.of(a.ref), List.of(z.ref)));
+                        }
+                    }
+                }
+                alternatives.add(new OrderedAlternative("ordinary:" + r, r, primitives, ordinary));
+            } else if (!left.isEmpty() && !right.isEmpty()) {
+                edits(left, right, r, 0, 0, new ArrayList<>(), alternatives, b);
+            } else {
+                alternatives.add(new OrderedAlternative("unavailable:" + r, r, List.of(), List.of()));
+            }
+            for (var alternative : alternatives) {
+                b.step();
+                // Both the mutable edge index and its independent frozen copy can retain these keys.
+                if (!alternative.edges.isEmpty()) b.owner.reserve(Math.multiplyExact(192L, alternative.edges.size()));
+                edges.addAll(alternative.edges);
+                slots(alternative, left, right, deletes, returns, b);
+            }
             boundaries.add(List.copyOf(alternatives));
         }
-        List<GapChoice> gaps=new ArrayList<>();
-        for(var deletion:deletes)for(var returning:returns){b.step();if(!deletion.valid||!returning.valid)continue;var a=deletion.flank;var z=returning.flank;if(z.row()<=a.row()+1||z.row()-a.row()>16||rows.get(z.row()).get(0).chainage-rows.get(a.row()).get(0).chainage>20)continue;
-            if(!outsidePath(boundaries,a.row()+1,z.row()-1,deletion.left,deletion.right,returning.left,returning.right,b))continue;
-            var edge=new EventEdge(a,z,true);gaps.add(new GapChoice(edge,deletion.alternative.id,returning.alternative.id,deletion.left,deletion.right,returning.left,returning.right));edges.add(edge);
+        List<GapChoice> gaps = new ArrayList<>();
+        for (var deletion : deletes) {
+            for (var returning : returns) {
+                b.step();
+                if (!deletion.valid || !returning.valid) continue;
+                var a = deletion.flank;
+                var z = returning.flank;
+                if (z.row() <= a.row() + 1 || z.row() - a.row() > 16
+                        || rows.get(z.row()).get(0).chainage - rows.get(a.row()).get(0).chainage > 20) continue;
+                if (!outsidePath(boundaries, a.row() + 1, z.row() - 1, deletion.left, deletion.right,
+                        returning.left, returning.right, b)) continue;
+                b.owner.reserve(384L);
+                var edge = new EventEdge(a, z, true);
+                gaps.add(new GapChoice(edge, deletion.alternative.id, returning.alternative.id,
+                    deletion.left, deletion.right, returning.left, returning.right));
+                edges.add(edge);
+            }
         }
-        for(var row:rows)for(var ignored:row)b.step();for(var row:boundaries)for(var ignored:row)b.step();for(var ignored:edges)b.step();for(var ignored:gaps)b.step();b.owner.reserve(512L+rows.size()*64L+edges.size()*96L+gaps.size()*128L);return new OrderedProposal(b,rows,boundaries,gaps,edges,status);
+        for (var row : rows) for (var ignored : row) b.step();
+        for (var row : boundaries) for (var ignored : row) b.step();
+        for (var ignored : edges) b.step();
+        for (var ignored : gaps) b.step();
+        return new OrderedProposal(b, rows, boundaries, gaps, edges, status);
     }
-    private static void edits(List<Band> left,List<Band> right,int boundary,int i,int j,List<Primitive> prefix,List<OrderedAlternative> result,SourceContinuitySnapshot.Budget b){
-        b.step();if(i==left.size()&&j==right.size()){List<EventEdge> edges=new ArrayList<>();for(var primitive:prefix)for(var a:primitive.from)for(var z:primitive.to){b.step();edges.add(new EventEdge(a,z,false));}for(var ignored:prefix)b.step();for(var ignored:edges)b.step();b.owner.reserve(128L+prefix.size()*128L+edges.size()*64L);result.add(new OrderedAlternative("event:"+boundary+":"+result.size(),boundary,prefix,edges));return;}
-        if(left.size()<right.size()){
-            if(i<left.size())for(int size=1;size<=right.size()-j-(left.size()-i-1);size++){b.step();var to=right.subList(j,j+size).stream().map(Band::ref).toList();prefix.add(new Primitive(size==1?EventKind.CONTINUATION:EventKind.SPLIT,List.of(left.get(i).ref),to));edits(left,right,boundary,i+1,j+size,prefix,result,b);prefix.remove(prefix.size()-1);}
-            if(j<right.size()&&right.size()-j>left.size()-i){prefix.add(new Primitive(EventKind.RETURN,List.of(),List.of(right.get(j).ref)));edits(left,right,boundary,i,j+1,prefix,result,b);prefix.remove(prefix.size()-1);}
-        }else{
-            if(j<right.size())for(int size=1;size<=left.size()-i-(right.size()-j-1);size++){b.step();var from=left.subList(i,i+size).stream().map(Band::ref).toList();prefix.add(new Primitive(size==1?EventKind.CONTINUATION:EventKind.MERGE,from,List.of(right.get(j).ref)));edits(left,right,boundary,i+size,j+1,prefix,result,b);prefix.remove(prefix.size()-1);}
-            if(i<left.size()&&left.size()-i>right.size()-j){prefix.add(new Primitive(EventKind.DISAPPEARANCE,List.of(left.get(i).ref),List.of()));edits(left,right,boundary,i+1,j,prefix,result,b);prefix.remove(prefix.size()-1);}
+
+    private static void edits(List<Band> left, List<Band> right, int boundary, int i, int j,
+            List<Primitive> prefix, List<OrderedAlternative> result, SourceContinuitySnapshot.Budget b) {
+        b.step();
+        if (i == left.size() && j == right.size()) {
+            b.owner.reserve(256L + 32L * prefix.size());
+            List<EventEdge> edges = new ArrayList<>();
+            for (var primitive : prefix) {
+                for (var a : primitive.from) {
+                    for (var z : primitive.to) {
+                        b.step();
+                        b.owner.reserve(96L);
+                        edges.add(new EventEdge(a, z, false));
+                    }
+                }
+            }
+            for (var ignored : prefix) b.step();
+            for (var ignored : edges) b.step();
+            result.add(new OrderedAlternative("event:" + boundary + ":" + result.size(), boundary, prefix, edges));
+            return;
+        }
+        if (left.size() < right.size()) {
+            if (i < left.size()) {
+                for (int size = 1; size <= right.size() - j - (left.size() - i - 1); size++) {
+                    b.step();
+                    b.owner.reserve(192L + 24L * size);
+                    var to = right.subList(j, j + size).stream().map(Band::ref).toList();
+                    prefix.add(new Primitive(size == 1 ? EventKind.CONTINUATION : EventKind.SPLIT,
+                        List.of(left.get(i).ref), to));
+                    edits(left, right, boundary, i + 1, j + size, prefix, result, b);
+                    prefix.remove(prefix.size() - 1);
+                }
+            }
+            if (j < right.size() && right.size() - j > left.size() - i) {
+                b.owner.reserve(192L);
+                prefix.add(new Primitive(EventKind.RETURN, List.of(), List.of(right.get(j).ref)));
+                edits(left, right, boundary, i, j + 1, prefix, result, b);
+                prefix.remove(prefix.size() - 1);
+            }
+        } else {
+            if (j < right.size()) {
+                for (int size = 1; size <= left.size() - i - (right.size() - j - 1); size++) {
+                    b.step();
+                    b.owner.reserve(192L + 24L * size);
+                    var from = left.subList(i, i + size).stream().map(Band::ref).toList();
+                    prefix.add(new Primitive(size == 1 ? EventKind.CONTINUATION : EventKind.MERGE,
+                        from, List.of(right.get(j).ref)));
+                    edits(left, right, boundary, i + size, j + 1, prefix, result, b);
+                    prefix.remove(prefix.size() - 1);
+                }
+            }
+            if (i < left.size() && left.size() - i > right.size() - j) {
+                b.owner.reserve(192L);
+                prefix.add(new Primitive(EventKind.DISAPPEARANCE, List.of(left.get(i).ref), List.of()));
+                edits(left, right, boundary, i + 1, j, prefix, result, b);
+                prefix.remove(prefix.size() - 1);
+            }
         }
     }
+
     private static void slots(OrderedAlternative alternative,List<Band> left,List<Band> right,List<Slot> deletes,List<Slot> returns,SourceContinuitySnapshot.Budget b){
-        for(var primitive:alternative.primitives){b.step();if(primitive.kind==EventKind.DISAPPEARANCE){var ref=primitive.from.get(0);int index=left.stream().map(Band::ref).toList().indexOf(ref);var a=outside(alternative,left,index,-1,true,b);var z=outside(alternative,left,index,1,true,b);deletes.add(new Slot(alternative,ref,a.ref,z.ref,a.known&&z.known));}
-            if(primitive.kind==EventKind.RETURN){var ref=primitive.to.get(0);int index=right.stream().map(Band::ref).toList().indexOf(ref);var a=outside(alternative,right,index,-1,false,b);var z=outside(alternative,right,index,1,false,b);returns.add(new Slot(alternative,ref,a.ref,z.ref,a.known&&z.known));}}
+        for(var primitive:alternative.primitives){b.step();if(primitive.kind==EventKind.DISAPPEARANCE){b.owner.reserve(256L+16L*left.size());var ref=primitive.from.get(0);int index=left.stream().map(Band::ref).toList().indexOf(ref);var a=outside(alternative,left,index,-1,true,b);var z=outside(alternative,left,index,1,true,b);deletes.add(new Slot(alternative,ref,a.ref,z.ref,a.known&&z.known));}
+            if(primitive.kind==EventKind.RETURN){b.owner.reserve(256L+16L*right.size());var ref=primitive.to.get(0);int index=right.stream().map(Band::ref).toList().indexOf(ref);var a=outside(alternative,right,index,-1,false,b);var z=outside(alternative,right,index,1,false,b);returns.add(new Slot(alternative,ref,a.ref,z.ref,a.known&&z.known));}}
     }
     /** The immediately surviving outside path must be one-to-one, never a guessed branch. */
     private static SlotSide outside(OrderedAlternative a,List<Band> row,int index,int direction,boolean forward,SourceContinuitySnapshot.Budget b){
@@ -259,9 +475,30 @@ final class SourceCoarsenedObservationHistory {
     }
     private record Outside(SourceContinuitySnapshot.SourceBandRef left,SourceContinuitySnapshot.SourceBandRef right){}
     private static boolean outsidePath(List<List<OrderedAlternative>> boundaries,int first,int last,SourceContinuitySnapshot.SourceBandRef left,SourceContinuitySnapshot.SourceBandRef right,SourceContinuitySnapshot.SourceBandRef wantedLeft,SourceContinuitySnapshot.SourceBandRef wantedRight,SourceContinuitySnapshot.Budget b){
-        Set<Outside> current=new LinkedHashSet<>();current.add(new Outside(left,right));
-        for(int r=first;r<last;r++){Set<Outside> next=new LinkedHashSet<>();for(var state:current)for(var alternative:boundaries.get(r)){b.step();var a=carry(alternative,state.left);var z=carry(alternative,state.right);if((state.left==null||a!=null)&&(state.right==null||z!=null)&&(a==null||!a.equals(z)))next.add(new Outside(a,z));}b.owner.reserve(64L+next.size()*64L);current=next;if(current.isEmpty())return false;}
-        return current.contains(new Outside(wantedLeft,wantedRight));
+        try (var scratch = b.owner.child("ordered-gap-outside-path")) {
+            scratch.reserve(320L);
+            Set<Outside> current = new LinkedHashSet<>();
+            current.add(new Outside(left, right));
+            for (int r = first; r < last; r++) {
+                scratch.reserve(128L);
+                Set<Outside> next = new LinkedHashSet<>();
+                for (var state : current) {
+                    for (var alternative : boundaries.get(r)) {
+                        b.step();
+                        var a = carry(alternative, state.left);
+                        var z = carry(alternative, state.right);
+                        if ((state.left == null || a != null) && (state.right == null || z != null)
+                                && (a == null || !a.equals(z))) {
+                            scratch.reserve(160L);
+                            next.add(new Outside(a, z));
+                        }
+                    }
+                }
+                current = next;
+                if (current.isEmpty()) return false;
+            }
+            return current.contains(new Outside(wantedLeft, wantedRight));
+        }
     }
     private static SourceContinuitySnapshot.SourceBandRef carry(OrderedAlternative alternative,SourceContinuitySnapshot.SourceBandRef from){if(from==null)return null;SourceContinuitySnapshot.SourceBandRef result=null;for(var primitive:alternative.primitives)if(primitive.from.contains(from)){if(primitive.from.size()!=1||primitive.to.size()!=1||result!=null)return null;result=primitive.to.get(0);}return result;}
     static Set<EventEdge> declaredCandidates(List<List<Band>> rows,SourceContinuitySnapshot.Budget b){return orderedProposal(rows,b).candidates(b);}

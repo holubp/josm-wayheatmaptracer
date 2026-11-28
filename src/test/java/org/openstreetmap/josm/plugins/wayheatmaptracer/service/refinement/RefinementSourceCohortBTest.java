@@ -3,6 +3,7 @@ package org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement;
 import static org.junit.jupiter.api.Assertions.*;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -19,6 +20,7 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.Cancellat
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.probabilistic.CoarsenedObservationPublicFixture;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.probabilistic.ProbabilisticExecutionPolicy;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.probabilistic.ProbabilisticProfileFactory;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.probabilistic.ProbabilisticTraceEngine;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.util.ModernDiagnosticCounters;
 
 class RefinementSourceCohortBTest {
@@ -26,7 +28,7 @@ class RefinementSourceCohortBTest {
         var ledger = AttemptMemoryLedger.production();
         try (var owner = ledger.rootOwner()) {
             var scene = CoarsenedObservationPublicFixture.render(owner);
-            var parent = parent(scene);
+            var parent = parent(scene, 25, 1);
             var evidence = scene.evidence();
             var entries = new AtomicInteger();
             ModernDiagnosticCounters.begin();
@@ -62,7 +64,7 @@ class RefinementSourceCohortBTest {
                 assertEquals(8_712L, counters.get("b.sourceCohort.hardPairsAdmitted").longValue());
                 assertEquals(1L, counters.get("b.sourceCohort.factoryEntries").longValue());
                 assertEquals(1L, counters.get("b.sourceCohort.nativeEntries").longValue());
-                assertTrue(counters.get("b.sourceCohort.preparation").longValue() <= 8_000_000);
+                assertEquals(2_021_113L, counters.get("b.sourceCohort.preparation").longValue());
             } finally {
                 ModernDiagnosticCounters.end();
             }
@@ -70,7 +72,76 @@ class RefinementSourceCohortBTest {
         assertEquals(0, ledger.currentBytes());
     }
 
-    private static ParentTraceReference parent(CoarsenedObservationPublicFixture.Scene scene) {
+    @Test void unprovedFixedPortChartUsesHistoricalRefineWithOneSourceCapture() {
+        var ledger = AttemptMemoryLedger.production();
+        try (var owner = ledger.rootOwner()) {
+            var scene = foldingPortChart();
+            var parent = parent(scene, 18, .25);
+            var evidence = scene.evidence();
+            RefinementEngineAdapter.Run run;
+            ModernDiagnosticCounters.begin();
+            try {
+                run = new RefinementEngineAdapter(TrackerMode.PROBABILISTIC, "scalar")
+                    .run(parent, evidence, TraceBudgets.defaults(), CancellationProbe.NONE, owner).value();
+                var counters = ModernDiagnosticCounters.snapshot();
+                assertEquals(1L, counters.get("b.sourceCohort.factoryEntries").longValue());
+                assertFalse(counters.containsKey("b.sourceCohort.nativeEntries"));
+                assertEquals(1, run.nativeCalls());
+            } finally {
+                ModernDiagnosticCounters.end();
+            }
+            var actual = run.nativeRun().orElseThrow();
+            assertTrue(actual.result().workAccounting().orElseThrow()
+                .hasPolicy(ProbabilisticExecutionPolicy.CURRENT_VERSION));
+            var historical = new ProbabilisticTraceEngine("scalar").traceRefinedWithUsage(
+                run.reference(), run.request(), evidence, parent.root().network(), CancellationProbe.NONE, owner);
+            try (var historicalOwner = historical.owner()) {
+                assertEquals(historical.value().result(), actual.result());
+                assertEquals(historical.value().usage(), actual.usage());
+            }
+        }
+        assertEquals(0L, ledger.currentBytes());
+    }
+
+    /** Both observed ridges lie beyond the tight turn's focal radius. The fixed offset zero does not. */
+    private static CoarsenedObservationPublicFixture.Scene foldingPortChart() {
+        String sourceId = "folding-port-chart";
+        double pitch = .25;
+        int side = 257;
+        double[] values = new double[side * side];
+        boolean[] valid = new boolean[values.length];
+        Arrays.fill(valid, true);
+        for (int y = 0; y < side; y++) {
+            double north = -32 + pitch * y;
+            for (int x = 0; x < side; x++) {
+                double east = -32 + pitch * x;
+                double first = StrictMath.exp(-2 * StrictMath.pow(north - 9, 2));
+                // Turn on a second separate ridge as the cross-sections move west.
+                double extent = Math.max(0, Math.min(1, -(east + 2)));
+                double second = extent * StrictMath.exp(-2 * StrictMath.pow(north - 13, 2));
+                values[y * side + x] = Math.min(1, .01 + .9 * first + .9 * second);
+            }
+        }
+        var field = new ScalarEvidenceField(side, side, values, valid,
+            new EvidenceFieldLineage(EvidenceFieldLineage.AcquisitionKind.SYNTHETIC,
+                EvidenceFieldLineage.DerivationKind.DIRECT_INTENSITY, sourceId,
+                EvidenceCorrelationGroup.SYNTHETIC_TRUTH, false));
+        var frame = LocalMetricFrame.certifiedEquirectangular(new GeographicPoint(0, 0),
+            new GeographicPoint(-1, -1), new GeographicPoint(1, 1));
+        var transform = new RasterMetricTransform(sourceId, RasterMetricTransform.OriginKind.VISIBLE_FIRST_PIXEL_CENTER,
+            new MetricPoint(-32, -32), pitch, 0, 0, pitch, 1);
+        var evidence = new EvidenceSnapshot(sourceId, frame, transform, EvidenceResolution.nativeSource(1, pitch),
+            MetricRegion.rectangle(-31, -31, 31, 31), MetricRegion.rectangle(-32, -32, 32, 32),
+            Map.of("scalar", field), sourceId);
+        var curve = new ArrayList<MetricPoint>();
+        for (int i = 0; i <= 40; i++) {
+            double angle = .8 * i / 40;
+            curve.add(new MetricPoint(4 * StrictMath.sin(angle), 4 * (1 - StrictMath.cos(angle))));
+        }
+        return new CoarsenedObservationPublicFixture.Scene(evidence, List.copyOf(curve));
+    }
+
+    private static ParentTraceReference parent(CoarsenedObservationPublicFixture.Scene scene, double radius, double step) {
         var evidence = scene.evidence();
         var frame = evidence.coordinateFrame();
         var way = PrimitiveKey.existing(PrimitiveKey.Type.WAY, 1);
@@ -99,9 +170,9 @@ class RefinementSourceCohortBTest {
         var network = new NetworkSnapshot("fixed-port-network", SnapshotRole.CAPTURED_BEFORE, "cohort-data", 1,
             closure, data, V022SnapshotFixtures.closedWorldReferrerWatches(data));
         var request = new TraceRequest(way, range, TrackerMode.LEGACY_V02, AlignmentMode.PRECISE_SHAPE,
-            RecoveryPermissions.disabled(25), TraceBudgets.defaults(), evidence.snapshotId(), evidence.canonicalHash(),
-            network.snapshotId(), network.canonicalHash(), "settings", "parameters", "refine-b", 1,
-            new ProbabilisticProfileFactory().profileChainage(original, 1), evidence.resolution());
+            RecoveryPermissions.disabled(radius), TraceBudgets.defaults(), evidence.snapshotId(), evidence.canonicalHash(),
+            network.snapshotId(), network.canonicalHash(), "settings", "parameters", "refine-b", step,
+            new ProbabilisticProfileFactory().profileChainage(original, step), evidence.resolution());
         var root = new RefinementRootAuthority(network, request, evidence,
             RefinementSessionTest.config(AlignmentMode.PRECISE_SHAPE), "EPSG:3857", evidence.sourceIdentity());
         List<ParentArc> arcs = new ArrayList<>();

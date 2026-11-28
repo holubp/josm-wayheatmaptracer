@@ -30,33 +30,10 @@ class V022SourceCohortWorkflowTest {
         var ledger = AttemptMemoryLedger.production();
         try (var owner = ledger.rootOwner()) {
             var cancel = CancellationProbe.NONE;
-            var geometry = EnsembleSourceRecipes.geometry("Resolved3");
-            var evidence = EnsembleSourceRecipes.render(geometry, cancel, owner).evidence();
-            var way = PrimitiveKey.existing(PrimitiveKey.Type.WAY, 1);
-            var keys = new ArrayList<PrimitiveKey>();
-            Map<PrimitiveKey, DetachedPrimitive> primitives = new LinkedHashMap<>();
-            var original = new ArrayList<MetricPoint>();
-            for (MetricPoint point : geometry.source()) {
-                var key = PrimitiveKey.existing(PrimitiveKey.Type.NODE, keys.size() + 1);
-                var geographic = evidence.coordinateFrame().toGeographic(point);
-                primitives.put(key, new DetachedNode(key, geographic, Map.of(), false, false));
-                keys.add(key);
-                original.add(evidence.coordinateFrame().toMetric(geographic));
-            }
-            primitives.put(way, new DetachedWay(way, keys, Map.of("highway", "path"), false, false));
-            var range = new OccurrenceRange(0, keys.size() - 1);
-            var region = evidence.decisionRegion();
-            var closure = new ClosureDescriptor(ClosureDescriptor.Scope.SELECTION_SAFETY, "cohort-direct",
-                primitives.keySet(), primitives.keySet(), Set.copyOf(keys), Set.of(), Set.of(),
-                Map.of(way, List.of(range)),
-                List.of(), region, region, false, true, true, true);
-            var network = new NetworkSnapshot("cohort-network", SnapshotRole.CAPTURED_BEFORE, "cohort-data", 1,
-                closure, primitives, V022SnapshotFixtures.closedWorldReferrerWatches(primitives));
-            var request = new TraceRequest(way, range, TrackerMode.PROBABILISTIC, AlignmentMode.PRECISE_SHAPE,
-                new RecoveryPermissions(false, 25, 25, JunctionPolicy.LEGACY_BOUNDED_MOVE, false),
-                TraceBudgets.defaults(), evidence.snapshotId(), evidence.canonicalHash(), network.snapshotId(),
-                network.canonicalHash(), "a".repeat(64), "b".repeat(64), "direct-b", 1,
-                new ProbabilisticProfileFactory().profileChainage(original, 1), evidence.resolution());
+            var fixture = balancedSource(owner);
+            var evidence = fixture.evidence();
+            var network = fixture.network();
+            var request = fixture.request();
             var options = new ModernTracePipeline.Options("scalar", GeometryCleanupConfig.disabled(), "native", 0);
             TraceHypothesisSet inference;
             ModernDiagnosticCounters.begin();
@@ -69,7 +46,8 @@ class V022SourceCohortWorkflowTest {
                 assertEquals(TraceHypothesisSet.Status.AMBIGUOUS, inference.status());
                 assertFalse(inference.hypotheses().isEmpty());
                 assertTrue(inference.hypotheses().stream().allMatch(route -> route.posteriorProbability().isEmpty()
-                    && route.diagnostics().containsKey("conditionalPathMass")));
+                    && route.diagnostics().containsKey("conditionalPathMass")
+                    && route.diagnostics().size() == ProbabilisticTraceEngine.diagnosticEntryCount(true)));
                 assertTrue(result.routes().stream().anyMatch(route ->
                     route.quality().disposition() == FinalGeometryEvaluator.Disposition.REVIEW_REQUIRED));
                 assertTrue(result.routes().stream().noneMatch(route ->
@@ -81,7 +59,7 @@ class V022SourceCohortWorkflowTest {
                 assertEquals(685_900L, counters.get("b.sourceCohort.originalPairSlotsReserved").longValue());
                 assertEquals(21_964L, counters.get("b.sourceCohort.hardPairsEntered").longValue());
                 assertEquals(21_964L, counters.get("b.sourceCohort.hardPairsAdmitted").longValue());
-                assertTrue(counters.get("b.sourceCohort.preparation").longValue() <= SourceContinuitySnapshot.Budget.MAX_UNITS);
+                assertEquals(3_072_988L, counters.get("b.sourceCohort.preparation").longValue());
             } finally {
                 ModernDiagnosticCounters.end();
             }
@@ -98,6 +76,83 @@ class V022SourceCohortWorkflowTest {
             assertEquals(inference, replayed.inference());
         }
         assertEquals(0, ledger.currentBytes());
+    }
+
+    @Test void nativeFailureReceiptRefusalPreservesChargedHardPairPrefix() {
+        var ledger = AttemptMemoryLedger.production();
+        try (var owner = ledger.rootOwner()) {
+            var fixture = balancedSource(owner);
+            long earlierBytes = ledger.currentBytes();
+            try (var pressureOwner = owner.child("test-native-receipt-pressure")) {
+                // The sealed kernel forwards cancelled() after the admitted native entry.
+                // Leave insufficient room for both execution accounting and its failure receipt.
+                var pressure = new CancellationProbe() {
+                    private AttemptMemoryLedger.Reservation hold;
+
+                    @Override public void checkpoint() { }
+
+                    @Override public boolean cancelled() {
+                        if (hold == null) {
+                            hold = pressureOwner.reserve(ledger.limitBytes() - ledger.currentBytes() - 64);
+                        }
+                        return false;
+                    }
+                };
+                ModernDiagnosticCounters.begin();
+                try {
+                    var result = ProbabilisticTraceEngine.current("scalar").traceWithUsage(
+                        fixture.request(), fixture.evidence(), fixture.network(), pressure, owner);
+                    try (var resultOwner = result.owner()) {
+                        var run = result.value();
+                        var counters = ModernDiagnosticCounters.snapshot();
+                        assertEquals(1L, counters.get("b.sourceCohort.nativeEntries").longValue());
+                        assertEquals(21_964L, counters.get("b.sourceCohort.hardPairsEntered").longValue());
+                        assertEquals(TraceHypothesisSet.Status.RESOURCE_LIMIT, run.result().status());
+                        assertTrue(run.result().explanation().contains("execution accounting")
+                            && run.result().explanation().contains("prevented a native RESOURCE_LIMIT result"));
+                        assertEquals(21_964L, run.usage().pairVisits());
+                        assertEquals(0L, run.usage().transitions());
+                    }
+                } finally {
+                    ModernDiagnosticCounters.end();
+                }
+            }
+            assertEquals(earlierBytes, ledger.currentBytes());
+        }
+        assertEquals(0L, ledger.currentBytes());
+    }
+
+    private record BalancedSource(TraceRequest request, EvidenceSnapshot evidence, NetworkSnapshot network) { }
+
+    private static BalancedSource balancedSource(AttemptMemoryLedger.Owner owner) {
+        var geometry = EnsembleSourceRecipes.geometry("Resolved3");
+        var evidence = EnsembleSourceRecipes.render(geometry, CancellationProbe.NONE, owner).evidence();
+        var way = PrimitiveKey.existing(PrimitiveKey.Type.WAY, 1);
+        var keys = new ArrayList<PrimitiveKey>();
+        Map<PrimitiveKey, DetachedPrimitive> primitives = new LinkedHashMap<>();
+        var original = new ArrayList<MetricPoint>();
+        for (MetricPoint point : geometry.source()) {
+            var key = PrimitiveKey.existing(PrimitiveKey.Type.NODE, keys.size() + 1);
+            var geographic = evidence.coordinateFrame().toGeographic(point);
+            primitives.put(key, new DetachedNode(key, geographic, Map.of(), false, false));
+            keys.add(key);
+            original.add(evidence.coordinateFrame().toMetric(geographic));
+        }
+        primitives.put(way, new DetachedWay(way, keys, Map.of("highway", "path"), false, false));
+        var range = new OccurrenceRange(0, keys.size() - 1);
+        var region = evidence.decisionRegion();
+        var closure = new ClosureDescriptor(ClosureDescriptor.Scope.SELECTION_SAFETY, "cohort-direct",
+            primitives.keySet(), primitives.keySet(), Set.copyOf(keys), Set.of(), Set.of(),
+            Map.of(way, List.of(range)),
+            List.of(), region, region, false, true, true, true);
+        var network = new NetworkSnapshot("cohort-network", SnapshotRole.CAPTURED_BEFORE, "cohort-data", 1,
+            closure, primitives, V022SnapshotFixtures.closedWorldReferrerWatches(primitives));
+        var request = new TraceRequest(way, range, TrackerMode.PROBABILISTIC, AlignmentMode.PRECISE_SHAPE,
+            new RecoveryPermissions(false, 25, 25, JunctionPolicy.LEGACY_BOUNDED_MOVE, false),
+            TraceBudgets.defaults(), evidence.snapshotId(), evidence.canonicalHash(), network.snapshotId(),
+            network.canonicalHash(), "a".repeat(64), "b".repeat(64), "direct-b", 1,
+            new ProbabilisticProfileFactory().profileChainage(original, 1), evidence.resolution());
+        return new BalancedSource(request, evidence, network);
     }
 
 }

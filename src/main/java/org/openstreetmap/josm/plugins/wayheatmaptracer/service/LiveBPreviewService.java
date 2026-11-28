@@ -2500,6 +2500,8 @@ public final class LiveBPreviewService {
                 (argb >>> 8) & 0xff, argb & 0xff, alpha, mode);
     }
 
+    /** Current normal B selection intent. The actual cohort or historical route is recorded after execution. */
+    private static final String SOURCE_COHORT_B_CAPTURE_ID = "engine-b-source-cohort-dispatch-v1";
     private static final String CORRIDOR_A_R3_CAPTURE_ID = "corridor-a-r3-owned-bounded-bridge-v1";
     private static final String CORRIDOR_A_R4_CAPTURE_ID = "corridor-a-r4-owned-gap-domain-v1";
     private static final String CORRIDOR_A_R5_CAPTURE_ID = "corridor-a-r5-owned-observed-shoulder-v1";
@@ -2522,6 +2524,7 @@ public final class LiveBPreviewService {
 
     private static String newCaptureParameterHash(TrackerMode engine, AlignmentMode mode, boolean managed) {
         String historical=hash((managed?"managed-live-":"live-")+engine.name().toLowerCase(java.util.Locale.ROOT)+"-v2",parameterIdentity(engine));
+        if (engine == TrackerMode.PROBABILISTIC) return hash(SOURCE_COHORT_B_CAPTURE_ID, historical);
         if(engine==TrackerMode.CORRIDOR_AWARE && mode==AlignmentMode.PRECISE_SHAPE) return hash(CORRIDOR_A_CAPTURE_ID, historical);
         return historical;
     }

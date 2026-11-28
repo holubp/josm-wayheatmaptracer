@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalDouble;
 import java.util.Set;
 import org.junit.jupiter.api.Test;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.util.ModernDiagnosticCounters;
@@ -113,6 +114,42 @@ class V022SourceBoundPreparationTest {
             assertEquals(0, work.hardAdmitted);
         }
         assertEquals(0, ledger.currentBytes());
+    }
+
+    @Test void orderedProposalRefusesUnfundedContainersBeforeBandTraversal() {
+        var normal = new MetricPoint(0, 1);
+        var first = new SourceCoarsenedObservationHistory.Band(new SourceContinuitySnapshot.SourceBandRef(0, 0),
+            0, new MetricPoint(0, 0), normal, -.25, .25, -.5, .5, .25);
+        var next = new SourceCoarsenedObservationHistory.Band(new SourceContinuitySnapshot.SourceBandRef(1, 0),
+            1, new MetricPoint(1, 0), normal, -.25, .25, -.5, .5, .25);
+        var ledger = new AttemptMemoryLedger(767);
+        try (var owner = ledger.rootOwner()) {
+            var budget = new SourceContinuitySnapshot.Budget(CancellationProbe.NONE, owner);
+            assertThrows(AttemptMemoryLedger.ResourceLimitException.class, () ->
+                SourceCoarsenedObservationHistory.orderedProposal(List.of(List.of(first), List.of(next)), budget));
+            assertEquals(1L, budget.consumed(), "A refused outer inventory must never visit either band");
+            assertEquals(0L, ledger.currentBytes());
+        }
+    }
+
+    @Test void fixedPortQueryCanLoseTheChartProvedOnlyOverObservedFlanks() {
+        var ledger = AttemptMemoryLedger.production();
+        try (var owner = ledger.rootOwner()) {
+            var budget = new SourceContinuitySnapshot.Budget(CancellationProbe.NONE, owner);
+            var samples = List.of(new ProbabilisticProfile.Sample(3, .9, true),
+                new ProbabilisticProfile.Sample(4, .9, true));
+            var fixed = new ProbabilisticProfile(0, 0, new MetricPoint(0, 0), new MetricPoint(0, 1),
+                -1, 5, .25, true, .1, samples, List.of(), List.of(), OptionalDouble.of(0), List.of(), 0);
+            var inward = new ProbabilisticProfile(1, 1, new MetricPoint(1, 0), new MetricPoint(-.6, .8),
+                -1, 5, .25, true, .1, samples, List.of(), List.of(), OptionalDouble.empty(), List.of(), 0);
+            assertDoesNotThrow(() -> ProbabilisticProfileFactory.SourceEndpointScope
+                .requireChart(fixed, inward, 3, 4, budget));
+            var failure = assertThrowsExactly(SourceCoarsenedObservationHistory.UnprovedChart.class,
+                () -> ProbabilisticProfileFactory.SourceEndpointScope.requireChart(
+                    fixed, inward, fixed.exactAnchorOffsetMeters().orElseThrow(), 3, budget));
+            assertEquals("Source chart determinant changes sign", failure.getMessage());
+        }
+        assertEquals(0L, ledger.currentBytes());
     }
 
     @Test void meteredScalarReadPreservesBilinearEdgesAndHonoursCancellation() {

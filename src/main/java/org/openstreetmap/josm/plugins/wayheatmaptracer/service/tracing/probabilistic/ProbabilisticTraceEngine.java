@@ -234,7 +234,7 @@ public final class ProbabilisticTraceEngine implements BudgetReportingTraceEngin
         } catch (TraceMemoryLimitException exception) {
             Throwable cause = exception.getCause();
             if (!(cause instanceof AttemptMemoryLedger.ResourceLimitException limit)) throw exception;
-            work.pairVisits = exception.pairVisits();
+            work.nativePairVisits = exception.pairVisits();
             work.transitions = exception.transitions();
             return resourceFailure(request, exception.getMessage(), exception.stage(), limit,
                     work, engineOwner, candidateOwner, workingOwner);
@@ -260,7 +260,7 @@ public final class ProbabilisticTraceEngine implements BudgetReportingTraceEngin
             closeIfOpen(engineOwner, diagnosticFailure);
             Throwable cause = originalLimit == null ? refusal : originalLimit;
             if (originalLimit != null) cause.addSuppressed(refusal);
-            throw new TraceMemoryLimitException(stage, work.pairVisits, work.transitions,
+            throw new TraceMemoryLimitException(stage, work.pairVisits(), work.transitions,
                     engineOwner.currentBytes(), engineOwner.peakBytes(), refusal.limitBytes(),
                     cause);
         }
@@ -361,7 +361,7 @@ public final class ProbabilisticTraceEngine implements BudgetReportingTraceEngin
                         cohortBudget, progress).orElse(null);
                 } finally {
                     work.stateCount = progress.originalStates;
-                    work.pairVisits = progress.entered;
+                    work.hardPairVisits = progress.entered;
                     org.openstreetmap.josm.plugins.wayheatmaptracer.util.ModernDiagnosticCounters.record(
                         "b.sourceCohort.hardPairsEntered", progress.entered);
                     org.openstreetmap.josm.plugins.wayheatmaptracer.util.ModernDiagnosticCounters.record(
@@ -377,7 +377,7 @@ public final class ProbabilisticTraceEngine implements BudgetReportingTraceEngin
             return accountedRun(emptySet(request, TraceHypothesisSet.Status.NO_ROUTE,
                 "Selected source cohort could not prove its original graph: " + refusal.getMessage(),
                 work.stateCount, 0, candidateOwner),
-                work.pairVisits, 0, candidateOwner);
+                work.pairVisits(), 0, candidateOwner);
         }
         if (prepared == null && cohortOwner != null) cohortOwner.close();
         List<InferenceProfile> evaluated;
@@ -443,16 +443,15 @@ public final class ProbabilisticTraceEngine implements BudgetReportingTraceEngin
             "trace.continuationPositionsAdmitted", admittedContinuationPositions);
         long inferenceStarted = System.nanoTime();
         var solver = new ProbabilisticInference();
-        long preparationPairs = work.pairVisits;
         ProbabilisticInferenceResult inference = prepared == null
             ? solver.solve(evaluated, parameters, request.budgets(), evidence.decisionRegion(), cancellation, workingOwner,
                 ProbabilisticExecutionPolicy.Mode.EXACT_DOMINANCE_V2)
             : solver.solveSealedCosts(evaluated, parameters, prepared.nativeBudgets(), evidence.decisionRegion(),
                 cancellation, cohortOwner, prepared.costs(), (pairs, scores) -> {
-                    work.pairVisits = Math.addExact(preparationPairs, pairs);
+                    work.nativePairVisits = pairs;
                     work.transitions = scores;
                 });
-        work.pairVisits = Math.addExact(preparationPairs, inference.evaluatedPairVisits());
+        work.nativePairVisits = inference.evaluatedPairVisits();
         boolean conditional = prepared != null;
         work.transitions = inference.evaluatedTransitions();
         work.rawAlternatives = inference.rawPaths().size();
@@ -508,7 +507,7 @@ public final class ProbabilisticTraceEngine implements BudgetReportingTraceEngin
             "trace.maxStates", maximumStates);
         org.openstreetmap.josm.plugins.wayheatmaptracer.util.ModernDiagnosticCounters.record(
             "trace.hypotheses", hypotheses.size());
-        TraceEngineRun run = accountedRun(result, work.pairVisits,
+        TraceEngineRun run = accountedRun(result, work.pairVisits(),
                 inference.rawPaths().size(), candidateOwner);
         workingOwner.close();
         return run;
@@ -560,12 +559,17 @@ public final class ProbabilisticTraceEngine implements BudgetReportingTraceEngin
             "reliability.positionMax", maximumPosition);
     }
 
+    static int diagnosticEntryCount(boolean conditional) {
+        // Each route has fourteen shared entries and either a historical partition or three conditional entries.
+        return conditional ? 17 : 15;
+    }
+
     private List<TraceHypothesis> accountedHypotheses(ProbabilisticInferenceResult inference,
             List<ProbabilisticProfile> sampledProfiles, List<InferenceProfile> profiles,
             EvidenceSnapshot evidence,
             AttemptMemoryLedger.Owner resultOwner, AttemptMemoryLedger.Owner workingOwner, boolean conditional) {
         int hypothesisCount = inference.distinctPaths().size();
-        int diagnosticCount = conditional ? 16 : 15;
+        int diagnosticCount = diagnosticEntryCount(conditional);
         long outputBytes = ProbabilisticInference.listBytes(hypothesisCount);
         long temporaryBytes = ProbabilisticInference.listBytes(hypothesisCount) * 3L
                 + mapBytes(hypothesisCount);
@@ -853,7 +857,7 @@ public final class ProbabilisticTraceEngine implements BudgetReportingTraceEngin
         return ProbabilisticInference.allocated(owner,
                 AttemptMemoryLedger.objectBytes(24) + AttemptMemoryLedger.objectBytes(32),
                 "engine failure result", () -> {
-                    TraceWorkUsage usage = new TraceWorkUsage(work.pairVisits,
+                    TraceWorkUsage usage = new TraceWorkUsage(work.pairVisits(),
                             work.transitions, 0, 0);
                     return new TraceEngineRun(result, usage, owner.peakBytes());
                 });
@@ -861,9 +865,14 @@ public final class ProbabilisticTraceEngine implements BudgetReportingTraceEngin
 
     private static final class EngineWork {
         private long stateCount;
-        private long pairVisits;
+        private long hardPairVisits;
+        private long nativePairVisits;
         private long transitions;
         private int rawAlternatives;
+
+        private long pairVisits() {
+            return Math.addExact(hardPairVisits, nativePairVisits);
+        }
     }
 
     private static TraceHypothesisSet emptySet(TraceRequest request,

@@ -25,6 +25,7 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.service.evidence.Probabil
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.evidence.StrictScalarSampler;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.CancellationProbe;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.AttemptMemoryLedger;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.probabilistic.SourceCoarsenedObservationHistory.UnprovedChart;
 
 /** Samples full scalar cross-sections and extracts deterministic finite observation hypotheses. */
 public final class ProbabilisticProfileFactory {
@@ -1457,13 +1458,42 @@ public final class ProbabilisticProfileFactory {
             control(b);budget.step();if(purpose==null||from==null||to==null||from.endpoint.scope!=this||to.endpoint.scope!=this)throw new IllegalArgumentException("Foreign canonical source nodes");var key=new QueryKey(purpose,from,to);var previous=queries.get(key);if(previous!=null)return previous;int left=from.row(),right=to.row();var profiles=source().profiles();if(right<=left||right-left>16||profiles.get(right).chainageMeters()-profiles.get(left).chainageMeters()>20||(right!=left+1&&purpose!=Purpose.BOUNDED_MISSING&&purpose!=Purpose.TOPOLOGY_APPROACH))throw new IllegalArgumentException("Unsupported bounded source footprint");
             List<MetricPoint> points=new ArrayList<>();List<Double> noise=new ArrayList<>();long upper=0;owner.reserve(256L+(right-left+1L)*128L);double span=profiles.get(right).chainageMeters()-profiles.get(left).chainageMeters();if(!(span>0))throw new IllegalArgumentException("Nonprogressing factual chainage");
             for(int row=left;row<=right;row++){budget.step();var p=profiles.get(row);double part=(p.chainageMeters()-profiles.get(left).chainageMeters())/span,offset=from.offset+part*(to.offset-from.offset);if(offset<p.minimumOffsetMeters()||offset>p.maximumOffsetMeters()||!Double.isFinite(p.noiseFloor())||!(p.sourcePitchMeters()>0)||!p.nativePitchKnown())throw new IllegalArgumentException("Unavailable factual chart/noise/pitch");points.add(row==left?from.point:row==right?to.point:new MetricPoint(p.anchor().xMeters()+p.normalUnit().xMeters()*offset,p.anchor().yMeters()+p.normalUnit().yMeters()*offset));noise.add(p.noiseFloor());}
-            for(int i=0;i+1<points.size();i++){budget.step();var pa=profiles.get(left+i);var pb=profiles.get(left+i+1);double ua=from.offset+(pa.chainageMeters()-profiles.get(left).chainageMeters())/span*(to.offset-from.offset),ub=from.offset+(pb.chainageMeters()-profiles.get(left).chainageMeters())/span*(to.offset-from.offset);requireChart(pa,pb,Math.min(ua,ub),Math.max(ua,ub));if(!(points.get(i).distanceTo(points.get(i+1))>0))throw new IllegalArgumentException("Degenerate query geometry");var a=source().evidence().transform().metricToPixelCenter(points.get(i));var z=source().evidence().transform().metricToPixelCenter(points.get(i+1));long dda=Math.multiplyExact(2L,Math.addExact(2L,Math.addExact(gridCrossingCount(a.x(),z.x()),gridCrossingCount(a.y(),z.y()))));double count=StrictMath.ceil(points.get(i).distanceTo(points.get(i+1))/(.5*source().evidence().resolution().outputRasterPitchMeters()));if(!Double.isFinite(count)||count>Long.MAX_VALUE-1)throw new IllegalArgumentException("Source query overflow");upper=Math.addExact(upper,Math.addExact(dda,Math.max(1L,(long)count)+1));}
+            for(int i=0;i+1<points.size();i++){budget.step();var pa=profiles.get(left+i);var pb=profiles.get(left+i+1);double ua=from.offset+(pa.chainageMeters()-profiles.get(left).chainageMeters())/span*(to.offset-from.offset),ub=from.offset+(pb.chainageMeters()-profiles.get(left).chainageMeters())/span*(to.offset-from.offset);requireChart(pa,pb,Math.min(ua,ub),Math.max(ua,ub),budget);if(!(points.get(i).distanceTo(points.get(i+1))>0))throw new UnprovedChart("Degenerate query geometry");var a=source().evidence().transform().metricToPixelCenter(points.get(i));var z=source().evidence().transform().metricToPixelCenter(points.get(i+1));long dda=Math.multiplyExact(2L,Math.addExact(2L,Math.addExact(gridCrossingCount(a.x(),z.x()),gridCrossingCount(a.y(),z.y()))));double count=StrictMath.ceil(points.get(i).distanceTo(points.get(i+1))/(.5*source().evidence().resolution().outputRasterPitchMeters()));if(!Double.isFinite(count)||count>Long.MAX_VALUE-1)throw new IllegalArgumentException("Source query overflow");upper=Math.addExact(upper,Math.addExact(dda,Math.max(1L,(long)count)+1));}
             double reference=Double.NaN;if(!from.endpoint.anchor()||!to.endpoint.anchor()){reference=Double.POSITIVE_INFINITY;for(var endpoint:List.of(from.endpoint,to.endpoint))if(!endpoint.anchor()){var p=profiles.get(endpoint.row);var m=p.modes().get(endpoint.ref.localOrdinal());double maximum=0,tolerance=1e-9*Math.max(1,p.sourcePitchMeters());for(var sample:p.samples()){budget.step();if(sample.valid()&&sample.offsetMeters()+tolerance>=m.coreMinimumMeters()&&sample.offsetMeters()-tolerance<=m.coreMaximumMeters())maximum=Math.max(maximum,sample.intensity()-p.noiseFloor());}reference=Math.min(reference,maximum);}}
             for(int i=0;i<points.size();i++){budget.step();budget.step();}var result=new Query(this,purpose,from,to,points,noise,reference,upper);queries.put(key,result);return result;
         }
-        private void requireChart(ProbabilisticProfile a,ProbabilisticProfile b,double low,double high){
-            if(a.normalUnit().xMeters()*b.normalUnit().xMeters()+a.normalUnit().yMeters()*b.normalUnit().yMeters()<=0)throw new IllegalArgumentException("Unoriented source chart");double ax=b.anchor().xMeters()-a.anchor().xMeters(),ay=b.anchor().yMeters()-a.anchor().yMeters(),dx=b.normalUnit().xMeters()-a.normalUnit().xMeters(),dy=b.normalUnit().yMeters()-a.normalUnit().yMeters();
-            int sign=0;for(double t:new double[]{0,1})for(double u:new double[]{low,high}){budget.step();double x=ax+dx*u,y=ay+dy*u,nx=a.normalUnit().xMeters()+t*dx,ny=a.normalUnit().yMeters()+t*dy,det=x*ny-nx*y,scale=Math.max(Math.abs(x*ny),Math.abs(nx*y));if(!Double.isFinite(det)||!Double.isFinite(scale)||!(Math.abs(det)>16*Math.ulp(scale)))throw new IllegalArgumentException("Unproved participating source chart");int current=det>0?1:-1;if(sign!=0&&sign!=current)throw new IllegalArgumentException("Source chart determinant changes sign");sign=current;}
+        static void requireChart(ProbabilisticProfile a, ProbabilisticProfile b, double low, double high,
+                SourceContinuitySnapshot.Budget budget) {
+            var normal = a.normalUnit();
+            var nextNormal = b.normalUnit();
+            if (normal.xMeters() * nextNormal.xMeters() + normal.yMeters() * nextNormal.yMeters() <= 0) {
+                throw new UnprovedChart("Unoriented source chart");
+            }
+            double ax = b.anchor().xMeters() - a.anchor().xMeters();
+            double ay = b.anchor().yMeters() - a.anchor().yMeters();
+            double dx = nextNormal.xMeters() - normal.xMeters();
+            double dy = nextNormal.yMeters() - normal.yMeters();
+            int sign = 0;
+            for (double t : new double[]{0, 1}) {
+                for (double u : new double[]{low, high}) {
+                    budget.step();
+                    double x = ax + dx * u;
+                    double y = ay + dy * u;
+                    double nx = normal.xMeters() + t * dx;
+                    double ny = normal.yMeters() + t * dy;
+                    double determinant = x * ny - nx * y;
+                    double scale = Math.max(Math.abs(x * ny), Math.abs(nx * y));
+                    if (!Double.isFinite(determinant) || !Double.isFinite(scale)
+                            || !(Math.abs(determinant) > 16 * Math.ulp(scale))) {
+                        throw new UnprovedChart("Unproved participating source chart");
+                    }
+                    int current = determinant > 0 ? 1 : -1;
+                    if (sign != 0 && sign != current) {
+                        throw new UnprovedChart("Source chart determinant changes sign");
+                    }
+                    sign = current;
+                }
+            }
         }
     }
 

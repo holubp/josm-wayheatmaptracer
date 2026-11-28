@@ -1463,7 +1463,7 @@ class V022LiveBPreviewServiceTest {
     }
 
     @Test
-    void aOnlyReleaseKeepsHistoricalBAndHybridCaptureHashesInBothGeometryModes() throws Exception {
+    void normalBCapturePinsDispatchIntentAndRetainsCompoundCaptureHashes() throws Exception {
         Fixture fixture = fixture();
         LiveBPreviewService service = new LiveBPreviewService();
         for (TrackerMode engine : List.of(TrackerMode.PROBABILISTIC, TrackerMode.LEGACY_THEN_B)) {
@@ -1482,8 +1482,17 @@ class V022LiveBPreviewServiceTest {
                 });
                 String name = engine.name().toLowerCase(java.util.Locale.ROOT);
                 String identity = LiveBPreviewService.parameterIdentity(engine);
-                assertEquals(independentHash("live-" + name + "-v2", identity), visible[0].parameterHash());
-                assertEquals(independentHash("managed-live-" + name + "-v2", identity), managed[0].parameterHash());
+                String visibleHistorical = independentHash("live-" + name + "-v2", identity);
+                String managedHistorical = independentHash("managed-live-" + name + "-v2", identity);
+                if (engine == TrackerMode.PROBABILISTIC) {
+                    assertEquals(independentHash("engine-b-source-cohort-dispatch-v1", visibleHistorical),
+                        visible[0].parameterHash());
+                    assertEquals(independentHash("engine-b-source-cohort-dispatch-v1", managedHistorical),
+                        managed[0].parameterHash());
+                } else {
+                    assertEquals(visibleHistorical, visible[0].parameterHash());
+                    assertEquals(managedHistorical, managed[0].parameterHash());
+                }
             }
         }
     }
