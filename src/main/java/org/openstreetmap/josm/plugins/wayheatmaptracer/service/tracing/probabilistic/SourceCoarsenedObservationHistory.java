@@ -265,30 +265,6 @@ final class SourceCoarsenedObservationHistory {
     }
     private static SourceContinuitySnapshot.SourceBandRef carry(OrderedAlternative alternative,SourceContinuitySnapshot.SourceBandRef from){if(from==null)return null;SourceContinuitySnapshot.SourceBandRef result=null;for(var primitive:alternative.primitives)if(primitive.from.contains(from)){if(primitive.from.size()!=1||primitive.to.size()!=1||result!=null)return null;result=primitive.to.get(0);}return result;}
     static Set<EventEdge> declaredCandidates(List<List<Band>> rows,SourceContinuitySnapshot.Budget b){return orderedProposal(rows,b).candidates(b);}
-    private record ScopedHistory(History history,List<DecisionEdge> events){}
-    record AcceptedDecision(String identity,List<History> histories,List<DecisionEdge> events){AcceptedDecision{histories=List.copyOf(histories);events=List.copyOf(events);}}
-    private record OrderedResult(Status status,List<ScopedHistory> histories){}
-    static DeclaredResult analyzeOrderedDeclared(DeclaredHistoryFacts facts,SourceContinuitySnapshot.Budget b){var result=analyzeOrdered(facts,orderedProposal(facts.rows,b),b,"DECLARED_ORDERED_NOT_SOURCE_BOUND",Set.of());return new DeclaredResult(result.status,result.histories.stream().map(ScopedHistory::history).toList());}
-    private static OrderedResult analyzeOrdered(DeclaredHistoryFacts facts,OrderedProposal proposal,SourceContinuitySnapshot.Budget b,String origin,Set<Integer> topology){return analyzeOrderedDecision(facts.rows,facts.links,proposal,b,origin,topology,null);}
-    private static OrderedResult analyzeOrderedDecision(List<List<Band>> inputRows,List<? extends DecisionEdge> inputLinks,OrderedProposal proposal,SourceContinuitySnapshot.Budget b,String origin,Set<Integer> topology,java.util.function.Consumer<AcceptedDecision> observer){
-        proposal.open(b);if(proposal.status!=Status.COMPLETE)return new OrderedResult(proposal.status,List.of());Map<EventEdge,DecisionEdge> values=new LinkedHashMap<>();for(var fact:inputLinks){b.step();var key=new EventEdge(fact.from(),fact.to(),fact.to().row()!=fact.from().row()+1);if(!proposal.edges.contains(key))throw new IllegalArgumentException("Unproposed/foreign ordered receipt");if(values.putIfAbsent(key,fact)!=null)throw new IllegalArgumentException("Duplicate ordered receipt");}
-        List<ScopedHistory> histories=new ArrayList<>();boolean[] incomplete={false},capacity={false};walkAlternatives(proposal,0,new ArrayList<>(),choice->{
-            List<EventEdge> selected=new ArrayList<>();Set<String> ids=new HashSet<>();for(var a:choice){b.step();for(var edge:a.edges){b.step();selected.add(edge);}ids.add(a.id);}
-            List<GapChoice> gaps=new ArrayList<>();for(var gap:proposal.gaps){b.step();if(ids.contains(gap.deletion)&&ids.contains(gap.returning)&&selectedOutside(choice,gap,b))gaps.add(gap);}
-            List<Slot> deletes=new ArrayList<>(),returns=new ArrayList<>();for(var a:choice)slots(a,proposal.rows.get(a.boundary),proposal.rows.get(a.boundary+1),deletes,returns,b);
-            matchGaps(gaps,0,new ArrayList<>(),new HashSet<>(),new HashSet<>(),matching->{
-                List<EventEdge> edges=new ArrayList<>(selected);for(var gap:matching)edges.add(gap.edge);
-                List<DecisionEdge> admitted=admittedEvents(proposal,choice,matching,values,b);
-                if(admitted==null){incomplete[0]=true;return;}
-                for(var ignored:choice)b.step();for(var ignored:matching)b.step();String identity=origin+"|"+choice.stream().map(OrderedAlternative::id).toList()+"|"+matching.stream().map(GapChoice::edge).toList();
-                var result=analyzeDecision(inputRows,admitted,b,identity,topology,new LinkedHashSet<>(edges));if(result.status==Status.UNRESOLVED_CAPACITY){capacity[0]=true;return;}if(result.status!=Status.COMPLETE)incomplete[0]=true;if(observer!=null)observer.accept(new AcceptedDecision(identity,result.histories,List.copyOf(admitted)));
-                for(var h:result.histories){b.step();histories.add(new ScopedHistory(h,List.copyOf(admitted)));if(histories.size()>8){capacity[0]=true;return;}}
-            },b,capacity);
-        },b,capacity);
-        return capacity[0]?new OrderedResult(Status.UNRESOLVED_CAPACITY,List.of()):new OrderedResult(incomplete[0]||histories.isEmpty()?Status.INCOMPLETE:Status.COMPLETE,List.copyOf(histories));
-    }
-
-    static final String CONDITIONAL_F0_DIAGNOSTIC_V1="CONDITIONAL_F0_DIAGNOSTIC_V1";
     enum ScreenStatus { CLEAR, CONFLICT, UNKNOWN }
     record SelectedHistoryDescriptor(History history,List<String> boundaryChoices,List<EventEdge> gapChoices,String sourceSha,String ruleIdentity) {
         SelectedHistoryDescriptor {Objects.requireNonNull(history);boundaryChoices=List.copyOf(boundaryChoices);gapChoices=List.copyOf(gapChoices);Objects.requireNonNull(sourceSha);Objects.requireNonNull(ruleIdentity);}
@@ -410,10 +386,7 @@ final class SourceCoarsenedObservationHistory {
     }
 
     private static boolean selectedOutside(List<OrderedAlternative> choice,GapChoice gap,SourceContinuitySnapshot.Budget b){var left=gap.leftAfter;var right=gap.rightAfter;for(int r=gap.edge.from.row()+1;r<gap.edge.to.row()-1;r++){b.step();var alternative=choice.get(r);var a=carry(alternative,left);var z=carry(alternative,right);if(left!=null&&a==null||right!=null&&z==null||a!=null&&a.equals(z))return false;left=a;right=z;}return Objects.equals(left,gap.leftBefore)&&Objects.equals(right,gap.rightBefore);}
-    private static void walkAlternatives(OrderedProposal p,int row,List<OrderedAlternative> prefix,java.util.function.Consumer<List<OrderedAlternative>> accept,SourceContinuitySnapshot.Budget b,boolean[] stop){b.step();if(stop[0])return;if(row==p.boundaries.size()){accept.accept(List.copyOf(prefix));return;}for(var alternative:p.boundaries.get(row)){prefix.add(alternative);walkAlternatives(p,row+1,prefix,accept,b,stop);prefix.remove(prefix.size()-1);if(stop[0])return;}}
-    private static void matchGaps(List<GapChoice> gaps,int index,List<GapChoice> prefix,Set<SourceContinuitySnapshot.SourceBandRef> from,Set<SourceContinuitySnapshot.SourceBandRef> to,java.util.function.Consumer<List<GapChoice>> accept,SourceContinuitySnapshot.Budget b,boolean[] stop){
-        b.step();if(stop[0])return;if(index==gaps.size()){accept.accept(List.copyOf(prefix));return;}var gap=gaps.get(index);if(!from.contains(gap.edge.from)&&!to.contains(gap.edge.to)){from.add(gap.edge.from);to.add(gap.edge.to);prefix.add(gap);matchGaps(gaps,index+1,prefix,from,to,accept,b,stop);prefix.remove(prefix.size()-1);from.remove(gap.edge.from);to.remove(gap.edge.to);}matchGaps(gaps,index+1,prefix,from,to,accept,b,stop);
-    }
+
     /** Explicit CONSERVATIVE MODEL proposal; neither overlap nor scalar positivity certifies identity. */
     private static boolean projectedOverlap(Band a,Band z){double nx=a.normal.xMeters()+z.normal.xMeters(),ny=a.normal.yMeters()+z.normal.yMeters(),length=Math.hypot(nx,ny);if(!(length>0))return false;nx/=length;ny/=length;double aa=dotPoint(a,a.footMinimum,nx,ny),ab=dotPoint(a,a.footMaximum,nx,ny),za=dotPoint(z,z.footMinimum,nx,ny),zb=dotPoint(z,z.footMaximum,nx,ny);return Math.max(Math.min(aa,ab),Math.min(za,zb))<=Math.min(Math.max(aa,ab),Math.max(za,zb));}
     private static double dotPoint(Band a,double d,double nx,double ny){return(a.anchor.xMeters()+a.normal.xMeters()*d)*nx+(a.anchor.yMeters()+a.normal.yMeters()*d)*ny;}

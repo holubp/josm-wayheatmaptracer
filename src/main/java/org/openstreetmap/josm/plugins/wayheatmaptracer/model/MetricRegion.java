@@ -374,7 +374,8 @@ public final class MetricRegion {
         else events.add(value);
     }
 
-    private boolean contains(MetricPoint point, CancellationProbe cancellation, LongConsumer admission) {
+    /** Tests the original point membership with cancellable work admission. */
+    public boolean contains(MetricPoint point, CancellationProbe cancellation, LongConsumer admission) {
         if (point == null) return false;
         for (List<MetricPoint> polygon : polygons) {
             if (contains(polygon, point, cancellation, admission)) return true;

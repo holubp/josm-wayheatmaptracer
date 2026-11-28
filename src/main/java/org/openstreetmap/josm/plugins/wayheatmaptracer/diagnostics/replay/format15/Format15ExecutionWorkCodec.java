@@ -113,7 +113,8 @@ final class Format15ExecutionWorkCodec {
 
     private static void requirePolicy(String policy) {
         if (!ProbabilisticExecutionPolicy.VERSION.equals(policy)
-                && !ProbabilisticExecutionPolicy.CURRENT_VERSION.equals(policy)) {
+                && !ProbabilisticExecutionPolicy.CURRENT_VERSION.equals(policy)
+                && !ProbabilisticExecutionPolicy.sourceCohort(policy)) {
             throw new IllegalArgumentException("execution-work-policy-invalid");
         }
     }

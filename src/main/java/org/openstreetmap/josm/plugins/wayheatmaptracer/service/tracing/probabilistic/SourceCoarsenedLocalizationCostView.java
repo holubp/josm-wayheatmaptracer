@@ -18,8 +18,15 @@ final class SourceCoarsenedLocalizationCostView {
         NoViableGraph() { super("Selected cohort has no hard-authorized complete original path"); }
     }
 
+    static final class PreparationWork {
+        long originalStates;
+        long entered;
+        long hardAdmitted;
+    }
+
     static BExperimentalCostView prepare(Context context, BoundHistory history, CoarsenedLocalizationFactors factors,
-            List<InferenceProfile> evaluated, String role, SourceContinuitySnapshot.Budget budget) {
+            List<InferenceProfile> evaluated, String role, SourceContinuitySnapshot.Budget budget,
+            PreparationWork work) {
         factors.requireBound(context, history, budget);
         var source = context.scope.source();
         var boundRows = context.bound.rows();
@@ -30,7 +37,8 @@ final class SourceCoarsenedLocalizationCostView {
         boolean constant = factors.dispatch() == CoarsenedLocalizationFactors.Dispatch.CONSTANT_E2;
         for (int row = 0; row < n; row++) {
             budget.step();
-            widths[row] = boundRows.get(row).states().size();
+            int width = boundRows.get(row).states().size();
+            widths[row] = width;
             var profile = source.profiles().get(row);
             var groups = factors.groups(row);
             var exact = profile.exactAnchorOffsetMeters();
@@ -42,8 +50,8 @@ final class SourceCoarsenedLocalizationCostView {
                 low = Math.min(low, constant ? group.raw().minimum() : group.minimum());
                 high = Math.max(high, constant ? group.raw().maximum() : group.maximum());
             }
-            List<Integer> indices = budget.own(ProbabilisticInference.listBytes(widths[row]),
-                () -> new ArrayList<Integer>());
+            List<Integer> indices = budget.own(ProbabilisticInference.listBytes(width),
+                () -> new ArrayList<Integer>(width));
             for (var state : boundRows.get(row).states()) {
                 budget.step();
                 var cell = state.originalCell();
@@ -80,7 +88,7 @@ final class SourceCoarsenedLocalizationCostView {
                     double progress = (q.xMeters() - p.xMeters()) * (z.xMeters() - a.xMeters())
                         + (q.yMeters() - p.yMeters()) * (z.yMeters() - a.yMeters());
                     if (progress > 0) {
-                        admitted.add(CoarsenedFamilyTransitionRelation.inspect(context, history, row, from, to, budget));
+                        admitted.add(CoarsenedFamilyTransitionRelation.inspect(context, history, row, from, to, budget, work));
                     }
                 }
             }

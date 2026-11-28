@@ -164,7 +164,7 @@ public final class Format15ReplayRunner {
             throw new ReplayMismatchException("strict-interval-count-mismatch");
         }
         ModernTracePipeline pipeline = new ModernTracePipeline(
-                new CorridorEngineAdapter(shared.options().fieldName()));
+                new CorridorEngineAdapter(shared.options().fieldName()), Format15NumericalPolicyReceipt.usesSourceCohort(archive));
         List<IntervalTraceBatch.IntervalRun> actualRuns = new ArrayList<>();
         List<FinalOutputComponentsCodec.Comparison> componentComparisons = new ArrayList<>();
         Map<Integer, Integer> choices = new LinkedHashMap<>();
@@ -503,7 +503,7 @@ public final class Format15ReplayRunner {
     public static Result replay(Format15Archive archive, ReplayLevel level,
             String expectedInputHash, String expectedParameterHash) {
         FrozenReplayInput input = load(archive, level, expectedInputHash, expectedParameterHash);
-        Result actual = replay(input, level, input.request().engine());
+        Result actual = replay(input, level, input.request().engine(), Format15NumericalPolicyReceipt.usesSourceCohort(archive));
         Format15NumericalPolicyReceipt.validateRecordedWork(archive, List.of(actual.inference()));
         LegacyBReplayWork.validate(archive, actual);
         verifyDisconnectionReview(archive, input, actual);
@@ -514,7 +514,7 @@ public final class Format15ReplayRunner {
     public static Result replay(Format15Archive archive, ReplayLevel level, String expectedInputHash,
             String expectedParameterHash, TrackerMode engine) {
         FrozenReplayInput input = load(archive, level, expectedInputHash, expectedParameterHash);
-        Result actual = replay(input, level, engine);
+        Result actual = replay(input, level, engine, Format15NumericalPolicyReceipt.usesSourceCohort(archive));
         Format15NumericalPolicyReceipt.validateRecordedWork(archive, List.of(actual.inference()));
         LegacyBReplayWork.validate(archive, actual);
         verifyDisconnectionReview(archive, input, actual);
@@ -590,6 +590,10 @@ public final class Format15ReplayRunner {
      * forensic comparison does not attest which backend produced an old archive.
      */
     public static Result replay(FrozenReplayInput input, ReplayLevel level, TrackerMode engine) {
+        return replay(input, level, engine, true);
+    }
+
+    private static Result replay(FrozenReplayInput input, ReplayLevel level, TrackerMode engine, boolean sourceCohortB) {
         if (input == null || level == null || engine == null) {
             throw new IllegalArgumentException("Frozen input, level, and engine are required");
         }
@@ -611,8 +615,8 @@ public final class Format15ReplayRunner {
             return legacyB(requested, level, capturedEngine, inputHash);
         }
         Result result = level == ReplayLevel.SCALAR_INFERENCE
-            ? scalar(requested, capturedEngine, inputHash)
-            : finalGeometry(requested, capturedEngine, inputHash);
+            ? scalar(requested, capturedEngine, inputHash, sourceCohortB)
+            : finalGeometry(requested, capturedEngine, inputHash, sourceCohortB);
         if (result.inference().status() == TraceHypothesisSet.Status.COMPLETE
                 || result.inference().status() == TraceHypothesisSet.Status.AMBIGUOUS
                 || result.inference().workAccounting().isPresent()) {
@@ -712,9 +716,9 @@ public final class Format15ReplayRunner {
     }
 
     private static Result scalar(FrozenReplayInput input, TrackerMode capturedEngine,
-            String inputHash) {
+            String inputHash, boolean sourceCohortB) {
         try {
-            TraceEngine engine = engine(input.request().engine(), input.options().fieldName());
+            TraceEngine engine = engine(input.request().engine(), input.options().fieldName(), sourceCohortB);
             TraceHypothesisSet inference = engine.trace(input.request(), input.evidence(),
                 input.network(), CancellationProbe.NONE);
             return new Result(ReplayLevel.SCALAR_INFERENCE, capturedEngine,
@@ -725,10 +729,10 @@ public final class Format15ReplayRunner {
     }
 
     private static Result finalGeometry(FrozenReplayInput input, TrackerMode capturedEngine,
-            String inputHash) {
+            String inputHash, boolean sourceCohortB) {
         try {
             ModernTracePipeline.Result actual = new ModernTracePipeline(
-                new CorridorEngineAdapter(input.options().fieldName())).run(input.request(),
+                new CorridorEngineAdapter(input.options().fieldName()), sourceCohortB).run(input.request(),
                 input.evidence(), input.network(), input.options(), CancellationProbe.NONE);
             return new Result(ReplayLevel.FINAL_GEOMETRY, capturedEngine,
                 input.request().engine(), actual.inference(), actual.routes(), inputHash,
@@ -738,11 +742,16 @@ public final class Format15ReplayRunner {
         }
     }
 
+    private static TraceEngine engine(TrackerMode mode, String fieldName, boolean sourceCohortB) {
+        return mode == TrackerMode.PROBABILISTIC && sourceCohortB
+            ? ProbabilisticTraceEngine.current(fieldName) : engine(mode, fieldName);
+    }
+
     private static TraceEngine engine(TrackerMode mode, String fieldName) {
         return switch (mode) {
             case CORRIDOR_AWARE -> new CorridorEngineAdapter(fieldName);
             case PROBABILISTIC -> new ProbabilisticTraceEngine(fieldName, EvidenceModelParameters.defaults(),
-                    ProbabilisticTraceEngine.reliabilityPolicyFor(mode));
+                ProbabilisticTraceEngine.reliabilityPolicyFor(mode));
             case HYBRID -> throw new ReplayMismatchException("unsupported-historical-a-b-hybrid");
             case DIRECTIONAL_IMAGE -> new DirectionalImageTraceEngine(fieldName);
             case LEGACY_V02 -> throw new ReplayMismatchException(

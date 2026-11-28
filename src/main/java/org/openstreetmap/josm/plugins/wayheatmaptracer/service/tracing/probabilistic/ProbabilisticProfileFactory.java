@@ -3,6 +3,7 @@ package org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.probabil
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.MetricRegion;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.OptionalDouble;
 import java.util.function.LongConsumer;
@@ -1575,12 +1576,41 @@ public final class ProbabilisticProfileFactory {
                 }catch(RuntimeException failure){nodeStopped=failure;throw failure;}
             }
             /** Freeze all canonical query admissions before any new scalar read. No per-history cap reset. */
-            void admitQueries(List<SourceEndpointScope.Query> input,SourceContinuitySnapshot.Budget budget){
-                if(nodeAdmissionAttempted)throw new IllegalStateException("One frozen source-query inventory required");nodeAdmissionAttempted=true;
-                try{var unique=new LinkedHashSet<SourceEndpointScope.Query>();long sampling=0,features=0;for(var q:input){budget.step();q.scope.control(budget);if(q.scope.owner!=((RasterIntervalEvidence)this).owner)throw new IllegalArgumentException("Foreign query owner");if(unique.add(q)){sampling=Math.addExact(sampling,q.samplingUpper);features=Math.addExact(features,q.featureUpper);}}
-                    var base=(RasterIntervalEvidence)this;if(sampling>MAXIMUM_SAMPLING_UNITS-base.samplingUnits||features>MAXIMUM_FEATURE_UNITS-base.featureUnits)throw new LongitudinalModeReliability.ResourceLimitException();
-                    budget.owner.reserve(128L+unique.size()*128L);for(var ignored:unique)budget.step();admittedNodeQueries=java.util.Collections.unmodifiableSet(unique);nodeMeasurements=new HashMap<>();
-                }catch(RuntimeException failure){nodeStopped=failure;throw failure;}
+            void admitQueries(List<SourceEndpointScope.Query> input, SourceContinuitySnapshot.Budget budget) {
+                if (nodeAdmissionAttempted) throw new IllegalStateException("One frozen source-query inventory required");
+                nodeAdmissionAttempted = true;
+                try {
+                    budget.step();
+                    long bytes = Math.addExact(256L, Math.multiplyExact(256L, input.size()));
+                    try (var backing = budget.owner.reserve(bytes)) {
+                        var unique = new LinkedHashSet<SourceEndpointScope.Query>();
+                        long sampling = 0;
+                        long features = 0;
+                        var base = (RasterIntervalEvidence) this;
+                        for (var query : input) {
+                            budget.step();
+                            query.scope.control(budget);
+                            if (query.scope.owner != base.owner) throw new IllegalArgumentException("Foreign query owner");
+                            if (unique.add(query)) {
+                                sampling = Math.addExact(sampling, query.samplingUpper);
+                                features = Math.addExact(features, query.featureUpper);
+                            }
+                        }
+                        if (sampling > MAXIMUM_SAMPLING_UNITS - base.samplingUnits
+                                || features > MAXIMUM_FEATURE_UNITS - base.featureUnits) {
+                            throw new LongitudinalModeReliability.ResourceLimitException();
+                        }
+                        budget.step();
+                        var frozen = Collections.unmodifiableSet(unique);
+                        var receipts = new HashMap<SourceEndpointScope.Query, SourceMeasurement>();
+                        backing.adopt(frozen);
+                        admittedNodeQueries = frozen;
+                        nodeMeasurements = receipts;
+                    }
+                } catch (RuntimeException failure) {
+                    nodeStopped = failure;
+                    throw failure;
+                }
             }
             /** One privately minted numeric receipt per frozen node pair; no family/event attestation. */
             SourceMeasurement measureQuery(SourceEndpointScope.Query q,SourceContinuitySnapshot.Budget budget){
@@ -1594,7 +1624,8 @@ public final class ProbabilisticProfileFactory {
                             // Validate the whole footprint first; an early scalar zero cannot hide a later invalid cell.
                             for(int edge=0;status==SourceMeasurement.Status.SUPPORTED&&edge+1<q.points.size();edge++){budget.step();var left=q.points.get(edge);var right=q.points.get(edge+1);
                                 long intervals=Math.max(1L,(long)StrictMath.ceil(left.distanceTo(right)/(.5*base.evidence.resolution().outputRasterPitchMeters())));base.chargeSampling(intervals+1);
-                                try(var scratch=base.owner.reserve(128)){for(long i=0;i<=intervals;i++){budget.cancellation.checkpoint();double fraction=(double)i/intervals;var point=new MetricPoint(left.xMeters()+fraction*(right.xMeters()-left.xMeters()),left.yMeters()+fraction*(right.yMeters()-left.yMeters()));base.scalarQueries++;var value=StrictScalarSampler.sample(base.field,base.evidence.transform(),base.evidence.evidenceRegion(),point);if(value.isEmpty()){status=SourceMeasurement.Status.INVALID_INTERPOLATION;support=0;break;}double noise=q.noise.get(edge)+fraction*(q.noise.get(edge+1)-q.noise.get(edge)),ratio=(value.getAsDouble()-noise)/q.reference;if(!(ratio>0)){status=SourceMeasurement.Status.NONPOSITIVE_EXCESS;support=0;break;}support=Math.min(support,ratio);}}
+                                try(var scratch=base.owner.reserve(128)){for(long i=0;i<=intervals;i++){budget.cancellation.checkpoint();double fraction=(double)i/intervals;var point=new MetricPoint(left.xMeters()+fraction*(right.xMeters()-left.xMeters()),left.yMeters()+fraction*(right.yMeters()-left.yMeters()));base.scalarQueries++;var value=StrictScalarSampler.sample(base.field, base.evidence.transform(), base.evidence.evidenceRegion(),
+                                        point, budget.cancellation, budget::charge);if(value.isEmpty()){status=SourceMeasurement.Status.INVALID_INTERPOLATION;support=0;break;}double noise=q.noise.get(edge)+fraction*(q.noise.get(edge+1)-q.noise.get(edge)),ratio=(value.getAsDouble()-noise)/q.reference;if(!(ratio>0)){status=SourceMeasurement.Status.NONPOSITIVE_EXCESS;support=0;break;}support=Math.min(support,ratio);}}
                                 if(status!=SourceMeasurement.Status.SUPPORTED)break;
                             }
                         }

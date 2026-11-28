@@ -4,6 +4,8 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.OptionalDouble;
 
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.DetachedNode;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.DetachedPrimitive;
@@ -62,6 +64,7 @@ public final class ProbabilisticTraceEngine implements BudgetReportingTraceEngin
     private final String fieldName;
     private final EvidenceModelParameters parameters;
     private final ReliabilityPolicy reliabilityPolicy;
+    private final boolean liveSourceCohorts;
 
     /** Creates B for one named scalar field and the normative v0 parameter set. */
     public ProbabilisticTraceEngine(String fieldName) {
@@ -77,6 +80,18 @@ public final class ProbabilisticTraceEngine implements BudgetReportingTraceEngin
     /** Creates a probabilistic engine with an explicit reliability capability. */
     public ProbabilisticTraceEngine(String fieldName, EvidenceModelParameters parameters,
             ReliabilityPolicy reliabilityPolicy) {
+        // Preserve the pinned descriptor/compound and historical replay callers of this constructor.
+        this(fieldName, parameters, reliabilityPolicy, false);
+    }
+
+    /** Normal direct and parent-bound Refine B. Deprecated Legacy→B keeps its historical constructor. */
+    public static ProbabilisticTraceEngine current(String fieldName) {
+        return new ProbabilisticTraceEngine(fieldName, EvidenceModelParameters.defaults(),
+            ReliabilityPolicy.DIRECT_LONGITUDINAL_V2, true);
+    }
+
+    private ProbabilisticTraceEngine(String fieldName, EvidenceModelParameters parameters,
+            ReliabilityPolicy reliabilityPolicy, boolean liveSourceCohorts) {
         if (fieldName == null || fieldName.isBlank() || parameters == null
                 || reliabilityPolicy == null) {
             throw new IllegalArgumentException("Probabilistic engine configuration is incomplete");
@@ -84,6 +99,7 @@ public final class ProbabilisticTraceEngine implements BudgetReportingTraceEngin
         this.fieldName = fieldName;
         this.parameters = parameters;
         this.reliabilityPolicy = reliabilityPolicy;
+        this.liveSourceCohorts = liveSourceCohorts;
     }
 
     @Override
@@ -188,6 +204,12 @@ public final class ProbabilisticTraceEngine implements BudgetReportingTraceEngin
                 closeIfOpen(engineOwner, failure);
                 throw failure;
             }
+        } catch (SourceContinuitySnapshot.PreparationLimit exception) {
+            return resourceFailure(request, exception.getMessage(), "source cohort preparation",
+                    null, work, engineOwner, candidateOwner, workingOwner);
+        } catch (ProbabilisticStateBuilder.OriginalDomainUnavailableException exception) {
+            return resourceFailure(request, exception.getMessage(), "original state domain",
+                    null, work, engineOwner, candidateOwner, workingOwner);
         } catch (ProbabilisticProfileFactory.ProfileBoundaryResourceLimitException exception) {
             return resourceFailure(request, exception.getMessage(), "profile boundary authority",
                     null, work, engineOwner, candidateOwner, workingOwner);
@@ -297,10 +319,22 @@ public final class ProbabilisticTraceEngine implements BudgetReportingTraceEngin
                     "refinement reference points", () -> new ArrayList<>(reference.section().reference()));
         boolean fixedEndpoints = parent != null || reference != null || request.permissions().junctionPolicy() == JunctionPolicy.FIXED;
         long profileSamplingStarted = System.nanoTime();
-        List<ProbabilisticProfile> profiles = new ProbabilisticProfileFactory().create(source,
+        var factory = new ProbabilisticProfileFactory();
+        SourceBalancedB.Role wanted = null;
+        if (liveSourceCohorts && reference == null && parameters.equals(EvidenceModelParameters.defaults())
+                && SourceBalancedB.supports(request.budgets())) {
+            if (parent != null) wanted = SourceBalancedB.Role.FIXED_PORT_SPARSE;
+            else if (!fixedEndpoints) wanted = SourceBalancedB.Role.BALANCED;
+        }
+        SourceContinuitySnapshot.Budget preparation = wanted == null ? null
+            : new SourceContinuitySnapshot.Budget(cancellation, workingOwner);
+        var produced = preparation == null ? null : factory.createWithMeasuredFootprints(source, request.profileChainage(),
+            request.permissions().ordinaryRadiusMeters(), fixedEndpoints, evidence, field, parameters, preparation,
+            ProbabilisticStateBuilder.OriginalStatePolicy.EXPERIMENTAL_AXIS_ZERO_REQUIRED_V1);
+        List<ProbabilisticProfile> profiles = produced == null ? factory.create(source,
             request.profileChainage(), request.permissions().ordinaryRadiusMeters(), fixedEndpoints,
             evidence, field, parameters, cancellation,
-            reliabilityPolicy == ReliabilityPolicy.DIRECT_LONGITUDINAL_V2, workingOwner);
+            reliabilityPolicy == ReliabilityPolicy.DIRECT_LONGITUDINAL_V2, workingOwner) : produced.source().profiles();
         sourceOwner.close();
         long profileSamplingNanos = System.nanoTime() - profileSamplingStarted;
         logReliability(profiles);
@@ -313,59 +347,113 @@ public final class ProbabilisticTraceEngine implements BudgetReportingTraceEngin
             return accountedRun(limited, 0, 0, candidateOwner);
         }
         long stateObservationStarted = System.nanoTime();
-        List<InferenceProfile> evaluated = ProbabilisticInference.allocated(workingOwner,
-                ProbabilisticInference.listBytes(profiles.size()), "evaluated profiles",
-                () -> new ArrayList<>(profiles.size()));
+        var cohortOwner = produced == null ? null : workingOwner.child("source-cohort-selection");
+        var cohortBudget = cohortOwner == null ? null : preparation.scoped(cohortOwner);
+        SourceBalancedB.Prepared prepared;
+        try {
+            if (produced == null) {
+                prepared = null;
+            } else {
+                var progress = cohortBudget.own(AttemptMemoryLedger.objectBytes(24),
+                    SourceCoarsenedLocalizationCostView.PreparationWork::new);
+                try {
+                    prepared = SourceBalancedB.prepare(produced, wanted, parameters, request.budgets(),
+                        cohortBudget, progress).orElse(null);
+                } finally {
+                    work.stateCount = progress.originalStates;
+                    work.pairVisits = progress.entered;
+                    org.openstreetmap.josm.plugins.wayheatmaptracer.util.ModernDiagnosticCounters.record(
+                        "b.sourceCohort.hardPairsEntered", progress.entered);
+                    org.openstreetmap.josm.plugins.wayheatmaptracer.util.ModernDiagnosticCounters.record(
+                        "b.sourceCohort.hardPairsAdmitted", progress.hardAdmitted);
+                    org.openstreetmap.josm.plugins.wayheatmaptracer.util.ModernDiagnosticCounters.record(
+                        "b.sourceCohort.preparation", preparation.consumed());
+                }
+            }
+        } catch (SourceCoarsenedObservationHistory.SelectedHistoryRefusal
+                | SourceCoarsenedLocalizationCostView.NoViableGraph
+                | EnsembleLocalizationFactors.UnsupportedFactorGeometry refusal) {
+            workingOwner.close();
+            return accountedRun(emptySet(request, TraceHypothesisSet.Status.NO_ROUTE,
+                "Selected source cohort could not prove its original graph: " + refusal.getMessage(),
+                work.stateCount, 0, candidateOwner),
+                work.pairVisits, 0, candidateOwner);
+        }
+        if (prepared == null && cohortOwner != null) cohortOwner.close();
+        List<InferenceProfile> evaluated;
         long stateCount = 0;
         int minimumStates = Integer.MAX_VALUE;
         int maximumStates = 0;
-        double[] continuationOffsets = reliabilityPolicy == ReliabilityPolicy.DIRECT_LONGITUDINAL_V2
-                ? ProbabilisticContinuationProposals.build(profiles, cancellation, workingOwner,
-                    parameters.localization()) : null;
         int admittedContinuationPositions = 0;
-        ProbabilisticStateBuilder stateBuilder = new ProbabilisticStateBuilder();
-        ProbabilisticObservationModel observationModel = new ProbabilisticObservationModel();
-        for (ProbabilisticProfile profile : profiles) {
-            cancellation.checkpoint();
-            AttemptMemoryLedger.Owner evaluatedOwner = workingOwner.child(
-                    "evaluated-profile-" + profile.profileIndex());
-            AttemptMemoryLedger.Owner latticeOwner = evaluatedOwner.child("state-lattice");
-            StateSpaceBuildResult stateResult = continuationOffsets == null
-                    ? stateBuilder.build(profile, request.budgets().maximumStatesPerProfile(), latticeOwner)
-                    : stateBuilder.buildWithProposal(profile, request.budgets().maximumStatesPerProfile(),
-                        continuationOffsets[profile.profileIndex()], latticeOwner);
-            if (stateResult.status() == StateSpaceBuildResult.Status.STATE_LIMIT) {
-                TraceHypothesisSet limited = emptySet(request,
-                        TraceHypothesisSet.Status.RESOURCE_LIMIT,
-                        "STATE_LIMIT at profile " + profile.profileIndex() + ": "
-                            + stateResult.explanation(), stateCount, 0, candidateOwner);
-                workingOwner.close();
-                return accountedRun(limited, 0, 0, candidateOwner);
-            }
-            ProbabilisticStateLattice lattice = stateResult.lattice().orElseThrow();
-            if ("baseline-plus-continuation-position".equals(stateResult.explanation())) {
-                admittedContinuationPositions++;
-            } else if (continuationOffsets != null) {
-                continuationOffsets[profile.profileIndex()] = Double.NaN;
-            }
-            stateCount += lattice.cells().size();
+        if (prepared != null) {
+            evaluated = prepared.evaluated();
+            stateCount = prepared.originalStates();
             work.stateCount = stateCount;
-            minimumStates = Math.min(minimumStates, lattice.cells().size());
-            maximumStates = Math.max(maximumStates, lattice.cells().size());
-            AttemptMemoryLedger.Owner baselineOwner = evaluatedOwner.child("baseline-observation");
-            InferenceProfile evaluatedProfile = observationModel.evaluate(profile, lattice, parameters,
-                    reliabilityPolicy == ReliabilityPolicy.DIRECT_LONGITUDINAL_V2, baselineOwner);
-            baselineOwner.transferTo(evaluatedOwner);
-            evaluated.add(evaluatedProfile);
+            org.openstreetmap.josm.plugins.wayheatmaptracer.util.ModernDiagnosticCounters.record(
+                "b.sourceCohort.originalPairSlotsReserved", prepared.preparationPairs());
+            for (var profile : evaluated) {
+                minimumStates = Math.min(minimumStates, profile.cells().size());
+                maximumStates = Math.max(maximumStates, profile.cells().size());
+            }
+        } else {
+            evaluated = ProbabilisticInference.allocated(workingOwner,
+                    ProbabilisticInference.listBytes(profiles.size()), "evaluated profiles",
+                    () -> new ArrayList<>(profiles.size()));
+            double[] continuationOffsets = reliabilityPolicy == ReliabilityPolicy.DIRECT_LONGITUDINAL_V2
+                    ? ProbabilisticContinuationProposals.build(profiles, cancellation, workingOwner,
+                        parameters.localization()) : null;
+            ProbabilisticStateBuilder stateBuilder = new ProbabilisticStateBuilder();
+            ProbabilisticObservationModel observationModel = new ProbabilisticObservationModel();
+            for (ProbabilisticProfile profile : profiles) {
+                cancellation.checkpoint();
+                AttemptMemoryLedger.Owner evaluatedOwner = workingOwner.child(
+                        "evaluated-profile-" + profile.profileIndex());
+                AttemptMemoryLedger.Owner latticeOwner = evaluatedOwner.child("state-lattice");
+                StateSpaceBuildResult stateResult = continuationOffsets == null
+                        ? stateBuilder.build(profile, request.budgets().maximumStatesPerProfile(), latticeOwner)
+                        : stateBuilder.buildWithProposal(profile, request.budgets().maximumStatesPerProfile(),
+                            continuationOffsets[profile.profileIndex()], latticeOwner);
+                if (stateResult.status() == StateSpaceBuildResult.Status.STATE_LIMIT) {
+                    TraceHypothesisSet limited = emptySet(request,
+                            TraceHypothesisSet.Status.RESOURCE_LIMIT,
+                            "STATE_LIMIT at profile " + profile.profileIndex() + ": "
+                                + stateResult.explanation(), stateCount, 0, candidateOwner);
+                    workingOwner.close();
+                    return accountedRun(limited, 0, 0, candidateOwner);
+                }
+                ProbabilisticStateLattice lattice = stateResult.lattice().orElseThrow();
+                if ("baseline-plus-continuation-position".equals(stateResult.explanation())) {
+                    admittedContinuationPositions++;
+                } else if (continuationOffsets != null) {
+                    continuationOffsets[profile.profileIndex()] = Double.NaN;
+                }
+                stateCount += lattice.cells().size();
+                work.stateCount = stateCount;
+                minimumStates = Math.min(minimumStates, lattice.cells().size());
+                maximumStates = Math.max(maximumStates, lattice.cells().size());
+                AttemptMemoryLedger.Owner baselineOwner = evaluatedOwner.child("baseline-observation");
+                InferenceProfile evaluatedProfile = observationModel.evaluate(profile, lattice, parameters,
+                        reliabilityPolicy == ReliabilityPolicy.DIRECT_LONGITUDINAL_V2, baselineOwner);
+                baselineOwner.transferTo(evaluatedOwner);
+                evaluated.add(evaluatedProfile);
+            }
         }
         long stateObservationNanos = System.nanoTime() - stateObservationStarted;
         org.openstreetmap.josm.plugins.wayheatmaptracer.util.ModernDiagnosticCounters.record(
             "trace.continuationPositionsAdmitted", admittedContinuationPositions);
         long inferenceStarted = System.nanoTime();
-        ProbabilisticInferenceResult inference = new ProbabilisticInference().solve(evaluated,
-            parameters, request.budgets(), evidence.decisionRegion(), cancellation, workingOwner,
-            ProbabilisticExecutionPolicy.Mode.EXACT_DOMINANCE_V2);
-        work.pairVisits = inference.evaluatedPairVisits();
+        var solver = new ProbabilisticInference();
+        long preparationPairs = work.pairVisits;
+        ProbabilisticInferenceResult inference = prepared == null
+            ? solver.solve(evaluated, parameters, request.budgets(), evidence.decisionRegion(), cancellation, workingOwner,
+                ProbabilisticExecutionPolicy.Mode.EXACT_DOMINANCE_V2)
+            : solver.solveSealedCosts(evaluated, parameters, prepared.nativeBudgets(), evidence.decisionRegion(),
+                cancellation, cohortOwner, prepared.costs(), (pairs, scores) -> {
+                    work.pairVisits = Math.addExact(preparationPairs, pairs);
+                    work.transitions = scores;
+                });
+        work.pairVisits = Math.addExact(preparationPairs, inference.evaluatedPairVisits());
+        boolean conditional = prepared != null;
         work.transitions = inference.evaluatedTransitions();
         work.rawAlternatives = inference.rawPaths().size();
         long inferenceNanos = System.nanoTime() - inferenceStarted;
@@ -375,18 +463,31 @@ public final class ProbabilisticTraceEngine implements BudgetReportingTraceEngin
         long materializationStarted = System.nanoTime();
         List<TraceHypothesis> hypotheses = usableRoutes
                 ? accountedHypotheses(inference, profiles, evaluated, evidence,
-                    candidateOwner, workingOwner) : List.of();
+                    candidateOwner, workingOwner, conditional) : List.of();
         long materializationNanos = System.nanoTime() - materializationStarted;
         TraceHypothesisSet.Status status = switch (inference.status()) {
-            case COMPLETE -> TraceHypothesisSet.Status.COMPLETE;
+            case COMPLETE -> conditional ? TraceHypothesisSet.Status.AMBIGUOUS : TraceHypothesisSet.Status.COMPLETE;
             case AMBIGUOUS, REVIEW_REQUIRED -> TraceHypothesisSet.Status.AMBIGUOUS;
             case ALL_MISSING, NO_ROUTE, NUMERIC_FAILURE -> TraceHypothesisSet.Status.NO_ROUTE;
             case RESOURCE_LIMIT -> TraceHypothesisSet.Status.RESOURCE_LIMIT;
         };
+        var accounting = inference.workAccounting();
+        if (conditional && accounting.isPresent()) {
+            var nativeWork = accounting.orElseThrow();
+            String actual = prepared.role() == SourceBalancedB.Role.BALANCED
+                ? ProbabilisticExecutionPolicy.BALANCED_COHORT_VERSION : ProbabilisticExecutionPolicy.SPARSE_COHORT_VERSION;
+            accounting = Optional.of(new org.openstreetmap.josm.plugins.wayheatmaptracer.model.InferenceWorkAccounting(
+                actual, nativeWork.forwardBackwardScores(), nativeWork.kBestScores(),
+                nativeWork.logicalKBestExtensions(), nativeWork.refusedScoreAttempts()));
+        }
         TraceHypothesisSet result = accountedSet(candidateOwner, workingOwner, hypotheses,
                 status, inference.alternativeSearchTruncated(), stateCount,
-                inference.evaluatedTransitions(), inference.explanation(),
-                inference.workAccounting());
+                inference.evaluatedTransitions(), conditional && usableRoutes
+                    ? "Conditional source cohort requires review" : inference.explanation(), accounting);
+        if (preparation != null) {
+            org.openstreetmap.josm.plugins.wayheatmaptracer.util.ModernDiagnosticCounters.record(
+                "b.sourceCohort.preparation", preparation.consumed());
+        }
         org.openstreetmap.josm.plugins.wayheatmaptracer.util.ModernDiagnosticCounters.record(
             "trace.profileMs", millis(profileSamplingNanos));
         org.openstreetmap.josm.plugins.wayheatmaptracer.util.ModernDiagnosticCounters.record(
@@ -407,7 +508,7 @@ public final class ProbabilisticTraceEngine implements BudgetReportingTraceEngin
             "trace.maxStates", maximumStates);
         org.openstreetmap.josm.plugins.wayheatmaptracer.util.ModernDiagnosticCounters.record(
             "trace.hypotheses", hypotheses.size());
-        TraceEngineRun run = accountedRun(result, inference.evaluatedPairVisits(),
+        TraceEngineRun run = accountedRun(result, work.pairVisits,
                 inference.rawPaths().size(), candidateOwner);
         workingOwner.close();
         return run;
@@ -462,9 +563,9 @@ public final class ProbabilisticTraceEngine implements BudgetReportingTraceEngin
     private List<TraceHypothesis> accountedHypotheses(ProbabilisticInferenceResult inference,
             List<ProbabilisticProfile> sampledProfiles, List<InferenceProfile> profiles,
             EvidenceSnapshot evidence,
-            AttemptMemoryLedger.Owner resultOwner, AttemptMemoryLedger.Owner workingOwner) {
+            AttemptMemoryLedger.Owner resultOwner, AttemptMemoryLedger.Owner workingOwner, boolean conditional) {
         int hypothesisCount = inference.distinctPaths().size();
-        int diagnosticCount = 15;
+        int diagnosticCount = conditional ? 16 : 15;
         long outputBytes = ProbabilisticInference.listBytes(hypothesisCount);
         long temporaryBytes = ProbabilisticInference.listBytes(hypothesisCount) * 3L
                 + mapBytes(hypothesisCount);
@@ -488,7 +589,7 @@ public final class ProbabilisticTraceEngine implements BudgetReportingTraceEngin
                 for (MetricPoint point : path.points()) resultOwner.retain(point);
             }
             List<TraceHypothesis> hypotheses = toHypotheses(inference, sampledProfiles,
-                    profiles, evidence);
+                    profiles, evidence, conditional);
             output.adopt(hypotheses);
             return hypotheses;
         } catch (RuntimeException | Error exception) {
@@ -566,7 +667,7 @@ public final class ProbabilisticTraceEngine implements BudgetReportingTraceEngin
 
     private List<TraceHypothesis> toHypotheses(ProbabilisticInferenceResult inference,
         List<ProbabilisticProfile> sampledProfiles, List<InferenceProfile> profiles,
-        EvidenceSnapshot evidence) {
+        EvidenceSnapshot evidence, boolean conditional) {
         List<TraceHypothesis> result = new ArrayList<>();
         List<ProbabilisticPath> distinctPaths = inference.distinctPaths();
         List<String> exportedBranches = exportedBranchSignatures(distinctPaths);
@@ -574,7 +675,13 @@ public final class ProbabilisticTraceEngine implements BudgetReportingTraceEngin
         for (ProbabilisticPath path : distinctPaths) {
             List<ObservationOwnership> support = supportOnFinalCurve(path, sampledProfiles, profiles, evidence);
             Map<String, Double> diagnostics = new LinkedHashMap<>();
-            diagnostics.put("logPartition", inference.logPartition());
+            if (conditional) {
+                diagnostics.put("conditionalSourceCohort", 1.0);
+                diagnostics.put("conditionalLogPartition", inference.logPartition());
+                diagnostics.put("conditionalPathMass", path.conditionalPosteriorMass());
+            } else {
+                diagnostics.put("logPartition", inference.logPartition());
+            }
             diagnostics.put("logBaseMeasure", path.logBaseMeasure());
             diagnostics.put("measuredMeters", inference.gapSummary().measuredMeters());
             diagnostics.put("absentMeters", inference.gapSummary().absentMeters());
@@ -591,8 +698,10 @@ public final class ProbabilisticTraceEngine implements BudgetReportingTraceEngin
             diagnostics.put("rawEnumerationCapped", completion.rawEnumerationCapped() ? 1.0 : 0.0);
             diagnostics.put("requestedDiversityReached", completion.requestedDiversityReached() ? 1.0 : 0.0);
             String exportedBranch = exportedBranches.get(index);
+            var posterior = conditional ? OptionalDouble.empty()
+                : OptionalDouble.of(path.conditionalPosteriorMass());
             result.add(new TraceHypothesis("probabilistic-" + index++, exportedBranch,
-                path.points(), support, path.energy(), path.conditionalPosteriorMass(), diagnostics));
+                path.points(), support, path.energy(), posterior, diagnostics));
         }
         return List.copyOf(result);
     }

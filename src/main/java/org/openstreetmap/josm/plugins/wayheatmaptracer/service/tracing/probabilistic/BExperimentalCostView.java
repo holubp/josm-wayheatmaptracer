@@ -16,6 +16,7 @@ abstract class BExperimentalCostView {
     private final MetricRegion region;
     private final SourceContinuitySnapshot.Budget budget;
     private final PairCursor preparedPairs;
+    private final Thread worker = Thread.currentThread();
     private boolean nativeStarted;
     private long nativeTurnLookups;
     private long nativeTurnLimit;
@@ -128,7 +129,10 @@ abstract class BExperimentalCostView {
 
     final String model() { return model; }
 
-    final void chargePreparation(long work) { budget.charge(work); }
+    final void chargePreparation(long work) {
+        requireAlive();
+        budget.charge(work);
+    }
 
     final void requireAttemptOwner(AttemptMemoryLedger.Owner owner) {
         requireAlive();
@@ -136,7 +140,9 @@ abstract class BExperimentalCostView {
     }
 
     final void requireAlive() {
-        if (budget.owner.isClosed()) throw new IllegalStateException("Closed source cost owner");
+        if (worker != Thread.currentThread() || budget.owner.isClosed()) {
+            throw new IllegalStateException("Sealed source cost owner is unavailable to this worker");
+        }
         source.rows();
     }
 
@@ -172,8 +178,8 @@ abstract class BExperimentalCostView {
     }
 
     private void open() {
-        budget.step();
         requireAlive();
+        budget.step();
     }
 
     protected abstract double integratedUnary(int row, int state);

@@ -5,8 +5,11 @@ import static org.junit.jupiter.api.Assertions.*;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.junit.jupiter.api.Test;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.util.ModernDiagnosticCounters;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.*;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.evidence.StrictScalarSampler;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.AttemptMemoryLedger;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.CancellationProbe;
 
@@ -37,6 +40,120 @@ class V022SourceBoundPreparationTest {
                 assertTrue(actual.footprints().contexts().stream().anyMatch(c ->
                     c.kind() == SourceContinuitySnapshot.QueryKind.MODE_CENTRE && c.result() > 0
                         && c.evidence() == evidence && c.field() == field));
+            }
+        }
+        assertEquals(0, ledger.currentBytes());
+    }
+
+    @Test void unsupportedCohortReusesItsAcquiredProfilesForExactHistoricalB() {
+        var evidence = evidence();
+        var source = List.of(new MetricPoint(0, 0), new MetricPoint(6, 0));
+        var nodeA = PrimitiveKey.existing(PrimitiveKey.Type.NODE, 1);
+        var nodeB = PrimitiveKey.existing(PrimitiveKey.Type.NODE, 2);
+        var way = PrimitiveKey.existing(PrimitiveKey.Type.WAY, 1);
+        var nodes = List.of(nodeA, nodeB);
+        Map<PrimitiveKey, DetachedPrimitive> primitives = Map.of(
+            nodeA, new DetachedNode(nodeA, evidence.coordinateFrame().toGeographic(source.get(0)), Map.of(), false, false),
+            nodeB, new DetachedNode(nodeB, evidence.coordinateFrame().toGeographic(source.get(1)), Map.of(), false, false),
+            way, new DetachedWay(way, nodes, Map.of("highway", "path"), false, false));
+        var range = new OccurrenceRange(0, 1);
+        var region = evidence.decisionRegion();
+        var closure = new ClosureDescriptor(ClosureDescriptor.Scope.SELECTION_SAFETY, "single-corridor",
+            primitives.keySet(), primitives.keySet(), Set.copyOf(nodes), Set.of(), Set.of(),
+            Map.of(way, List.of(range)), List.of(), region, region, false, true, true, true);
+        var network = new NetworkSnapshot("single-corridor", SnapshotRole.CAPTURED_BEFORE, "public", 1,
+            closure, primitives, V022SnapshotFixtures.closedWorldReferrerWatches(primitives));
+        var factory = new ProbabilisticProfileFactory();
+        var request = new TraceRequest(way, range, TrackerMode.PROBABILISTIC, AlignmentMode.PRECISE_SHAPE,
+            new RecoveryPermissions(false, 4, 4, JunctionPolicy.LEGACY_BOUNDED_MOVE, false), TraceBudgets.defaults(),
+            evidence.snapshotId(), evidence.canonicalHash(), network.snapshotId(), network.canonicalHash(),
+            "settings", "parameters", "direct-b", 1, factory.profileChainage(source, 1), evidence.resolution());
+        var baseline = new ProbabilisticTraceEngine("scalar")
+            .traceWithUsage(request, evidence, network, CancellationProbe.NONE);
+        ModernDiagnosticCounters.begin();
+        try {
+            var actual = ProbabilisticTraceEngine.current("scalar")
+                .traceWithUsage(request, evidence, network, CancellationProbe.NONE);
+            assertEquals(baseline.result(), actual.result());
+            assertEquals(baseline.usage(), actual.usage());
+            assertTrue(actual.result().workAccounting().orElseThrow()
+                .hasPolicy(ProbabilisticExecutionPolicy.CURRENT_VERSION));
+            var work = ModernDiagnosticCounters.snapshot();
+            assertEquals(1L, work.get("b.sourceCohort.factoryEntries").longValue());
+            assertFalse(work.containsKey("b.sourceCohort.nativeEntries"));
+        } finally {
+            ModernDiagnosticCounters.end();
+        }
+    }
+
+    @Test void unsupportedGridAndBudgetsNeverEnterCohortPreparation() {
+        assertTrue(SourceBalancedB.supports(TraceBudgets.defaults()));
+        assertTrue(SourceBalancedB.supports(new TraceBudgets(48, 100, 100, 3, 2)));
+        assertFalse(SourceBalancedB.supports(new TraceBudgets(97, 8_000_000, 128_000_000, 32, 8)));
+        assertFalse(SourceBalancedB.supports(new TraceBudgets(96, 8_000_001, 128_000_000, 32, 8)));
+        assertFalse(SourceBalancedB.supports(new TraceBudgets(96, 8_000_000, 128_000_001, 32, 8)));
+        assertFalse(SourceBalancedB.supports(new TraceBudgets(96, 8_000_000, 128_000_000, 33, 8)));
+        assertFalse(SourceBalancedB.supports(new TraceBudgets(96, 8_000_000, 128_000_000, 32, 9)));
+        var ledger = AttemptMemoryLedger.production();
+        try (var owner = ledger.rootOwner()) {
+            var evidence = evidence();
+            var source = List.of(new MetricPoint(0, 0), new MetricPoint(6, 0));
+            var parameters = EvidenceModelParameters.defaults();
+            var factory = new ProbabilisticProfileFactory();
+            var budget = new SourceContinuitySnapshot.Budget(CancellationProbe.NONE, owner);
+            var produced = factory.createWithMeasuredFootprints(source, factory.profileChainage(source, 1), 4, false,
+                evidence, evidence.fields().get("scalar"), parameters, budget,
+                ProbabilisticStateBuilder.OriginalStatePolicy.BASELINE);
+            long previous = budget.consumed();
+            var work = new SourceCoarsenedLocalizationCostView.PreparationWork();
+            assertTrue(SourceBalancedB.prepare(produced, SourceBalancedB.Role.BALANCED, parameters,
+                TraceBudgets.defaults(), budget, work).isEmpty());
+            assertEquals(previous, budget.consumed());
+            assertEquals(0, work.entered);
+            assertEquals(0, work.hardAdmitted);
+        }
+        assertEquals(0, ledger.currentBytes());
+    }
+
+    @Test void meteredScalarReadPreservesBilinearEdgesAndHonoursCancellation() {
+        var evidence = evidence();
+        var field = evidence.fields().get("scalar");
+        var transform = evidence.transform();
+        var region = evidence.evidenceRegion();
+        var work = new java.util.concurrent.atomic.AtomicLong();
+        for (var point : List.of(new MetricPoint(0, .125), new MetricPoint(-3, -6),
+                new MetricPoint(9, 6), new MetricPoint(9.01, 6))) {
+            var old = StrictScalarSampler
+                .sample(field, transform, region, point);
+            var metered = StrictScalarSampler
+                .sample(field, transform, region, point, CancellationProbe.NONE, work::addAndGet);
+            assertEquals(old, metered);
+        }
+        assertTrue(work.get() > 0);
+        assertThrows(java.util.concurrent.CancellationException.class, () ->
+            StrictScalarSampler
+                .sample(field, transform, region, new MetricPoint(0, .125), () -> true, work::addAndGet));
+    }
+
+    @Test void queryInventoryReservationIsReleasedOnCancellationAndDeniedBeforeAllocation() {
+        var evidence = evidence();
+        var field = evidence.fields().get("scalar");
+        var parameters = EvidenceModelParameters.defaults().localization();
+        var ledger = new AttemptMemoryLedger(512);
+        try (var owner = ledger.rootOwner()) {
+            var admissions = new java.util.concurrent.atomic.AtomicInteger();
+            var budget = new SourceContinuitySnapshot.Budget(() -> admissions.incrementAndGet() == 2, owner);
+            var context = new ProbabilisticProfileFactory.RasterIntervalEvidence.DiagnosticIntervalEvidence(
+                evidence, field, parameters, owner);
+            assertThrows(java.util.concurrent.CancellationException.class, () -> context.admitQueries(List.of(), budget));
+            assertEquals(0, ledger.currentBytes(), "No incomplete frozen query index survives cancellation");
+            try (var held = owner.reserve(257)) {
+                var second = new ProbabilisticProfileFactory.RasterIntervalEvidence.DiagnosticIntervalEvidence(
+                    evidence, field, parameters, owner);
+                var ordinary = new SourceContinuitySnapshot.Budget(CancellationProbe.NONE, owner);
+                assertThrows(AttemptMemoryLedger.ResourceLimitException.class,
+                    () -> second.admitQueries(List.of(), ordinary));
+                assertEquals(257, ledger.currentBytes());
             }
         }
         assertEquals(0, ledger.currentBytes());

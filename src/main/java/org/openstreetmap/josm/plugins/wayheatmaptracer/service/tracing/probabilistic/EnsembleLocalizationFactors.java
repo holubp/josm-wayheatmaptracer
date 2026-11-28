@@ -45,8 +45,6 @@ final class EnsembleLocalizationFactors {
     private double latentTurn(int row,double turn){if(row<2||row>=rows.size()||!Double.isFinite(turn))throw new IllegalArgumentException("Invalid native triple");return 2*EvidenceModelParameters.huber(turn/(Math.PI/6))/middle[row];}
     private void requireAlive(){if(budget.owner.isClosed())throw new IllegalStateException("Closed localization factors");}
     private void open(){budget.step();requireAlive();}
-    String work(){return "sourceTupleCopiesOrComparisons="+copiedTuples+"\nweightedTupleCopies="+statisticWork[0]+"\nstatisticNumericComparisons="+statisticWork[1]+"\nactualTransportedModes="+transportedModes+"\nactualUnaryContributors="+unaryContributors+"\nactualPairContributorVisits="+pairContributorVisits+"\nactualPairArcChecks="+pairArcChecks+"\nlatentTurnNativeLookups="+nativeTurns+"\nNoIndependentPreparationOrNativePool=true\n";}
-    String provenance(){open();budget.owner.reserve(1024L+rows.size()*biases.size()*4096L);StringBuilder out=new StringBuilder(MODEL+"\nconditionalFixedNuisance=true\nidentifiability=common-bias/parallel-interpretation-UNAVAILABLE\nsourceSigmaUnchanged=true\nangularEvidence=DERIVED_MODEL_NOT_MEASURED\nW=latent-zero-target-bending-prior\n");for(int k=0;k<biases.size();k++){budget.step();out.append("BIAS\t").append(retainedContributors[k]).append('\t').append(biases.get(k)).append('\n');}for(int r=0;r<rows.size();r++)for(int k=0;k<biases.size();k++){budget.step();var o=rows.get(r).observations().get(k);out.append("ROW\t").append(r).append('\t').append(k).append("\tq=").append(q[r]).append("\tm=").append(medians[r]).append("\trawCore=").append(o.minimum()).append(',').append(o.maximum()).append("\tderivedCore=").append(o.minimum()-biases.get(k).value()).append(',').append(o.maximum()-biases.get(k).value()).append("\tsigma=").append(o.sigma()).append("\ta=").append(Math.max(rows.get(r).pitch()/2,o.sigma())).append('\n');}for(int e=0;e<endpoints.length;e++)for(int t=0;t<=1;t++)for(int k=0;k<biases.size();k++){budget.step();out.append("DERIVED_MODEL_ANGULAR\t").append(e).append('\t').append(t).append('\t').append(k).append('\t').append(endpoints[e][t][k]).append('\n');}return out.toString();}
     private record Weighted(double value,double weight,int original) { }
     static Interval weightedMedian(double[] values,double[] weights,SourceContinuitySnapshot.Budget budget){return weightedMedian(values,weights,budget,null);}
     private static Interval weightedMedian(double[] values,double[] weights,SourceContinuitySnapshot.Budget budget,long[] statistics){
@@ -58,21 +56,27 @@ final class EnsembleLocalizationFactors {
         for(var value:sorted){budget.step();double y=value.weight()-correction,t=prefix+y;correction=(t-prefix)-y;prefix=t;if(minimum==null&&prefix>=half)minimum=value.value();if(prefix>half)return new Interval(minimum,value.value());}
         throw new IllegalArgumentException("Unresolved weighted median");
     }
-    private static double determinant(double a,double b,double c,double d){double det=a*d-b*c,scale=Math.max(Math.abs(a*d),Math.abs(b*c));if(!Double.isFinite(det)||!Double.isFinite(scale)||Math.abs(det)<=16*Math.ulp(scale))throw new IllegalArgumentException("Numerically unresolved chart inverse");return det;}
+    /** A finite source may still offer no supported invertible participating chart. */
+    static final class UnsupportedFactorGeometry extends IllegalArgumentException {
+        private static final long serialVersionUID = 1L;
+        UnsupportedFactorGeometry(String reason) { super(reason); }
+    }
+
+    private static double determinant(double a,double b,double c,double d){double det=a*d-b*c,scale=Math.max(Math.abs(a*d),Math.abs(b*c));if(!Double.isFinite(det)||!Double.isFinite(scale)||Math.abs(det)<=16*Math.ulp(scale))throw new UnsupportedFactorGeometry("Numerically unresolved chart inverse");return det;}
     static Matrix jacobian(double ax,double ay,double nx,double ny,double dx,double dy,double t,double centre,double bias,Interval domain){
-        if(!(t>=0&&t<=1)||!(centre>=domain.minimum()&&centre<=domain.maximum())||!(centre-bias>=domain.minimum()&&centre-bias<=domain.maximum()))throw new IllegalArgumentException("Outside proved participating chart");
+        if(!(t>=0&&t<=1)||!(centre>=domain.minimum()&&centre<=domain.maximum())||!(centre-bias>=domain.minimum()&&centre-bias<=domain.maximum()))throw new UnsupportedFactorGeometry("Outside proved participating chart");
         double bx=nx+t*dx,by=ny+t*dy,rx=ax+centre*dx,ry=ay+centre*dy,lx=ax+(centre-bias)*dx,ly=ay+(centre-bias)*dy;
-        double raw=determinant(rx,bx,ry,by),latent=determinant(lx,bx,ly,by);if((raw>0)!=(latent>0))throw new IllegalArgumentException("Changed chart determinant sign");
+        double raw=determinant(rx,bx,ry,by),latent=determinant(lx,bx,ly,by);if((raw>0)!=(latent>0))throw new UnsupportedFactorGeometry("Changed chart determinant sign");
         return new Matrix((lx*by-bx*ry)/raw,(-lx*bx+bx*rx)/raw,(ly*by-by*ry)/raw,(-ly*bx+by*rx)/raw);
     }
     static Arc transport(Matrix m,Arc source){
-        if(!(determinant(m.a(),m.b(),m.c(),m.d())>0))throw new IllegalArgumentException("Reversed angular transport");
+        if(!(determinant(m.a(),m.b(),m.c(),m.d())>0))throw new UnsupportedFactorGeometry("Reversed angular transport");
         for(double v:new double[]{source.start(),source.end(),source.peak()})if(!Double.isFinite(v)||v<0||v>=Math.PI)throw new IllegalArgumentException("Invalid raw angular mode");
         double length=modPi(source.end()-source.start()),peak=modPi(source.peak()-source.start());if(peak>length)throw new IllegalArgumentException("Peak outside source arc");
         double x=m.a()*StrictMath.cos(source.start())+m.b()*StrictMath.sin(source.start()),y=m.c()*StrictMath.cos(source.start())+m.d()*StrictMath.sin(source.start()),g=StrictMath.atan2(y,x);
-        double end=lift(m,source.start(),length,x,y,g),p=lift(m,source.start(),peak,x,y,g);if(!(g<=p&&p<=end)||length>0&&!(end>g))throw new IllegalArgumentException("Unresolved positive-width arc");return new Arc(g,end,p);
+        double end=lift(m,source.start(),length,x,y,g),p=lift(m,source.start(),peak,x,y,g);if(!(g<=p&&p<=end)||length>0&&!(end>g))throw new UnsupportedFactorGeometry("Unresolved positive-width arc");return new Arc(g,end,p);
     }
-    private static double lift(Matrix m,double start,double delta,double x,double y,double g){if(delta==0)return g;double a=start+delta,u=m.a()*StrictMath.cos(a)+m.b()*StrictMath.sin(a),v=m.c()*StrictMath.cos(a)+m.d()*StrictMath.sin(a),angle=StrictMath.atan2(x*v-y*u,x*u+y*v);if(!(angle>0&&angle<Math.PI))throw new IllegalArgumentException("Unresolved oriented arc");return g+angle;}
+    private static double lift(Matrix m,double start,double delta,double x,double y,double g){if(delta==0)return g;double a=start+delta,u=m.a()*StrictMath.cos(a)+m.b()*StrictMath.sin(a),v=m.c()*StrictMath.cos(a)+m.d()*StrictMath.sin(a),angle=StrictMath.atan2(x*v-y*u,x*u+y*v);if(!(angle>0&&angle<Math.PI))throw new UnsupportedFactorGeometry("Unresolved oriented arc");return g+angle;}
     private static double modPi(double angle){double v=angle%Math.PI;return v<0?v+Math.PI:v;}
     static double mismatch(double heading,List<Arc> arcs,double certainty,double reliability){
         if(!Double.isFinite(heading)||!(certainty>=0&&certainty<=1)||!(reliability>=0&&reliability<=1))throw new IllegalArgumentException("Invalid orientation weight");if(arcs.isEmpty())return 0;double minimum=Double.POSITIVE_INFINITY;

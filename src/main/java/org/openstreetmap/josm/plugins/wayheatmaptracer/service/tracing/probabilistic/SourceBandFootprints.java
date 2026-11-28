@@ -91,15 +91,6 @@ final class SourceBandFootprints {
         if(state.originalIndex()!=index)throw new IllegalArgumentException("Original index changed");
         return model.contains(state.originalCell().offsetMeters());
     }
-    List<Integer> noncoreIndices(SourceContinuitySnapshot.BoundReceipt bound,SourceContinuitySnapshot.SourceBandRef ref,CancellationProbe cancellation) {
-        measured(bound,ref);
-        try(var transaction=owner.child("footprint-original-index-copy")) {
-            var budget=new SourceContinuitySnapshot.Budget(cancellation,transaction);var result=budget.own(64L,()->new ArrayList<Integer>());
-            var row=bound.rows().get(ref.row());var core=row.bands().get(ref.localOrdinal()).coreIndices();
-            for(var state:row.states()){budget.step();if(!core.contains(state.originalIndex())&&contains(bound,ref,state.originalIndex())){transaction.reserve(32);result.add(state.originalIndex());}}
-            var frozen=budget.own(32L+result.size()*8L,()->List.copyOf(result));transaction.transferTo(owner);return frozen;
-        }
-    }
     private record Event(LocalScalarProfileExtractor.FlankReceipt receipt,double threshold) { }
     private record Shape(double minimum,double maximum,double sigma,List<Double> peaks,List<Double> nested) {
         Shape {peaks=List.copyOf(peaks);nested=List.copyOf(nested);}

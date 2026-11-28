@@ -218,6 +218,7 @@ public final class ModernTracePipeline {
     }
 
     private final TraceEngine corridorProposalEngine;
+    private final boolean sourceCohortB;
 
     /**
      * Creates a pipeline with an explicit detached A proposal engine.
@@ -225,10 +226,16 @@ public final class ModernTracePipeline {
      * @param corridorProposalEngine detached A adapter used by A and Hybrid
      */
     public ModernTracePipeline(TraceEngine corridorProposalEngine) {
+        this(corridorProposalEngine, true);
+    }
+
+    /** Allows historical replay to select the actual frozen inference generation. */
+    public ModernTracePipeline(TraceEngine corridorProposalEngine, boolean sourceCohortB) {
         if (corridorProposalEngine == null) {
             throw new IllegalArgumentException("A proposal engine is required");
         }
         this.corridorProposalEngine = corridorProposalEngine;
+        this.sourceCohortB = sourceCohortB;
     }
 
     /**
@@ -606,7 +613,8 @@ public final class ModernTracePipeline {
     private TraceEngine engine(TrackerMode mode, String fieldName) {
         return switch (mode) {
             case CORRIDOR_AWARE -> corridorProposalEngine;
-            case PROBABILISTIC -> new ProbabilisticTraceEngine(fieldName, EvidenceModelParameters.defaults(),
+            case PROBABILISTIC -> sourceCohortB ? ProbabilisticTraceEngine.current(fieldName)
+                : new ProbabilisticTraceEngine(fieldName, EvidenceModelParameters.defaults(),
                     ProbabilisticTraceEngine.reliabilityPolicyFor(mode));
             case HYBRID -> throw new IllegalArgumentException("Historical A+B Hybrid is no longer supported");
             case DIRECTIONAL_IMAGE -> new DirectionalImageTraceEngine(fieldName);

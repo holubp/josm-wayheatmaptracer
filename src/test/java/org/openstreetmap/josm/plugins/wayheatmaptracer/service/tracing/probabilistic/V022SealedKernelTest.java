@@ -33,6 +33,10 @@ class V022SealedKernelTest {
             assertThrows(IllegalArgumentException.class, () -> solver.solveSealedCosts(permuted, parameters,
                 TraceBudgets.defaults(), evidence.decisionRegion(), CancellationProbe.NONE, owner,
                 costs, ProbabilisticInference.WorkProgress.NONE));
+            long beforeForeignWorker = budget.consumed();
+            java.util.concurrent.CompletableFuture.runAsync(() ->
+                assertThrows(IllegalStateException.class, () -> costs.requireAttemptOwner(owner))).join();
+            assertEquals(beforeForeignWorker, budget.consumed());
             long total = 0;
             for (int row = 1; row < widths.length; row++) total += (long) widths[row - 1] * widths[row];
             var remaining = new TraceBudgets(96, total - 1, 128_000_000, 32, 8);

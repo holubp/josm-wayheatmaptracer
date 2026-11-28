@@ -153,8 +153,7 @@ public final class RefinementEngineAdapter {
                 try(var allowance=new NativeOutputAllowance(invocation,request,evidence,finalization)) {
                     nativeAccount=new CorridorEngineAdapter(field).traceRefinedWithUsage(parent,request,evidence,parent.root().network(),cancellation,invocation,bindingWorkspace,allowance);
                 }
-            } else nativeAccount=new ProbabilisticTraceEngine(field,EvidenceModelParameters.defaults(),
-                ProbabilisticTraceEngine.reliabilityPolicyFor(engine)).traceRefinedWithUsage(parent,request,evidence,parent.root().network(),cancellation,invocation,bindingWorkspace);
+            } else nativeAccount=ProbabilisticTraceEngine.current(field).traceRefinedWithUsage(parent,request,evidence,parent.root().network(),cancellation,invocation,bindingWorkspace);
             execution=new NativeExecution(parent,request,evidence,parent.root().network(),nativeAccount.value(),field);
             var status=nativeAccount.value().result().status();
             if(status==TraceHypothesisSet.Status.CANCELLED||status==TraceHypothesisSet.Status.RESOURCE_LIMIT) {

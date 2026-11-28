@@ -33,8 +33,14 @@ final class Format15NumericalPolicyReceipt {
         String json = legacy.stripTrailing().substring(0, legacy.stripTrailing().length() - 1)
                 .replace("\"schema\":1", "\"schema\":2")
                 + ",\"executionWorkHash\":\"" + Format15ExecutionWorkCodec.artifact(receipts).sha256() + "\"}\n";
-        if (receipts.stream().anyMatch(receipt -> receipt.isEmpty()
-                || !receipt.orElseThrow().hasPolicy(ProbabilisticExecutionPolicy.CURRENT_VERSION))) {
+        var policies = executedPolicies(receipts);
+        if (policies.stream().anyMatch(ProbabilisticExecutionPolicy::sourceCohort)) {
+            String actual = "source-coarsened-localization-v1/experimental-source-axis-zero-required-v1/"
+                + String.join("+", policies);
+            json = json.replace("\"inferencePolicy\":\"" + inferencePolicy(computedEngine) + "\"",
+                "\"inferencePolicy\":\"" + actual + "\"");
+        }
+        if (receipts.stream().anyMatch(receipt -> receipt.isEmpty() || !attested(receipt.orElseThrow()))) {
             json = json.replace("explicit-current-computation", "execution-unattested");
         }
         if (json.getBytes(StandardCharsets.UTF_8).length > MAX_BYTES) {
@@ -112,7 +118,7 @@ final class Format15NumericalPolicyReceipt {
                     ? Format15ExecutionWorkCodec.read(workArtifact) : List.of();
             long computed = 0L;
             for (var receipt : receipts) {
-                if (receipt.isEmpty() || !receipt.orElseThrow().hasPolicy(ProbabilisticExecutionPolicy.CURRENT_VERSION)) {
+                if (receipt.isEmpty() || !attested(receipt.orElseThrow())) {
                     throw new IllegalArgumentException("execution-policy-unattested");
                 }
                 computed = Math.addExact(computed, receipt.orElseThrow().computedTransitions());
@@ -140,6 +146,25 @@ final class Format15NumericalPolicyReceipt {
         }
     }
 
+    private static boolean attested(ExecutionWorkReceipt receipt) {
+        return receipt.bStages().stream().allMatch(stage ->
+            ProbabilisticExecutionPolicy.CURRENT_VERSION.equals(stage.executionPolicy())
+                || ProbabilisticExecutionPolicy.sourceCohort(stage.executionPolicy()));
+    }
+
+    private static List<String> executedPolicies(List<Optional<ExecutionWorkReceipt>> receipts) {
+        return receipts.stream().flatMap(Optional::stream).flatMap(receipt -> receipt.bStages().stream())
+            .map(stage -> stage.executionPolicy()).distinct().sorted().toList();
+    }
+
+    /** Called after validating the declared work artifact against the complete archive. */
+    static boolean usesSourceCohort(Format15Archive archive) {
+        return archive.artifact(Format15ExecutionWorkCodec.ARTIFACT).isPresent()
+            && executedPolicies(Format15ExecutionWorkCodec.read(
+                archive.artifact(Format15ExecutionWorkCodec.ARTIFACT).orElseThrow())).stream()
+                    .anyMatch(ProbabilisticExecutionPolicy::sourceCohort);
+    }
+
     private static String inferencePolicy(TrackerMode engine) {
         if (engine == TrackerMode.LEGACY_THEN_B) return "legacy-then-b-v1/" + inferencePolicy(TrackerMode.PROBABILISTIC);
         return engine == TrackerMode.PROBABILISTIC || engine == TrackerMode.HYBRID
@@ -163,7 +188,7 @@ final class Format15NumericalPolicyReceipt {
 
     static void validateExecuted(TraceHypothesisSet inference) {
         if (probabilistic(inference.engine()) && (inference.workAccounting().isEmpty()
-                || !inference.workAccounting().orElseThrow().hasPolicy(ProbabilisticExecutionPolicy.CURRENT_VERSION))) {
+                || !attested(inference.workAccounting().orElseThrow()))) {
             throw new ReplayMismatchException("numerical-policy-runtime-unattested");
         }
     }

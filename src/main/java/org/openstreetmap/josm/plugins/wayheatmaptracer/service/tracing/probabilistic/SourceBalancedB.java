@@ -25,13 +25,25 @@ final class SourceBalancedB {
     record Prepared(Role role, BExperimentalCostView costs, List<InferenceProfile> evaluated,
             long originalStates, long preparationPairs, TraceBudgets nativeBudgets) { }
 
+    static boolean supports(TraceBudgets request) {
+        var limits = TraceBudgets.defaults();
+        return request.maximumStatesPerProfile() <= limits.maximumStatesPerProfile()
+            && request.maximumPairVisits() <= limits.maximumPairVisits()
+            && request.maximumTransitions() <= limits.maximumTransitions()
+            && request.maximumRawAlternatives() <= limits.maximumRawAlternatives()
+            && request.maximumDistinctAlternatives() <= limits.maximumDistinctAlternatives();
+    }
+
     /** Empty means the original source remains suitable for the historical entry. */
     static Optional<Prepared> prepare(SourceBandFootprints.Produced produced, Role role,
-            EvidenceModelParameters parameters, TraceBudgets request, SourceContinuitySnapshot.Budget preparation) {
+            EvidenceModelParameters parameters, TraceBudgets request, SourceContinuitySnapshot.Budget preparation,
+            SourceCoarsenedLocalizationCostView.PreparationWork work) {
         var profiles = produced.source().profiles();
-        if (request.maximumStatesPerProfile() > 96 || request.maximumPairVisits() > 8_000_000
-                || !participating(produced, role, preparation)) return Optional.empty();
         var source = produced.source().snapshot();
+        if (parameters != produced.footprints().parameters()) throw new IllegalArgumentException("Foreign source parameters");
+        if (source.originalStatePolicy() != ProbabilisticStateBuilder.OriginalStatePolicy.EXPERIMENTAL_AXIS_ZERO_REQUIRED_V1
+                || !parameters.equals(EvidenceModelParameters.defaults()) || !supports(request)
+                || !participating(produced, role, preparation)) return Optional.empty();
         int count = profiles.size();
         var originals = preparation.own(ProbabilisticInference.listBytes(count),
             () -> new ArrayList<ProbabilisticStateBuilder.OriginalDomain>(count));
@@ -51,6 +63,7 @@ final class SourceBalancedB {
             var lattice = original.lattice();
             int width = lattice.cells().size();
             cells = Math.addExact(cells, width);
+            work.originalStates = cells;
             slots = Math.addExact(slots, (long) previous * width);
             previous = width;
             if (slots > request.maximumPairVisits() / 2) return Optional.empty();
@@ -72,7 +85,11 @@ final class SourceBalancedB {
         var input = facts.input(preparation);
         var analysis = SourceBoundedCoarsenedProposals.analyze(facts,
             BoundedCoarsenedProposalPolicy.CHARACTERIZATION, preparation);
-        var positive = positiveEdges(input, preparation);
+        var description = analysis.description();
+        if (role == Role.BALANCED && (!description.closureComplete() || !description.unresolved().isEmpty())) {
+            return Optional.empty();
+        }
+        var positive = role == Role.BALANCED ? positiveEdges(input, preparation) : Map.<EventEdge, FactStatus>of();
         for (var token : analysis.handles()) {
             preparation.step();
             var proposed = analysis.checked(token, preparation).derivation();
@@ -87,7 +104,7 @@ final class SourceBalancedB {
                 : CoarsenedLocalizationFactors.Dispatch.COARSENED;
             if (factors.dispatch() != expected) throw new IllegalStateException("Selected cohort changed its sealed model");
             var costs = SourceCoarsenedLocalizationCostView.prepare(context, boundHistory, factors,
-                evaluated, role.identity, preparation);
+                evaluated, role.identity, preparation, work);
             var nativeBudgets = new TraceBudgets(request.maximumStatesPerProfile(),
                 request.maximumPairVisits() - slots, request.maximumTransitions(), request.maximumRawAlternatives(),
                 request.maximumDistinctAlternatives());
