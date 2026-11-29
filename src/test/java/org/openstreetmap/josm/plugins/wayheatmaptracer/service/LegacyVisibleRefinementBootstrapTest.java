@@ -19,6 +19,7 @@ import org.openstreetmap.josm.data.projection.*;
 import org.openstreetmap.josm.spi.preferences.*;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.imagery.VisibleSourceEpoch;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.*;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.FinalGeometryEvaluator;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.GeometryWorkContext;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.*;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementModels.*;
@@ -54,11 +55,31 @@ class LegacyVisibleRefinementBootstrapTest {
     }
     @Test
     void selectedClosedLegacyParentRunsNativeBWithBothSeamOccurrencesAndApplies() throws Exception {
+        verifyLegacyRingFixture(AlignmentMode.PRECISE_SHAPE, RingFixture.CLOSED_INSIDE);
+    }
+
+    @ParameterizedTest @EnumSource(AlignmentMode.class)
+    void selectedClosedLegacyChordOutsideEditRegionCanGuideAllActionsAndSafeApply(AlignmentMode mode) throws Exception {
+        verifyLegacyRingFixture(mode, RingFixture.CLOSED_OUTSIDE_CHORD);
+    }
+
+    @Test
+    void selectedOpenLegacyChordOutsideEditRegionIsStillRefused() throws Exception {
+        verifyLegacyRingFixture(AlignmentMode.MOVE_EXISTING_NODES, RingFixture.OPEN_OUTSIDE_CHORD);
+    }
+
+    private enum RingFixture { CLOSED_INSIDE, CLOSED_OUTSIDE_CHORD, OPEN_OUTSIDE_CHORD }
+
+    private void verifyLegacyRingFixture(AlignmentMode mode, RingFixture fixture) throws Exception {
+        boolean closed = fixture != RingFixture.OPEN_OUTSIDE_CHORD;
+        boolean chordOutside = fixture != RingFixture.CLOSED_INSIDE;
         int side = 384;
-        double extent = side / 12.0;
+        double viewPixel = chordOutside ? 1.5 : 1;
+        double extent = side * viewPixel / 12.0;
         var image = new BufferedImage(side, side, BufferedImage.TYPE_INT_ARGB);
+        double ridgeRadius = chordOutside ? 11.5 : 14.0;
         for (int y = 0; y < side; y++) for (int x = 0; x < side; x++) {
-            double offset = Math.hypot(x + .5 - side / 2.0, y + .5 - side / 2.0) / 6.0 - 14.0;
+            double offset = Math.hypot(x + .5 - side / 2.0, y + .5 - side / 2.0) * viewPixel / 6.0 - ridgeRadius;
             int gray = (int) Math.round(255 * (.02 + .86 * Math.exp(-.5 * offset * offset)));
             image.setRGB(x, y, 0xff000000 | gray << 16 | gray << 8 | gray);
         }
@@ -77,25 +98,39 @@ class LegacyVisibleRefinementBootstrapTest {
                 var projection = ProjectionRegistry.getProjection();
                 for (int i = 0; i < 24; i++) {
                     double angle = i * Math.PI / 12.0;
-                    double sourceRadius = i == 0 ? 14 : 12;
+                    double sourceRadius = !chordOutside && i == 0 ? 14 : 12;
                     var node = new Node(projection.eastNorth2latlon(
                         new EastNorth(sourceRadius * Math.cos(angle), sourceRadius * Math.sin(angle))));
                     data.addPrimitive(node);
                     nodes.add(node);
-                    selectedParent.add(i == 0 ? node.getEastNorth()
-                        : new EastNorth(13 * Math.cos(angle), 13 * Math.sin(angle)));
+                    // Two neighboring vertices sit between original vertices, just inside the
+                    // inner boundary. Their chord cuts across the gap between source rectangles.
+                    boolean nearBoundary = chordOutside && (i == 11 || i == 12);
+                    double parentAngle = angle + (nearBoundary ? Math.PI / 24.0 : 0);
+                    double parentRadius = nearBoundary ? 9.04 : chordOutside ? 10.8 : 13;
+                    if (chordOutside && i == 10) {
+                        parentAngle = Math.toRadians(162);
+                        parentRadius = 11.5;
+                    } else if (chordOutside && i == 13) {
+                        parentAngle = Math.toRadians(192);
+                        parentRadius = 11.6;
+                    }
+                    selectedParent.add(i == 0 || !closed && i == 23 ? node.getEastNorth()
+                        : new EastNorth(parentRadius * Math.cos(parentAngle), parentRadius * Math.sin(parentAngle)));
                 }
-                nodes.add(nodes.get(0));
-                selectedParent.add(selectedParent.get(0));
+                if (closed) {
+                    nodes.add(nodes.get(0));
+                    selectedParent.add(selectedParent.get(0));
+                    way.put("junction", "roundabout");
+                }
                 way.setNodes(nodes);
                 way.put("highway", "residential");
-                way.put("junction", "roundabout");
                 data.addPrimitive(way);
                 data.setSelected(way);
                 data.allPrimitives().forEach(primitive -> primitive.setModified(false));
                 var selection = SelectionResolver.resolve(data);
                 var config = AlignmentConfig.withoutCleanup(new ManagedHeatmapConfig("", "", "", "",
-                    "all", "hot", "", ".*", AlignmentMode.PRECISE_SHAPE, TrackerMode.LEGACY_V02,
+                    "all", "hot", "", ".*", mode, TrackerMode.LEGACY_V02,
                     false, false, false, false, false, false, false, true, false, false,
                     7, 4, 3, InferenceMode.RAW_HIGH_RESOLUTION, 15, 15, 7.01, 1.56,
                     IntensitySamplingMode.COLOR_MAPPING, 0));
@@ -108,67 +143,188 @@ class LegacyVisibleRefinementBootstrapTest {
                 var result = new AlignmentResult(selection, image, List.of(selected), source, selectedParent,
                     List.of(), null, null, List.of(new DetectorAttempt("hot", "hot", TrackerMode.LEGACY_V02,
                     DetectorAttemptStatus.APPLICABLE, List.of(selected.id()), "", "")), List.of(selected));
-                var metadata = new LegacyVisibleSource(-extent, -extent, extent, extent, 1, 1,
+                var metadata = new LegacyVisibleSource(-extent, -extent, extent, extent, viewPixel, viewPixel,
                     OptionalDouble.of(1), "EPSG:3857", epoch.captureStable(),
-                    OptionalDouble.of(6), OptionalDouble.of(1.56));
+                    OptionalDouble.of(chordOutside ? 3 : 6), OptionalDouble.of(1.56));
                 owner.captured(result, factualFrame(metadata, side, side, 0, 0));
                 owner.select(selected);
                 seed.set(bootstrap.capture(owner, null, work));
             });
             var root = bootstrap.complete(seed.get(), null, work);
+            var frame = root.authority().evidence().coordinateFrame();
+            var region = root.authority().network().closure().editRegion();
+            var projection = Projections.getProjectionByCode(root.authority().projectionCode());
+            var candidate = root.stage().candidates().get(0);
+            var selectedPoints = candidate.payload().finalPreviewGeometry().stream().map(point -> {
+                var geographic = projection.eastNorth2latlon(point);
+                return frame.toMetric(new GeographicPoint(geographic.lat(), geographic.lon()));
+            }).toList();
+            assertTrue(selectedPoints.stream().allMatch(region::contains));
+            var outside = java.util.stream.IntStream.range(1, selectedPoints.size()).filter(i ->
+                !region.containsSegment(selectedPoints.get(i - 1), selectedPoints.get(i))).boxed().toList();
+            assertEquals(chordOutside ? List.of(12) : List.of(), outside);
+            if (!closed) {
+                var failure = assertThrows(IllegalArgumentException.class,
+                    () -> new ParentReferenceBinder().bind(root.authority(), root.stage().id(), candidate));
+                assertEquals("Parent exceeds original edit envelope", failure.getMessage());
+                return;
+            }
             var parent = new ParentReferenceBinder().bind(root.authority(), root.stage().id(),
-                root.stage().candidates().get(0));
+                candidate);
+            assertEquals(selectedPoints.subList(1, selectedPoints.size() - 1),
+                parent.points().subList(1, parent.points().size() - 1));
             int last = parent.originalRange().lastIndex();
             assertEquals(parent.occurrencePosition(0), parent.occurrencePosition(last));
             assertEquals(0.0, parent.occurrenceChainage(0));
-            assertTrue(parent.occurrenceChainage(last) > 70.0);
+            assertTrue(parent.occurrenceChainage(last) > (chordOutside ? 60.0 : 70.0));
             assertTrue(new RefinementIntervalPlanner().plan(parent).stream().anyMatch(interval ->
                 interval.range().equals(parent.originalRange()) && interval.eligible()));
-            var ticket = new OperationTicket(new SessionId(UUID.randomUUID()), 1, parent.parentStage(),
-                parent.parentChoice(), TrackerMode.PROBABILISTIC, AlignmentMode.PRECISE_SHAPE);
-            var plan = RefinementSourcePlanner.plan(ticket, seed.get().settings(), parent);
+            if (chordOutside) {
+                assertGuideEligibility(root, seed.get().original(), candidate, parent);
+                assertUnhealedChordCannotBePlanned(parent);
+                if (mode == AlignmentMode.PRECISE_SHAPE) assertReadOnlySubdivisionCanCutOutsideChord(root, candidate);
+            }
             var raster = new LiveBPreviewService.VisibleRaster(side, side,
                 image.getRGB(0, 0, side, side, null, 0, side), -extent, -extent, extent, extent,
-                1, 1, OptionalDouble.of(1), root.authority().sourceIdentity(), "EPSG:3857", epoch.captureStable());
-            var acquired = RefinementAcquisition.captureVisible(plan, raster, "hot", CancellationProbe.NONE, memory);
-            var evidence = acquired.value().evidence();
-            var sources = RefinementPipeline.visibleSources(Map.of("hot", acquired.value()));
-            var result = new RefinementPipeline().run(ticket, parent, plan,
-                new RefinementPipeline.Adapters(sources, RefinementPipeline.productionRunner(), memory),
-                RefinementPipeline.OperationBudget.production(root.authority().request().budgets()), CancellationProbe.NONE);
-            var run = result.attempts().stream().flatMap(value -> value.run().stream()).findFirst().orElseThrow();
-            assertEquals(1, run.nativeCalls(), () -> result.outcome() + " " + run.unavailable());
-            assertEquals(TrackerMode.PROBABILISTIC, run.request().engine());
-            assertTrue(result.actualWork().orElseThrow().transitions() > 0);
-            var chosen = result.candidates().stream().findFirst().orElseThrow(
-                () -> new AssertionError(result.outcome() + " " + result.rejected()));
-            var edit = new ModernSingleWayEditPlanAdapter().adaptRefinement(parent, chosen.assessed(), evidence);
-            SwingUtilities.invokeAndWait(() -> {
-                var owner = review.get();
-                var way = owner.selection().way();
-                var nodes = new ArrayList<>(way.getNodes());
-                var coordinates = nodes.stream().map(Node::getCoor).toList();
-                var validator = new org.openstreetmap.josm.plugins.wayheatmaptracer.service.snapshot.LiveNetworkSnapshotValidator(
-                    root.receipt(), edit, () -> edit.before().sourceGeneration());
-                var command = new org.openstreetmap.josm.plugins.wayheatmaptracer.util.ApplyAlignmentEditPlanCommand(
-                    owner.dataSet(), edit, validator, "Apply selected-parent B closed-way preview");
-                assertTrue(command.executeCommand());
-                var applied = new ArrayList<>(way.getNodes());
-                var appliedCoordinates = applied.stream().map(Node::getCoor).toList();
-                assertNotEquals(coordinates, appliedCoordinates);
-                assertSame(nodes.get(0), way.firstNode());
-                assertSame(nodes.get(0), way.lastNode());
-                assertEquals(coordinates.get(0), way.firstNode().getCoor());
-                command.undoCommand();
-                assertEquals(nodes, way.getNodes());
-                assertEquals(coordinates, way.getNodes().stream().map(Node::getCoor).toList());
-                assertTrue(command.executeCommand());
-                assertEquals(applied, way.getNodes());
-                assertEquals(appliedCoordinates, way.getNodes().stream().map(Node::getCoor).toList());
-            });
+                viewPixel, viewPixel, OptionalDouble.of(1), root.authority().sourceIdentity(), "EPSG:3857", epoch.captureStable());
+            var engines = chordOutside ? List.of(TrackerMode.CORRIDOR_AWARE, TrackerMode.PROBABILISTIC)
+                : List.of(TrackerMode.PROBABILISTIC);
+            for (var engine : engines) try (var action = memory.child("closed-way-" + engine)) {
+                var ticket = new OperationTicket(new SessionId(UUID.randomUUID()), 1, parent.parentStage(),
+                    parent.parentChoice(), engine, mode);
+                var plan = RefinementSourcePlanner.plan(ticket, seed.get().settings(), parent);
+                var acquired = RefinementAcquisition.captureVisible(plan, raster, "hot", CancellationProbe.NONE, action);
+                var evidence = acquired.value().evidence();
+                var sources = RefinementPipeline.visibleSources(Map.of("hot", acquired.value()));
+                var result = new RefinementPipeline().run(ticket, parent, plan,
+                    new RefinementPipeline.Adapters(sources, RefinementPipeline.productionRunner(), action),
+                    RefinementPipeline.OperationBudget.production(root.authority().request().budgets()), CancellationProbe.NONE);
+                var run = result.attempts().stream().flatMap(value -> value.run().stream()).findFirst().orElseThrow();
+                assertEquals(1, run.nativeCalls(), () -> result.outcome() + " " + run.unavailable());
+                assertEquals(engine, run.request().engine());
+                assertTrue(result.actualWork().orElseThrow().transitions() > 0);
+                var chosen = result.candidates().stream().findFirst().orElseThrow(
+                    () -> new AssertionError(engine + " " + result.outcome() + " " + result.rejected().stream()
+                        .map(rejected -> rejected.quality().findings()).toList()));
+                var edit = new ModernSingleWayEditPlanAdapter().adaptRefinement(parent, chosen.assessed(), evidence);
+                assertSafeClosedApply(review.get(), root, edit, mode);
+            }
+            if (chordOutside) try (var action = memory.child("closed-way-smoothing")) {
+                var smoothWork = new GeometryWorkContext(64_000_000, AttemptMemoryLedger.MAX_BYTES,
+                    Long.MAX_VALUE, CancellationProbe.NONE, action);
+                var input = new SmoothingInput(parent.parentStage(), parent.parentChoice(), parent.parentStage(),
+                    parent.parentChoice(), "Strong");
+                var ticket = new OperationTicket(new SessionId(UUID.randomUUID()), 1, parent.parentStage(),
+                    parent.parentChoice(), TrackerMode.LEGACY_V02, mode, StageKind.SMOOTH, Optional.of(input));
+                var smoothing = new SmoothingParentBinder().bind(root.authority(), ticket, candidate,
+                    root.originalConversion(), smoothWork);
+                assertEquals(parent.points(), smoothing.reference().points());
+                try (var result = new RefinementSmoothingAdapter().smooth(smoothing, SmoothingModels.Preset.STRONG_2PX,
+                        smoothWork, CancellationProbe.NONE)) {
+                    assertEquals(RefinementSmoothingAdapter.Outcome.CHANGED, result.receipt().outcome(),
+                        () -> result.receipt().reason() + " " + result.receipt().workVisits());
+                    assertSafeClosedApply(review.get(), root, result.plan().orElseThrow(), mode);
+                }
+            }
         } finally {
             if (review.get() != null) SwingUtilities.invokeAndWait(review.get()::close);
         }
+    }
+
+    private static void assertGuideEligibility(LegacyRefinementBootstrap.Root root, AlignmentResult original,
+            Candidate candidate, ParentTraceReference parent) {
+        var selected = original.candidates().get(0);
+        var blocked = selected.withId("blocked-sibling").withSafetyWarnings(List.of("test-structural-block"));
+        var outsidePoints = new ArrayList<>(selected.finalPreviewPoints());
+        outsidePoints.set(11, new EastNorth(0, 0));
+        assertFalse(root.authority().network().closure().editRegion().contains(
+            root.authority().evidence().coordinateFrame().toMetric(new GeographicPoint(0, 0))));
+        var outside = selected.withId("outside-vertex-sibling").withFinalPreviewPoints(outsidePoints);
+        var reviewable = selected.withId("review-required-sibling").withEvidence(selected.evidence().withCorridorCoverage(
+            new CorridorCoverage(true, false, 24, 24, 1, 0, 23, 0, 1, 0, 0, 0, false, "incomplete")));
+        assertTrue(AlignmentService.assessCandidate(reviewable).reviewRequired());
+        var attempt = new DetectorAttempt("hot", "hot", TrackerMode.LEGACY_V02, DetectorAttemptStatus.APPLICABLE,
+            List.of(selected.id(), outside.id(), blocked.id(), reviewable.id()), "", "");
+        var siblings = new AlignmentResult(original.selection(), null, List.of(selected, outside, blocked, reviewable),
+            original.sourcePolyline(), original.previewPolyline(), List.of(), null, null, List.of(attempt), List.of(selected, outside));
+        var binder = new ParentReferenceBinder();
+        for (var refused : List.of(outside, blocked)) {
+            var choice = new Candidate(new CandidateId(refused.id()), siblings, candidate.correspondence(), refused.id());
+            var error = assertThrows(IllegalArgumentException.class,
+                () -> binder.bind(root.authority(), root.stage().id(), choice));
+            assertEquals("Parent exceeds original edit envelope", error.getMessage());
+        }
+        var reviewChoice = new Candidate(new CandidateId(reviewable.id()), siblings, candidate.correspondence(), reviewable.id());
+        assertEquals(parent.points(), binder.bind(root.authority(), root.stage().id(), reviewChoice).points());
+    }
+
+    private static void assertUnhealedChordCannotBePlanned(ParentTraceReference parent) {
+        var composer = new ParentBackedComposer();
+        var unhealed = composer.compose("retained-outside-chord", parent, List.of());
+        var evidence = parent.root().evidence();
+        var assessed = composer.assess(parent, unhealed, evidence, "native", CancellationProbe.NONE);
+        assertEquals(parent.points(), unhealed.points());
+        assertEquals(FinalGeometryEvaluator.Disposition.HARD_BLOCKED, assessed.quality().disposition());
+        assertTrue(assessed.quality().has(FinalGeometryEvaluator.FindingCode.PROTECTED_ASSIGNMENT_MISMATCH));
+        var adapter = new ModernSingleWayEditPlanAdapter();
+        assertThrows(IllegalArgumentException.class, () -> adapter.adaptRefinement(parent, assessed, evidence));
+
+        // The immutable edit-plan constructor must independently refuse the same geometry.
+        var quality = assessed.quality();
+        var withoutBlock = new FinalGeometryEvaluator.Result(quality.id(), FinalGeometryEvaluator.Disposition.APPLICABLE,
+            List.of(), quality.totalLengthMeters(), quality.directlySupportedLengthMeters(),
+            quality.worstUnsupportedSpanMeters(), 0, quality.bendPreservingRoughness());
+        var bypassedAssessment = new ParentBackedComposer.Assessed(unhealed, withoutBlock, List.of());
+        var refusal = assertThrows(IllegalArgumentException.class,
+            () -> adapter.adaptRefinement(parent, bypassedAssessment, evidence));
+        assertEquals("Changed way segment leaves the authorized edit region", refusal.getMessage());
+    }
+
+    private static void assertReadOnlySubdivisionCanCutOutsideChord(LegacyRefinementBootstrap.Root root, Candidate candidate) {
+        var arcs = new ArrayList<>(candidate.correspondence());
+        arcs.set(11, new ParentArc(11, 11, .5));
+        var choice = new Candidate(candidate.id(), candidate.payload(), arcs, candidate.immutableIdentity(),
+            candidate.nativeCandidateId(), candidate.sourcePalette());
+        var reference = new ParentReferenceBinder().bind(root.authority(), root.stage().id(), choice);
+        var outsideCut = reference.occurrencePosition(11);
+        assertFalse(root.authority().network().closure().editRegion().contains(outsideCut));
+        var interval = reference.slice(new OccurrenceRange(11, 13)).forOperation("outside-chord-subdivision");
+        assertEquals(outsideCut, interval.points().get(0));
+        assertSame(root.authority(), interval.root());
+    }
+
+    private static void assertSafeClosedApply(LegacyReviewOwner owner, LegacyRefinementBootstrap.Root root,
+            AlignmentEditPlan edit, AlignmentMode mode) throws Exception {
+        var region = root.authority().network().closure().editRegion();
+        var frame = edit.metricFrame();
+        var proposed = (DetachedWay) edit.after().primitives().get(edit.selectedWayKey());
+        var points = proposed.nodeKeys().stream().map(key -> (DetachedNode) edit.after().primitives().get(key))
+            .map(node -> frame.toMetric(node.coordinate())).toList();
+        for (int i = 1; i < points.size(); i++) assertTrue(region.containsSegment(points.get(i - 1), points.get(i)));
+        SwingUtilities.invokeAndWait(() -> {
+            var way = owner.selection().way();
+            var nodes = new ArrayList<>(way.getNodes());
+            var coordinates = nodes.stream().map(Node::getCoor).toList();
+            var validator = new org.openstreetmap.josm.plugins.wayheatmaptracer.service.snapshot.LiveNetworkSnapshotValidator(
+                root.receipt(), edit, () -> edit.before().sourceGeneration());
+            var command = new org.openstreetmap.josm.plugins.wayheatmaptracer.util.ApplyAlignmentEditPlanCommand(
+                owner.dataSet(), edit, validator, "Apply selected-parent closed-way preview");
+            assertTrue(command.executeCommand());
+            var applied = new ArrayList<>(way.getNodes());
+            var appliedCoordinates = applied.stream().map(Node::getCoor).toList();
+            assertNotEquals(coordinates, appliedCoordinates);
+            if (mode == AlignmentMode.MOVE_EXISTING_NODES) assertEquals(nodes, applied);
+            assertSame(nodes.get(0), way.firstNode());
+            assertSame(nodes.get(0), way.lastNode());
+            assertEquals(coordinates.get(0), way.firstNode().getCoor());
+            command.undoCommand();
+            assertEquals(nodes, way.getNodes());
+            assertEquals(coordinates, way.getNodes().stream().map(Node::getCoor).toList());
+            assertTrue(command.executeCommand());
+            assertEquals(applied, way.getNodes());
+            assertEquals(appliedCoordinates, way.getNodes().stream().map(Node::getCoor).toList());
+            command.undoCommand();
+        });
     }
 
     @ParameterizedTest @EnumSource(AlignmentMode.class)

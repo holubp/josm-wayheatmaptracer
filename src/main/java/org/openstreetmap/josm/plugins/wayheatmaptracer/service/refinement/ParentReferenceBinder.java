@@ -28,8 +28,10 @@ public final class ParentReferenceBinder {
             palette=palettes.get(0);
         } else if(!palettes.contains(palette))throw new Refused(Reason.PALETTE_UNAVAILABLE);
         final String selectedPalette=palette;
-        var sources=parent.payload().detectorAttempts().stream()
+        var selectedAttempts=parent.payload().detectorAttempts().stream()
             .filter(attempt->attempt.candidateIds().contains(selected.id())&&attempt.sourcePalette().equals(selectedPalette))
+            .toList();
+        var sources=selectedAttempts.stream()
             .map(attempt->new RefinementSourcePlanner.SourceRequest(selectedPalette,attempt.mappingName(),
                     attempt.mappingName().equals("all-colors-combined"),""))
             .distinct().toList();
@@ -41,8 +43,14 @@ public final class ParentReferenceBinder {
             var geographic=projection.eastNorth2latlon(point);
             return root.evidence().coordinateFrame().toMetric(new GeographicPoint(geographic.lat(),geographic.lon()));
         }).toList();
-        var bound=new ParentTraceReference(root,stage,parent.id(),selected.id(),sources.get(0),parent.immutableIdentity(),points,parent.correspondence());
         var way=(DetachedWay)root.network().primitives().get(root.request().selectedWayKey());
+        boolean legacyClosedGuide=root.request().engine()==TrackerMode.LEGACY_V02
+            && ClosedWayOccurrences.protectedPair(root.network(),way,root.request().selectedRange())
+            && parent.payload().nativeReview().isEmpty()&&parent.payload().rootNoChangeReview().isEmpty()
+            && selectedAttempts.stream().allMatch(attempt->attempt.trackerMode()==TrackerMode.LEGACY_V02)
+            && parent.payload().legacyCandidateDisposition(selected.id())!=CandidateAssessment.Disposition.HARD_BLOCKED;
+        var bound=new ParentTraceReference(root,stage,parent.id(),selected.id(),sources.get(0),parent.immutableIdentity(),
+            points,parent.correspondence(),legacyClosedGuide);
         if(root.request().geometryMode()==AlignmentMode.MOVE_EXISTING_NODES) {
             if(points.size()!=root.request().selectedRange().size())throw new IllegalArgumentException("Move parent must preserve original occurrence count");
             for(var arc:parent.correspondence()) {

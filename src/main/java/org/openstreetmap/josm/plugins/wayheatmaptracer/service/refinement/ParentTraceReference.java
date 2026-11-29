@@ -51,6 +51,7 @@ public final class ParentTraceReference {
     private final Optional<ProfileChainage> measuredSampling;
     private record SliceProof(List<MetricPoint> enclosingPoints,List<MetricPoint> cutPoints) { }
     private final SliceProof sliceProof;
+    private final boolean legacyClosedGuide;
 
     /** Reads the producer's actual fields; the private chainage buffer is charged without cloning. */
     void inventoryInto(RefinementRootAuthority.Inventory inventory) {
@@ -67,13 +68,20 @@ public final class ParentTraceReference {
     }
     ParentTraceReference(RefinementRootAuthority root,StageId stage,CandidateId choice,String nativeId,
             RefinementSourcePlanner.SourceRequest selectedSource,String parentIdentity,List<MetricPoint> points,List<ParentArc> arcs) {
-        this(root,stage,choice,nativeId,selectedSource,parentIdentity,points,arcs,root.request().selectedRange(),"stage-reference",Optional.empty(),null);
+        this(root,stage,choice,nativeId,selectedSource,parentIdentity,points,arcs,false);
+    }
+    ParentTraceReference(RefinementRootAuthority root,StageId stage,CandidateId choice,String nativeId,
+            RefinementSourcePlanner.SourceRequest selectedSource,String parentIdentity,List<MetricPoint> points,List<ParentArc> arcs,
+            boolean legacyClosedGuide) {
+        this(root,stage,choice,nativeId,selectedSource,parentIdentity,points,arcs,root.request().selectedRange(),"stage-reference",Optional.empty(),null,
+            legacyClosedGuide);
     }
     private ParentTraceReference(RefinementRootAuthority root,StageId stage,CandidateId choice,String nativeId,
             RefinementSourcePlanner.SourceRequest selectedSource,String parentIdentity,List<MetricPoint> points,List<ParentArc> arcs,
-            OccurrenceRange range,String operationIdentity,Optional<ProfileChainage> measuredSampling,SliceProof sliceProof) {
+            OccurrenceRange range,String operationIdentity,Optional<ProfileChainage> measuredSampling,SliceProof sliceProof,boolean legacyClosedGuide) {
         this.measuredSampling=Objects.requireNonNull(measuredSampling);
         this.sliceProof=sliceProof;
+        this.legacyClosedGuide=legacyClosedGuide;
         this.range=Objects.requireNonNull(range);this.operationIdentity=Objects.requireNonNull(operationIdentity);
         if(operationIdentity.isBlank()||range.firstIndex()<root.request().selectedRange().firstIndex()
                 ||range.lastIndex()>root.request().selectedRange().lastIndex())throw new IllegalArgumentException("Reference cannot expand original selection");
@@ -85,12 +93,20 @@ public final class ParentTraceReference {
         this.selectedSource=Objects.requireNonNull(selectedSource);
         this.parentIdentity=parentIdentity;this.points=List.copyOf(points);this.arcs=List.copyOf(arcs);
         chainage=new double[points.size()];boolean zeroEdge=false;
+        var editRegion=root.network().closure().editRegion();
         for(int i=1;i<points.size();i++) {
-            double length=points.get(i-1).distanceTo(points.get(i));
+            var first=points.get(i-1);var last=points.get(i);
+            double length=first.distanceTo(last);
             if(!(length>1e-9))zeroEdge=true;
             chainage[i]=chainage[i-1]+length;
-            if(!root.network().closure().editRegion().containsSegment(points.get(i-1),points.get(i)))
-                throw new OutsideEditEnvelope(i - 1, points.size(), points.get(i - 1), points.get(i));
+            // A selected closed Legacy preview can have in-bounds vertices joined by a chord
+            // that crosses the inner edge of the original corridor. A slice only subdivides
+            // its admitted parent chords. Every proposed edit still uses the original region.
+            boolean outsideEnvelope=legacyClosedGuide
+                ? sliceProof==null&&(!editRegion.contains(first)||!editRegion.contains(last))
+                : !editRegion.containsSegment(first,last);
+            if(outsideEnvelope)
+                throw new OutsideEditEnvelope(i - 1, points.size(), first, last);
         }
         var mapped=new TreeMap<Integer,ParentArc>();var fixed=new TreeMap<Integer,MetricPoint>();var absent=new ArrayList<Integer>();
         for(var arc:arcs) {
@@ -201,10 +217,10 @@ public final class ParentTraceReference {
     public MetricPoint occurrencePosition(int occurrence){var arc=byOccurrence.get(occurrence);if(arc==null)throw new UnavailableException(Unavailable.MAPPING_UNAVAILABLE);return interpolate(points.get(arc.parentEdge()),points.get(arc.parentEdge()+1),arc.fraction());}
     /** Pins generated identities to one explicit operation without changing its selected parent. */
     public ParentTraceReference withSampling(ProfileChainage measured) {
-        return new ParentTraceReference(root,stage,choice,nativeId,selectedSource,parentIdentity,points,arcs,range,operationIdentity,Optional.of(measured),sliceProof);
+        return new ParentTraceReference(root,stage,choice,nativeId,selectedSource,parentIdentity,points,arcs,range,operationIdentity,Optional.of(measured),sliceProof,legacyClosedGuide);
     }
     public ParentTraceReference forOperation(String operation) {
-        return new ParentTraceReference(root,stage,choice,nativeId,selectedSource,parentIdentity,points,arcs,range,operation,measuredSampling,sliceProof);
+        return new ParentTraceReference(root,stage,choice,nativeId,selectedSource,parentIdentity,points,arcs,range,operation,measuredSampling,sliceProof,legacyClosedGuide);
     }
     /** Exact edge subdivision for an original-occurrence interval. Missing lineage remains local. */
     public ParentTraceReference slice(OccurrenceRange selected) {
@@ -226,7 +242,7 @@ public final class ParentTraceReference {
             cuts.add(new ParentArc(arc.originalOccurrence(),edge,fraction));
         }
         return new ParentTraceReference(root,stage,choice,nativeId,selectedSource,parentIdentity,cutPoints,cuts,selected,operationIdentity,
-                Optional.empty(),new SliceProof(points,List.copyOf(cutPoints)));
+                Optional.empty(),new SliceProof(points,List.copyOf(cutPoints)),legacyClosedGuide);
     }
     public void requireComplete(){
         if(!missing.isEmpty())throw new UnavailableException(Unavailable.MAPPING_UNAVAILABLE);

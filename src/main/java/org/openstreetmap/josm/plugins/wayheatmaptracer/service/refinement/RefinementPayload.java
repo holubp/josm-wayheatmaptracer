@@ -5,6 +5,7 @@ import java.awt.image.BufferedImage;
 import java.util.*;
 import org.openstreetmap.josm.data.osm.Node;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.*;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.AlignmentService;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.TileHeatmapSampler.TileMosaic;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.TileHeatmapSampler.TileMosaicSet;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.TileHeatmapSampler.TileRecord;
@@ -287,6 +288,9 @@ public final class RefinementPayload {
         return result.candidates().stream().map(c->new NativeGeometry(c.id(),c.finalPreviewPoints(),c.proposedNodePositions())).toList();
     }
     public List<DetectorAttempt> detectorAttempts(){return result.detectorAttempts();}
+    CandidateAssessment.Disposition legacyCandidateDisposition(String id) {
+        return AlignmentService.assessCandidate(exactCandidate(id)).disposition();
+    }
     private CenterlineCandidate exactCandidate(String id) {
         CenterlineCandidate selected=null;
         for(var candidate:result.candidates())if(candidate.id().equals(id)) {
