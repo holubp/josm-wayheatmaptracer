@@ -1,0 +1,28 @@
+# Alignment diagnostics repair implementation plan
+
+> **For agentic workers:** Use superpowers:subagent-driven-development or superpowers:executing-plans, with deterministic RED before production changes.
+
+**Goal:** Preserve the evidence needed to diagnose alignment resource refusals and review tracing quality, even when full replay cannot be exported.
+
+**Baseline:** `694c231c` on local branch `codex/a-limits-rc19`, including the separately verified Corridor A repair. The requested next RC is on hold. Astra xhigh owns design and independent review. Sol owns code and test changes in this existing isolated worktree.
+
+**Design:** [RC19 diagnostic coverage](2026-11-29-alignment-diagnostics-design.md) defines action ownership, producer resource facts, bounded export fallback, source registration, and compatibility checks.
+
+## Acceptance
+
+- [x] D1. Refine A, Refine B, and Smoothen preserve their latest action and exact early failure facts. Verify parent-envelope refusal, real resource refusal, unavailable work, cancelled/stale owner behavior, and preservation of the original preview.
+- [x] D2. Carry factual preparation resources through the engine result and the applicable standalone, source, interval and refinement exports. Distinguish cap, units, attempted charge, completed charge, and absent work.
+- [x] D3. Export useful bounded quality evidence when larger replay or nested diagnostics are unavailable. Keep source registration and the selected geometry identifiable. Explicitly mark unsupported and unavailable fields. Never promote fallback diagnostics to replay authority.
+- [x] D4. Check the exact diff, old and current export contracts, credentials/redaction, and public synthetic regression runs. Obtain independent Astra xhigh audit. Keep changes local and hold release.
+
+## Evidence and decisions
+
+- RC19's `wayheatmaptracer-RC19.zip` exposed a shared pre-inference parent-edge refusal. Refine A/B lost their attempt identities and Smoothen mislabeled a setup failure as memory exhaustion. The three exports retained lineage but omitted the oversized nested Legacy payload. Direct B separately recorded 7,999,999 of 8,000,000 weak-signal bridge-feature units in counters. That was the raster interval feature ledger in `ProbabilisticProfileFactory`, not the independent V2 source-continuity preparation cap.
+- The worktree was clean at the A repair documentation commit. Existing limits, engine numerical decisions, geometry authority and private evidence locality are in scope as preservation requirements.
+- Sol's managed production-path D1 RED reproduced missing action evidence for all three buttons using a public parent chord outside the allowed region. D1 GREEN passed those three paths and the reentrant old-owner test. Exact console reports are in `$PREFIX/tmp/rc19-stepwise-diagnostics-red.log` and `rc19-stepwise-diagnostics-green.log`. D2/D3 producer and fallback tests are next. Final Astra review is pending.
+- D1 frozen `fa35595c`. Astra confirmed unchanged containment semantics and normal bootstrap action identity. The audit found wrong preview ownership when browsing a different original modern candidate, missed source staleness before a click, misleading in-flight phase/call availability, and early failure leaving a stale bootstrap budget/token for a retry. The repair must pass deterministic tests on those transitions before the final audit.
+- D2/D3 RED checks reached both real weak-signal refusal sites and the oversized managed Legacy context. The old output had neither a typed debit nor independent visual evidence. See `$PREFIX/tmp/rc19-b-visual-diagnostics-red.log`.
+- The first combined follow-up run passed nine behavioral checks, including a fresh retry after the envelope refusal, actual source expiry, metadata-only fallback at sub-MiB headroom, registered held managed imagery and B's typed producer/engine evidence. The remaining RED assertions in that run and the lineage run were typed A admission serialization and structured candidate quality. Sol has implemented both. The updated Java gate and final independent audit are pending.
+- `4f16e837` passed 83 focused Java tests in eight suites without skips. Astra cleared the D1 corrections and confirmed unchanged producer predicates and limits. The exact audit found remaining gaps in Refine A admission and compact A/B evidence, B downstream preparation refusal propagation, visible frame ground-pitch accuracy, retained all-color overview reuse, and native no-change quality. Sol is repairing those gaps and will re-run the affected tests. Publication remains held.
+- Sol repaired the remaining findings at exact `d6976a5bd86e2a3461c756e88d9f48f802f2e45f`. Astra xhigh cleared all five repairs, including unchanged caps/geometry decisions, source identity and credential boundaries. The final Java gate passed 19 focused tests across five suites with zero failures and skips. It covered both B solver boundaries, compact resource export, attested mixed visible registration, exact fused managed pixels, and bound native no-change quality. The published RC19 archive was diagnostic evidence, not a live regression run against this branch. Full Java CI and graphical testing were outside the local diagnostic gate. No push, tag or release.
+- The exact Python gate passed 56 tests and 121 subtests, including source-freeze mutation guards, analyzers and validation helpers. The final stage logs are `$PREFIX/tmp/rc19-diagnostics-audit-fixes-java.log` and `rc19-diagnostics-audit-fixes-python.log`. `git diff --check 694c231c..d6976a5b` passed. The README identifies the new archive members for field reports.

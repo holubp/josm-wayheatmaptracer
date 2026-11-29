@@ -326,6 +326,24 @@ members before retrying. When a full export is unavailable, a small failure bund
 records the failure phase and available inference work; it does not claim to contain
 the frozen inputs or an Apply plan. Geometry and topology safety blocks remain active.
 
+For a failed **Refine A**, **Refine B**, or **Smoothen** action, export while the
+review window still shows the affected candidate. Look in
+`latest-refinement-action.json` for the action, phase, reason, and parent. An
+edit-envelope refusal identifies the offending edge by its zero-based index.
+For a budget refusal, `corridor-execution.csv` and `b-preparation-refusals.json`
+carry the producer's work and limit facts when available. The refinement lineage
+can also carry per-attempt refusal facts. In a compact refinement export,
+look for `refinement-native-resource-refusals.json`. A missing measurement is
+distinct from a measured zero.
+
+`refinement-visual-context.json` identifies the selected geometry and held
+source imagery when the full Legacy context is too large. If a matching source
+can be registered, `private/refinement-source-overview.png` shows a bounded
+overview. Use the registration in the JSON to locate the geometry on the image.
+`refinement-candidate-quality.json` links stored findings and measurements to
+candidate geometry in the review history.
+`refinement-export-omissions.json` records payloads omitted from a compact export.
+
 The debug bundle is focused on the latest slide attempt. It includes:
 
 - exact redacted settings used for that slide, including intensity source
