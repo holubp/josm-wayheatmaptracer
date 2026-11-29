@@ -1,5 +1,7 @@
 # Development Notes
 
+The [methods figure guide](docs/methods/README.md) explains how to reproduce the paper’s examples offline against the released plugin JAR.
+
 ## Build And Test
 
 Build and run the test suite from repo root:

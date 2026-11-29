@@ -2,6 +2,8 @@
 
 `WayHeatmapTracer` is a JOSM plugin for tracing or realigning selected OSM paths, tracks, and roads against heatmap imagery when the visible activity pattern is clearer than the existing mapped geometry.
 
+See [How WayHeatmapTracer follows a heatmap](METHODS.md) for an illustrated comparison of the tracing and smoothing methods in the 0.22.0 release candidate.
+
 The plugin is meant for mappers who already inspect imagery manually, but want help turning a clear heatmap corridor into editable OSM geometry. With managed Strava access configured, it samples fixed-resolution source tiles. Without managed access, it asks JOSM to render the heatmap layer over the selected segment at the required working resolution. The default corridor-aware tracker retains full cross-section intensity profiles, checks corridor stability in a local Gaussian scale space, follows broad or sparse corridors longitudinally, and presents ambiguous parallel interpretations for review. The proven `0.2.0`-compatible tracker remains available as an explicit fallback. Both paths preview candidates and apply nothing until the mapper confirms.
 
 Geometry cleanup is a separate, opt-in stage for future slide candidates. It is configured independently from heatmap sampling and never changes existing OSM geometry merely because its settings dialog was opened or accepted.
