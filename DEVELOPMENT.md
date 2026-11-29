@@ -1,5 +1,7 @@
 # Development Notes
 
+The [methods figure guide](docs/methods/README.md) explains how to reproduce the paper’s examples offline against the released plugin JAR.
+
 Benchmark comparison defaults to strict RC6 equality. The separately approved
 `rc10-approved-numerical-readonly-v1` contract pins its two numerical parameter
 identities and admits only original-OSM-bound read-only context extensions and

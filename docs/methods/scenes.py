@@ -14,6 +14,7 @@ CASES = ("bend", "strands", "switchback")
 
 
 def hairpin():
+    """Return the two straight arms and their semicircular connection in metres."""
     # Two parallel arms joined by a semicircle of radius 10 m.
     a = np.linspace(-np.pi / 2, np.pi / 2, 51)
     return np.vstack((np.column_stack((np.linspace(-32, 12, 45), np.full(45, -10))),
@@ -22,6 +23,7 @@ def hairpin():
 
 
 def way(case):
+    """Return the original mapped vertices for the named public scene."""
     if case == "switchback":
         path = hairpin()
         return path[:-1:6].tolist() + [path[-1].tolist()]
@@ -29,14 +31,17 @@ def way(case):
 
 
 def bend_height(x):
+    """Return the generating centreline height at east coordinate x (metres)."""
     return 5 * np.cos(np.pi * np.clip(x, -40, 40) / 80)**2
 
 
 def arm_wobble(x):
+    """Return the lower arm’s lateral ripple at east coordinate x (metres)."""
     return 1.35*np.sin((x+32)*np.pi/5)*np.sin(np.pi*np.clip((x+32)/44, 0, 1))**2
 
 
 def generating_lines(case):
+    """Return the analytic centreline arrays used for the dotted reference."""
     x = np.linspace(-40, 40, 401)
     if case == "bend":
         return [np.column_stack((x, bend_height(x)))]
@@ -49,6 +54,7 @@ def generating_lines(case):
 
 
 def signal(case, x, y):
+    """Evaluate the scene’s unitless heat intensity on local metric coordinates."""
     if case == "bend":
         ridge = bend_height(x)
         return np.exp(-.5*((y-ridge)/1.3)**2)
@@ -64,12 +70,14 @@ def signal(case, x, y):
 
 
 def tile_coords(z, tx, ty, columns, rows):
+    """Map tile row and column indices to local metric pixel centres."""
     pitch = 2*np.pi*R/(512*2**z)
     return ((tx*512+columns+.5)*pitch-np.pi*R-ORIGIN[0],
             np.pi*R-(ty*512+rows+.5)*pitch-ORIGIN[1])
 
 
 def generate(out):
+    """Write the deterministic OSM and zoom 15/16 PNG files under out."""
     for case in CASES:
         directory = out / case
         directory.mkdir(parents=True, exist_ok=True)

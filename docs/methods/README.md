@@ -17,6 +17,8 @@ done
 python3 docs/methods/figures.py "$out"
 ```
 
+The renderer checks the A and B run reports before reading their preview coordinates. If a run returned zero choices, inspect its TXT report. Run `pytest -q docs/methods/test_figures.py` to check refusal handling and coordinate validation.
+
 Each scene directory contains the generated tiles, input OSM, preview coordinates (CSV) and result descriptions (TXT). Coordinates are local EPSG:3857 east and north in metres relative to the synthetic origin at 0.01° N, 0.01° E. The figures sample the underlying inference tile by its pixel centres, at about 1.19 m per pixel. All runs use Precise Shape, managed Hot colour mapping, raw high resolution, inference zoom 16, validation zoom 15, a configured 7.01 m search half-width and 1.56 m sample step. The spacing of points in the final output is method-dependent. Both endpoints are fixed; junction movement, simplification, cleanup and alternative detectors are off. The generator gives all examples the same deterministic dark background.
 
 | Example | How the raster is constructed | Released outputs shown |
