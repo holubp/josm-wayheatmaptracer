@@ -1522,6 +1522,19 @@ public final class ProbabilisticProfileFactory {
         SourceContinuitySnapshot.QueryWork after(){scope.open();return after;}
     }
 
+    static final class RasterPreparationLimit extends LongitudinalModeReliability.ResourceLimitException {
+        private final Debit debit;
+        private final RasterWork work;
+
+        RasterPreparationLimit(Debit debit, RasterWork work) {
+            this.debit = debit;
+            this.work = work;
+        }
+
+        Debit debit() { return debit; }
+        RasterWork work() { return work; }
+    }
+
     /**
      * Proves that adjacent localized centers retain directly measured lateral ownership between profiles.
      *
@@ -1532,20 +1545,6 @@ public final class ProbabilisticProfileFactory {
      * frame; original profile confidence remains independently represented in mode reliability.
      * A bridge losing its shoulders or agreed center approaches zero continuation continuously.</p>
      */
-    static final class RasterPreparationLimit extends RuntimeException {
-        private final Debit debit;
-        private final RasterWork work;
-
-        RasterPreparationLimit(Debit debit, RasterWork work) {
-            super("weak-signal association work limit");
-            this.debit = debit;
-            this.work = work;
-        }
-
-        Debit debit() { return debit; }
-        RasterWork work() { return work; }
-    }
-
     static class RasterIntervalEvidence
             implements LongitudinalModeReliability.DirectIntervalEvidence, LongConsumer {
         // Preserve the pre-existing scalar/crossed-cell admission cap. Feature work is separate.

@@ -59,6 +59,10 @@ RC19_DIAGNOSTIC_B_SHA256 = {
     f"{B_DIR}/ProbabilisticTraceEngine.java": "1f6240f36ed031c574094e8ef652d081514cf2052193fcb5c8a40ba7c2ab5eaf",
     f"{B_DIR}/SourceContinuitySnapshot.java": "8542d8ed7d5fe7c451e6612739495ace2339c47d3d58b849bfd13122a08f19ec",
 }
+RC20_B_REFUSAL_COMPATIBILITY_SHA256 = {
+    f"{B_DIR}/LongitudinalModeReliability.java": "0cc7a7d2aa948f0ab7e8e8e41bac91c0e00e6736127e5d381bece59d58a6e769",
+    f"{B_DIR}/ProbabilisticProfileFactory.java": "c85ab6a8c5acc291adf9c0680aabfb9ac33eb556fb689afb38f470c17321c488",
+}
 RC19_REVIEWED_CLOSED_WAY_SHA256 = {
     "src/main/java/org/openstreetmap/josm/plugins/wayheatmaptracer/service/AlignmentService.java":
         "da160f2921721b39b93319a83e4494fc9895adf3b58da7eed446392b131185b0",
@@ -264,7 +268,7 @@ LEGACY_SHA256 = {
 def expected_b_sources():
     return {
         **B_SHA256, **G004_REVIEWED_SOURCE_SHA256, **G010_REVIEWED_B_OWNERSHIP_SHA256,
-        **RC19_REVIEWED_B_V2_SHA256, **RC19_DIAGNOSTIC_B_SHA256,
+        **RC19_REVIEWED_B_V2_SHA256, **RC19_DIAGNOSTIC_B_SHA256, **RC20_B_REFUSAL_COMPATIBILITY_SHA256,
     }
 
 
@@ -296,7 +300,7 @@ class ReleasedSourceFreezeTest(unittest.TestCase):
         self.assert_guard_rejects_mutation("PackedFinalAdmission.java")
 
     def test_guard_rejects_mutated_b_diagnostics_overlay(self):
-        for relative_path in RC19_DIAGNOSTIC_B_SHA256:
+        for relative_path in RC19_DIAGNOSTIC_B_SHA256 | RC20_B_REFUSAL_COMPATIBILITY_SHA256:
             with self.subTest(path=relative_path):
                 self.assert_guard_rejects_mutation(pathlib.Path(relative_path).name)
 

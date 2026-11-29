@@ -45,7 +45,7 @@ final class LongitudinalModeReliability {
     }
 
     /** Typed bounded-work failure translated by the engine to RESOURCE_LIMIT. */
-    static final class ResourceLimitException extends RuntimeException {
+    static class ResourceLimitException extends RuntimeException {
         ResourceLimitException() {
             super("weak-signal association work limit");
         }
