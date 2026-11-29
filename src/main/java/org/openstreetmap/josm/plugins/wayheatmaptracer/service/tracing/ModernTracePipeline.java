@@ -319,6 +319,11 @@ public final class ModernTracePipeline {
         TraceHypothesisSet inference = engineRun.result();
         var corridorReceipt=engineRun.corridorReceipt();
         corridorReceipt.ifPresent(receipt->receipt.requireBinding(request,evidence,network,inference));
+        if (inference.status() == TraceHypothesisSet.Status.CANCELLED
+                && request.corridorInput().filter(input -> input.splitMoveWorkPolicy() || input.retainedRowsPolicy()).isPresent()
+                && corridorReceipt.isPresent()) {
+            throw new CorridorInferenceCancelledException(engineRun);
+        }
         long inferenceNanos = System.nanoTime() - inferenceStarted;
         if (inference.hypotheses().isEmpty()) {
             return new PipelineRun(new Result(inference, List.of()), engineRun.usage(),corridorReceipt);

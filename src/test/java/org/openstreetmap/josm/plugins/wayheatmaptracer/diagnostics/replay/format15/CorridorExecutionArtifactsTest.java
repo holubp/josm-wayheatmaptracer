@@ -11,6 +11,39 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.*;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.*;
 
 class CorridorExecutionArtifactsTest {
+    @Test void eachCurrentPolicyReplaysTheFrozenNativeScalarResultAndItsWork() throws Exception {
+        var fixture = CorridorPolicyFixture.straight(true, false, Set.of());
+        var base = fixture.request();
+        for (var mode : AlignmentMode.values()) {
+            var policy = mode == AlignmentMode.MOVE_EXISTING_NODES
+                ? CorridorTraceInput.ExecutionPolicy.R8_DIRECT_MOVE_SPLIT_WORK_V1
+                : CorridorTraceInput.ExecutionPolicy.R8_OWNED_MEASURED_CORE_RETAINED_ROWS_V1;
+            var c = base.corridorInput().orElseThrow().withPolicy(policy, Set.of());
+            var request = new TraceRequest(base.selectedWayKey(), base.selectedRange(), base.engine(), mode,
+                base.permissions(), base.budgets(), base.evidenceSnapshotId(), base.evidenceContentHash(),
+                base.networkSnapshotId(), base.networkContentHash(), base.settingsHash(), base.parameterHash(),
+                base.samplerId(), base.configuredSampleStepMeters(), base.profileChainage(), base.evidenceResolution(),
+                Optional.of(c));
+            var input = new FrozenReplayInput(request, fixture.evidence(), fixture.network(), fixture.options());
+            var decoded = FrozenReplayCodec.decode(FrozenReplayCodec.encode(input));
+            var adapter = new CorridorEngineAdapter("native");
+            var expected = adapter.traceWithUsage(request, fixture.evidence(), fixture.network(), CancellationProbe.NONE);
+            var actual = adapter.traceWithUsage(decoded.request(), decoded.evidence(), decoded.network(), CancellationProbe.NONE);
+            assertFalse(expected.result().hypotheses().isEmpty());
+            assertEquals(expected.result(), actual.result());
+            assertEquals(expected.usage(), actual.usage());
+            var replay = Format15ReplayRunner.replay(decoded,
+                org.openstreetmap.josm.plugins.wayheatmaptracer.diagnostics.replay.ReplayLevel.SCALAR_INFERENCE, request.engine());
+            assertEquals(ScalarReplayFingerprint.sha256(expected.result()), ScalarReplayFingerprint.sha256(replay.inference()));
+            var current = CorridorExecutionArtifacts.attach(Format15ProductionBundleFactory.create("current-a", input),
+                input, expected.result(), expected.corridorReceipt().orElseThrow());
+            String csv = new String(current.artifact("corridor-execution.csv").bytes(), StandardCharsets.UTF_8);
+            assertTrue(csv.contains(policy.name()));
+            assertTrue(csv.contains("materialized_anchors"));
+            assertFalse(csv.contains("temporary_anchors"));
+        }
+    }
+
     @Test void decodedR7ReplayUsesMeasuredCoreOnPublicUpperElementaryStrand() throws Exception {
         var type=Class.forName("org.openstreetmap.josm.plugins.wayheatmaptracer.service.CorridorObservedShoulderCompositionTest");
         var constructor=type.getDeclaredConstructor();constructor.setAccessible(true);

@@ -33,6 +33,37 @@ public final class CorridorCenterlineOptimizer {
     private final CancellationProbe hardGeometryCancellation;
     private HardGeometryWork hardGeometryWork = new HardGeometryWork(HardGeometryOutcome.DISABLED,
         0, 0, 0, 0, 0, 0, 0, 0);
+    private SplitMoveCounters splitMoveCounters;
+
+    /** Instruments the unchanged direct Move solve without enabling a geometry guard. */
+    static CorridorCenterlineOptimizer forSplitMove(CancellationProbe cancellation) {
+        var optimizer = new CorridorCenterlineOptimizer();
+        optimizer.splitMoveCounters = new SplitMoveCounters(java.util.Objects.requireNonNull(cancellation));
+        return optimizer;
+    }
+
+    boolean splitMoveAccounting() { return splitMoveCounters != null; }
+    void startSplitMoveTracking() {
+        if (splitMoveCounters != null) splitMoveCounters.reset();
+    }
+    public record SplitMoveWork(long generatedStates, long unaryEvaluations, long adjacentEntries,
+        long solverStarts, long transitions) { }
+    SplitMoveWork splitMoveWork() { return splitMoveCounters.snapshot(); }
+
+    private static final class SplitMoveCounters {
+        private final CancellationProbe cancellation;
+        private long states, unaries, adjacent, starts, transitions;
+
+        private SplitMoveCounters(CancellationProbe cancellation) { this.cancellation = cancellation; }
+        private void reset() { states = unaries = adjacent = starts = transitions = 0; }
+        private void checkpoint() { cancellation.checkpoint(); }
+        private void attemptedTransition() {
+            if ((transitions & 1023L) == 0) checkpoint();
+            transitions++;
+        }
+        private SplitMoveWork snapshot() { return new SplitMoveWork(states, unaries, adjacent, starts, transitions); }
+    }
+
     private org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.AttemptMemoryLedger.Owner memoryOwner;
     /** Attaches the actual operation owner to this invocation-local optimizer. */
     public CorridorCenterlineOptimizer withMemoryOwner(org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.AttemptMemoryLedger.Owner owner) {
@@ -480,8 +511,10 @@ public final class CorridorCenterlineOptimizer {
             track, tube, sourcePixel, cleanupConfig.rippleScaleMeters(), rippleStrength > 0.0);
         List<List<Double>> allowed = new ArrayList<>(profiles.size());
         for (int i = 0; i < profiles.size(); i++) {
+            if (splitMoveCounters != null) splitMoveCounters.checkpoint();
             allowed.add(allowedOffsets(track, profiles, i, sourcePixel, junctionContext, scaleEvidence, tube.at(i),
                 endpointApproaches));
+            if (splitMoveCounters != null) splitMoveCounters.states += allowed.get(i).size();
         }
         ExactSolution exactSolution = solveExact(track, profiles, allowed, sourcePixel, junctionContext,
             scaleEvidence, tube, endpointApproaches, rippleSupport, rippleEndpointGates, rippleStrength);
@@ -850,6 +883,11 @@ public final class CorridorCenterlineOptimizer {
         EndpointApproachModel endpointApproaches,List<UnsupportedRippleEvaluator.RippleSupport> rippleSupport,
         double[] rippleEndpointGates,double rippleStrength,HardGeometryCounters work,PreparedTables prepared,
         CorridorGapDomain.Plan gapPlan,long observedBytes,OriginalCostPolicy costPolicy,long retainedCostPolicyBytes) {
+        var split = splitMoveCounters;
+        if (split != null) {
+            split.checkpoint();
+            split.starts++;
+        }
         List<List<OffsetState>> stateTables = prepared==null?buildStateTables(track, profiles, allowed, sourcePixel,
             junctionContext, scaleEvidence, tube, endpointApproaches, rippleSupport,
             rippleEndpointGates, rippleStrength,costPolicy):prepared.states();
@@ -866,6 +904,7 @@ public final class CorridorCenterlineOptimizer {
                 .thenComparingDouble(OffsetState::offset)).orElseThrow();
             int stateCount = stateTables.get(0).size();
             if (work != null) work.outcome = HardGeometryOutcome.ROUTE;
+            if (split != null) split.transitions += stateCount;
             return new ExactSolution(List.of(best.offset()), stateCount, stateCount, stateCount,
                 profileCostEvaluations, pointTableEntries, 0L, 0L);
         }
@@ -881,11 +920,13 @@ public final class CorridorCenterlineOptimizer {
             stateTables.get(0), stateTables.get(1), profiles, tube, track, 1, spacing,
             rippleSupport.get(1), rippleStrength, rippleEndpointGates[1]);
         adjacentGeometryEntries += firstGeometry.entryCount();
+        if (split != null) split.adjacent += firstGeometry.entryCount();
         preparedCounters.adjacentObjectives += firstGeometry.entryCount();
         for (int firstIndex = 0; firstIndex < stateTables.get(0).size(); firstIndex++) {
             OffsetState first = stateTables.get(0).get(firstIndex);
             for (int secondIndex = 0; secondIndex < stateTables.get(1).size(); secondIndex++) {
                 OffsetState second = stateTables.get(1).get(secondIndex);
+                if (split != null) split.attemptedTransition();
                 transitionEvaluations++;
                 if (work != null) work.attempted++;
                 if(gapPlan!=null&&!gapPlan.allows(1,firstIndex,secondIndex))continue;
@@ -905,6 +946,7 @@ public final class CorridorCenterlineOptimizer {
         if((prepared!=null||gapPlan!=null)&&maximumPairStates==0){if(work!=null)work.outcome=HardGeometryOutcome.NO_LEGAL_PATH;return new ExactSolution(List.of(),maximumOffsetStates,0,transitionEvaluations,profileCostEvaluations,pointTableEntries,adjacentGeometryEntries,retainedPairStateAllocations);}
 
         for (int profileIndex = 2; profileIndex < profiles.size(); profileIndex++) {
+            if (split != null) split.checkpoint();
             if (work != null) hardGeometryCancellation.checkpoint();
             List<OffsetState> previousOffsets = stateTables.get(profileIndex - 1);
             List<OffsetState> currentOffsets = stateTables.get(profileIndex);
@@ -915,6 +957,7 @@ public final class CorridorCenterlineOptimizer {
                 profiles, tube, track, profileIndex, spacing, rippleSupport.get(profileIndex), rippleStrength,
                 rippleEndpointGates[profileIndex]);
             adjacentGeometryEntries += geometry.entryCount();
+            if (split != null) split.adjacent += geometry.entryCount();
             preparedCounters.adjacentObjectives += geometry.entryCount();
             double profileAccelerationWeight = effectiveAccelerationWeight(
                 accelerationWeight(track, profileIndex, tube), rippleSupport.get(profileIndex), rippleStrength,
@@ -927,6 +970,7 @@ public final class CorridorCenterlineOptimizer {
                     }
                     for (int currentIndex = 0; currentIndex < currentOffsets.size(); currentIndex++) {
                         OffsetState current = currentOffsets.get(currentIndex);
+                        if (split != null) split.attemptedTransition();
                         transitionEvaluations++;
                         if(gapPlan!=null&&!gapPlan.allows(profileIndex,previousIndex,currentIndex)){if(work!=null)work.attempted++;continue;}
                         if(prepared!=null&&!prepared.allowed(profileIndex,previousIndex,currentIndex)){if(work!=null)work.attempted++;continue;}
@@ -1084,6 +1128,7 @@ public final class CorridorCenterlineOptimizer {
         double rippleStrength,OriginalCostPolicy costPolicy) {
         List<List<OffsetState>> tables = new ArrayList<>(profiles.size());
         for (int profileIndex = 0; profileIndex < profiles.size(); profileIndex++) {
+            if (splitMoveCounters != null) splitMoveCounters.checkpoint();
             List<OffsetState> states = new ArrayList<>(allowed.get(profileIndex).size());
             for (double offset : allowed.get(profileIndex)) {
                 double cost = profileCostWithPolicy(track, profiles, profileIndex, offset, sourcePixel,
@@ -1091,6 +1136,7 @@ public final class CorridorCenterlineOptimizer {
                     rippleSupport.get(profileIndex), rippleStrength, rippleEndpointGates[profileIndex],costPolicy);
                 requireFiniteCost(cost, profileIndex);
                 states.add(new OffsetState(offset, pointFor(profiles.get(profileIndex), offset), cost));
+                if (splitMoveCounters != null) splitMoveCounters.unaries++;
             }
             tables.add(List.copyOf(states));
         }

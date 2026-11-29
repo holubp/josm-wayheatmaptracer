@@ -18,6 +18,8 @@ import java.util.function.Consumer;
 import org.openstreetmap.josm.tools.Logging;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementAttemptDiagnostics.FailureFacts;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.CancellationProbe;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.CorridorFinalizationCancelledException;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.CorridorInferenceCancelledException;
 
 /**
  * Owns one detached background alignment attempt and prevents stale late results from publishing.
@@ -447,10 +449,11 @@ public final class AlignmentJob<R> implements AutoCloseable {
             dispatchOwned(() -> publishIfCurrent(started.sequence(), result, publisher));
         } catch (CancellationException exception) {
             cancelAttempt(started, "cancelled");
-            if (exception instanceof org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.CorridorFinalizationCancelledException cancelled
-                    && cancellationDiagnosticCurrent(started.sequence(), started.snapshot())) {
-                var summary = cancelled.diagnostics();
-                if (summary.matchesSource(started.snapshot().attemptId(), started.snapshot().settingsHash(),
+            if (cancellationDiagnosticCurrent(started.sequence(), started.snapshot())) {
+                var summary = exception instanceof CorridorFinalizationCancelledException finalization
+                    ? finalization.diagnostics()
+                    : exception instanceof CorridorInferenceCancelledException inference ? inference.diagnostics() : null;
+                if (summary != null && summary.matchesSource(started.snapshot().attemptId(), started.snapshot().settingsHash(),
                         started.snapshot().contentHash())) {
                     var event = new CancellationDiagnosticEvent(started.sequence(), started.snapshot(), summary);
                     dispatchOwned(() -> {

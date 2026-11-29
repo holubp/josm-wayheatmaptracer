@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.List;
 import java.util.OptionalDouble;
@@ -45,6 +46,42 @@ import org.openstreetmap.josm.spi.preferences.Config;
 import org.openstreetmap.josm.spi.preferences.MemoryPreferences;
 
 class V022IntervalTraceRequestFactoryTest {
+    @Test
+    void currentMoveIntervalsDebitSeparatedActualWorkAndReplayTheirSourceOrigin() throws Exception {
+        Fixture fixture = fixture();
+        var service = LiveBPreviewService.current();
+        var base = config(TrackerMode.CORRIDOR_AWARE);
+        var move = new AlignmentConfig(base.heatmap().withAlignmentMode(AlignmentMode.MOVE_EXISTING_NODES),
+            base.cleanup());
+        var captured = new LiveBPreviewService.Captured[1];
+        SwingUtilities.invokeAndWait(() -> captured[0] = service.capture(fixture.dataSet(),
+            fixture.selection(), raster(), move));
+        var batch = service.computePartitioned(captured[0], partition(captured[0]), CancellationProbe.NONE);
+        var runs = batch.runs();
+        assertEquals(2, runs.size());
+        long pairs = batch.fullRequest().budgets().maximumPairVisits();
+        long transitions = batch.fullRequest().budgets().maximumTransitions();
+        for (var run : runs) {
+            var request = run.request();
+            assertEquals(pairs, request.budgets().maximumPairVisits());
+            assertEquals(transitions, request.budgets().maximumTransitions());
+            assertEquals(CorridorTraceInput.ExecutionPolicy.R8_DIRECT_MOVE_SPLIT_WORK_V1,
+                request.corridorInput().orElseThrow().executionPolicy());
+            assertTrue(request.corridorInput().orElseThrow().additionalFixedOccurrences().isEmpty());
+            assertFalse(run.result().inference().hypotheses().isEmpty());
+            assertTrue(run.usage().pairVisits() < run.usage().transitions());
+            pairs -= run.usage().pairVisits();
+            transitions -= run.usage().transitions();
+        }
+        var second = runs.get(1).request();
+        assertTrue(second.profileChainage().sourceOriginGroundMeters() > 0.0);
+        assertEquals(runs.stream().mapToLong(run -> run.usage().pairVisits()).sum(), batch.totalUsage().pairVisits());
+        var frozen = new org.openstreetmap.josm.plugins.wayheatmaptracer.diagnostics.replay.format15.FrozenReplayInput(
+            second, batch.evidence(), batch.network(), batch.options());
+        assertEquals(second, org.openstreetmap.josm.plugins.wayheatmaptracer.diagnostics.replay.format15.FrozenReplayCodec.decode(
+            org.openstreetmap.josm.plugins.wayheatmaptracer.diagnostics.replay.format15.FrozenReplayCodec.encode(frozen)).request());
+    }
+
     @Test
     void secondIntervalSamplesVariableSourcePitchAtItsOriginalPhysicalChainage() throws Exception {
         Fixture fixture = fixture();

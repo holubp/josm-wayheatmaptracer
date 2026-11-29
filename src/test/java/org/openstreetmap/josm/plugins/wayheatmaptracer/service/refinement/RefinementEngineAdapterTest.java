@@ -43,7 +43,18 @@ class RefinementEngineAdapterTest {
     var nativeRun=run.nativeRun().orElseThrow();assertEquals(engine,nativeRun.result().engine());assertFalse(nativeRun.result().hypotheses().isEmpty(),nativeRun.result().explanation());
     assertTrue(nativeRun.usage().transitions()>0);assertEquals(mode,run.request().geometryMode());
     assertEquals(root.request().permissions(),run.request().permissions());assertEquals(hash,run.request().networkContentHash());
-    if(engine==TrackerMode.CORRIDOR_AWARE)nativeRun.corridorReceipt().orElseThrow().requireBinding(run.request(),root.evidence(),root.network(),nativeRun.result());
+    if(engine==TrackerMode.CORRIDOR_AWARE) {
+     var receipt=nativeRun.corridorReceipt().orElseThrow();
+     receipt.requireBinding(run.request(),root.evidence(),root.network(),nativeRun.result());
+     assertEquals(CorridorTraceInput.ExecutionPolicy.R8_OWNED_MEASURED_CORE_RETAINED_ROWS_V1,
+         receipt.executionPolicy());
+     var sampling=receipt.sampling().orElseThrow();
+     assertEquals(sampling.originalAnchorCount(),sampling.temporaryAnchorCount());
+     assertEquals(sampling.sampledProfileCount(),sampling.retainedProfileCount());
+     assertThrows(IllegalArgumentException.class,()->new CorridorEngineAdapter("native").traceWithUsage(
+         run.request(),root.evidence(),root.network(),CancellationProbe.NONE),
+         "A naked request must never acquire selected-parent authority");
+    }
     var result=run.finalized().orElseThrow();assertEquals(nativeRun.result().hypotheses().size(),result.routes().size(),"No implicit smoothing sibling");
     var route=result.routes().get(0);assertTrue(route.rawHypothesis().points().stream().anyMatch(p->p.yMeters()>53.2));
     assertEquals(parent.frozenAnchors().get(0),route.hypothesis().points().get(0));

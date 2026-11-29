@@ -272,7 +272,13 @@ class RefinementRepairContractTest {
      try(var limitedOwner=limitedLedger.rootOwner()) {
       var limited=new RefinementEngineAdapter(TrackerMode.CORRIDOR_AWARE,"native").run(parent,root.evidence(),TraceBudgets.defaults(),CancellationProbe.NONE,limitedOwner).value();
       assertEquals(Outcome.RESOURCE_LIMIT,limited.outcome());assertEquals(1,limited.nativeCalls());
-      assertTrue(limited.nativeRun().orElseThrow().corridorReceipt().orElseThrow().sampling().isEmpty(),"Shared validation workspace and finalization fit; sampler must refuse before materialization");
+      var failed=limited.nativeRun().orElseThrow().corridorReceipt().orElseThrow();
+      assertTrue(failed.sampling().isEmpty(),"Shared validation workspace and finalization fit; sampler must refuse before materialization");
+      var refusal=failed.samplingRefusal().orElseThrow();
+      var reason=org.openstreetmap.josm.plugins.wayheatmaptracer.service.CorridorResourceLimitException.Reason.ATTEMPT_BYTES_CAP;
+      var limit=org.openstreetmap.josm.plugins.wayheatmaptracer.service.CorridorResourceLimitException.Metric.LIMIT_ATTEMPT_BYTES;
+      assertEquals(reason,refusal.reason());
+      assertEquals(samplerOnlyCap,refusal.facts().get(limit));
       assertTrue(limitedLedger.peakBytes()<=samplerOnlyCap);
      }
      assertEquals(0,limitedLedger.currentBytes());

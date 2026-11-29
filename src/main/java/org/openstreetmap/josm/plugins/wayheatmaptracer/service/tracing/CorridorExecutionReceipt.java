@@ -57,6 +57,12 @@ public final class CorridorExecutionReceipt {
     private final Optional<String> certificateIdentity;
     private final Phase phase;
     private final Optional<DetachedScalarProfileSampler.RadiusThreeWork> sampling;
+    /** Typed preflight facts only. No exception message or failed allocation is retained. */
+    public record SamplingRefusal(CorridorResourceLimitException.Reason reason,
+            Map<CorridorResourceLimitException.Metric, Long> facts) {
+        public SamplingRefusal { facts = Map.copyOf(facts); }
+    }
+    private final Optional<SamplingRefusal> samplingRefusal;
     private final OptionalInt discoveredTracks;
     private final Map<String,TrackWork> tracks;
     private final int visitedTracks;
@@ -68,11 +74,11 @@ public final class CorridorExecutionReceipt {
     private CorridorExecutionReceipt(String requestHash,String evidenceHash,String networkHash,String resultHash,
         String certificateStatus,Optional<String> certificateIdentity,String networkSnapshotId,String settingsHash,
         OptionalInt sourceOccurrences,OptionalInt fixedSourceCoordinates,Phase phase,
-        Optional<DetachedScalarProfileSampler.RadiusThreeWork> sampling,OptionalInt discoveredTracks,
+        Optional<DetachedScalarProfileSampler.RadiusThreeWork> sampling,Optional<SamplingRefusal> samplingRefusal,OptionalInt discoveredTracks,
         Map<String,TrackWork> tracks,int visitedTracks,Map<String,CandidateProvenance> candidates,Totals totals,CorridorTraceInput.ExecutionPolicy executionPolicy,
         Optional<Map<String,CorridorCenterlineOptimizer.OriginalCostPolicy>> originalCostPolicies,OptionalLong originalCostPolicyMetadataBytes){
         this.requestHash=requestHash;this.evidenceHash=evidenceHash;this.networkHash=networkHash;this.resultHash=resultHash;
-        this.certificateStatus=certificateStatus;this.certificateIdentity=certificateIdentity;this.phase=phase;this.sampling=sampling;
+        this.certificateStatus=certificateStatus;this.certificateIdentity=certificateIdentity;this.phase=phase;this.sampling=sampling;this.samplingRefusal=samplingRefusal;
         this.networkSnapshotId=networkSnapshotId;this.settingsHash=settingsHash;this.sourceOccurrences=sourceOccurrences;this.fixedSourceCoordinates=fixedSourceCoordinates;
         this.discoveredTracks=discoveredTracks;this.tracks=Map.copyOf(tracks);this.visitedTracks=visitedTracks;
         this.candidates=Map.copyOf(candidates);this.totals=totals;
@@ -90,6 +96,7 @@ public final class CorridorExecutionReceipt {
     public Availability retainedHeapPeakAvailability(){return Availability.UNAVAILABLE;}
     public String certificateStatus(){return certificateStatus;} public Optional<String> certificateIdentity(){return certificateIdentity;}
     public Phase phase(){return phase;} public Optional<DetachedScalarProfileSampler.RadiusThreeWork> sampling(){return sampling;}
+    public Optional<SamplingRefusal> samplingRefusal(){return samplingRefusal;}
     public Availability samplingAvailability(){return sampling.isPresent()?Availability.COMPLETE:Availability.UNAVAILABLE;}
     public OptionalInt discoveredTracks(){return discoveredTracks;}
     public Map<String,TrackWork> tracks(){return tracks;} public int visitedTracks(){return visitedTracks;}
@@ -107,6 +114,12 @@ public final class CorridorExecutionReceipt {
         return new Mapping(schedule.originalCount(),schedule.leftOriginalRow(),schedule.rightOriginalRow());
     }
     static Totals totals(CorridorAwareTracker tracker){
+        var direct = tracker == null ? null : tracker.splitMoveWork().orElse(null);
+        if (direct != null) {
+            return new Totals(direct.generatedStates(), direct.unaryEvaluations(), 0, 0, 0,
+                direct.adjacentEntries(), direct.solverStarts(), direct.transitions(), 0, 0,
+                direct.transitions(), OptionalLong.empty(), OptionalLong.empty());
+        }
         long[] sums=new long[13];boolean[] gapAvailable={false}, observedAvailable={false};
         if(tracker!=null)tracker.visitCorrespondenceWork((id,item)->{
             var p=item.preparation();var h=item.hardGeometry();var a=item.admission();
@@ -123,7 +136,7 @@ public final class CorridorExecutionReceipt {
     }
     static CorridorExecutionReceipt freeze(TraceRequest request,EvidenceSnapshot evidence,NetworkSnapshot network,
         TraceHypothesisSet result,Phase phase,Optional<DetachedScalarProfileSampler.RadiusThreeWork> sampling,
-        CorridorSourceProtection.Certificate certificate,CorridorAwareTracker tracker,CorridorAwareTracker.TrackingResult tracked){
+        Optional<SamplingRefusal> samplingRefusal,CorridorSourceProtection.Certificate certificate,CorridorAwareTracker tracker,CorridorAwareTracker.TrackingResult tracked){
         var work=new LinkedHashMap<String,TrackWork>();int[] visited={0};
         if(tracker!=null){
             tracker.visitCorrespondenceWork((id,item)->{
@@ -153,7 +166,7 @@ public final class CorridorExecutionReceipt {
             ScalarReplayFingerprint.sha256(result),certificate==null?"UNAVAILABLE":certificate.status(),
             certificate==null?Optional.empty():Optional.of(certificate.identity()),network.snapshotId(),request.settingsHash(),
             certificate==null?OptionalInt.empty():OptionalInt.of(certificate.occurrences().size()),
-            certificate==null?OptionalInt.empty():OptionalInt.of((int)certificate.occurrences().stream().filter(CorridorSourceProtection.Occurrence::fixedCoordinate).count()),phase,sampling,
+            certificate==null?OptionalInt.empty():OptionalInt.of((int)certificate.occurrences().stream().filter(CorridorSourceProtection.Occurrence::fixedCoordinate).count()),phase,sampling,samplingRefusal,
             tracker==null?OptionalInt.empty():tracker.correspondenceDiscoveredTracks(),work,visited[0],provenance,totals(tracker),input.executionPolicy(),
             available?Optional.of(policies):Optional.empty(),available?OptionalLong.of(tracker.executedCostPolicyMetadataBytes()):OptionalLong.empty());
     }

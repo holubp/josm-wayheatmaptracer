@@ -7,6 +7,7 @@ import java.util.List;
 import java.util.Map;
 
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.CandidateEvidence;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.CancellationProbe;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.CenterlineCandidate;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.CorridorCoverage;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.GeometryCleanupConfig;
@@ -67,6 +68,17 @@ public final class CorridorAwareTracker {
      */
     public CorridorAwareTracker() {
         this(new CorridorCenterlineOptimizer());
+    }
+
+    /** Keeps the historical direct Move tracker and uses separate bounded work units. */
+    public static CorridorAwareTracker withSplitMoveWork(CancellationProbe cancellation) {
+        return new CorridorAwareTracker(CorridorCenterlineOptimizer.forSplitMove(cancellation));
+    }
+
+    /** Actual direct Move work, available even when an invoked solver was interrupted. */
+    public java.util.Optional<CorridorCenterlineOptimizer.SplitMoveWork> splitMoveWork() {
+        return optimizer.splitMoveAccounting() ? java.util.Optional.of(optimizer.splitMoveWork())
+            : java.util.Optional.empty();
     }
 
     /** Explicit experiment injection only; normal construction retains the unfiltered optimizer. */
@@ -524,7 +536,10 @@ public final class CorridorAwareTracker {
         TraceBudgets budgets
     ) {
         executedCostPolicies.clear();
-        if(preparedCorrespondence!=null){preparations.clear();preparedOptimizations.clear();preparationWork.clear();correspondenceDiscoveredTracks=java.util.OptionalInt.empty();}
+        optimizer.startSplitMoveTracking();
+        if(preparedCorrespondence!=null || optimizer.splitMoveAccounting()){
+            preparations.clear();preparedOptimizations.clear();preparationWork.clear();correspondenceDiscoveredTracks=java.util.OptionalInt.empty();
+        }
         long trackingStart = System.nanoTime();
         List<CorridorTrack> elementary = tracker.track(corridorProfiles, sourcePixelSizePx, scaleEvidence);
         if(memoryOwner!=null) {
@@ -535,9 +550,10 @@ public final class CorridorAwareTracker {
             reserveMemory(Math.addExact(65536L,Math.multiplyExact(rows,perRow)));
         }
         CorridorGrouping.GroupingResult grouped = grouping.group(elementary, corridorProfiles, sourcePixelSizePx);
-        if(preparedCorrespondence!=null)correspondenceDiscoveredTracks=java.util.OptionalInt.of(grouped.tracks().size());
+        if(preparedCorrespondence!=null || optimizer.splitMoveAccounting())
+            correspondenceDiscoveredTracks=java.util.OptionalInt.of(grouped.tracks().size());
         if (budgets != null) {
-            if(gapAdmissionPolicy)enforceGapSolverBudgets(grouped.tracks().size(), corridorProfiles.size(), budgets);
+            if(gapAdmissionPolicy || optimizer.splitMoveAccounting())enforceGapSolverBudgets(grouped.tracks().size(), corridorProfiles.size(), budgets);
             else enforceSolverBudgets(grouped.tracks().size(), corridorProfiles.size(), budgets);
         }
         long trackingNanos = System.nanoTime() - trackingStart;
@@ -692,7 +708,7 @@ public final class CorridorAwareTracker {
         long transitions=profileCount<=1?s:Math.addExact(square,Math.multiplyExact(profileCount-2L,Math.multiplyExact(square,s)));
         return new DeclaredGapSolverWork(Math.multiplyExact(trackCount,pairs),Math.multiplyExact(trackCount,transitions));
     }
-    /** R4 only: conservative adjacent-pair inventory and DP transition inventory have distinct units. */
+    /** Conservative adjacent-pair inventory and DP transition inventory have distinct units. */
     static void enforceGapSolverBudgets(int trackCount,int profileCount,TraceBudgets budgets){
         int states=CorridorOptimizationParameters.defaults().maxOffsetStates();
         try{

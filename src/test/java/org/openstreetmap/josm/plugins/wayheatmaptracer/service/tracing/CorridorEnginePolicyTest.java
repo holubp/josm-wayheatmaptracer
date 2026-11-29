@@ -35,6 +35,34 @@ class CorridorEnginePolicyTest {
         assertTrue(six.originalCostPolicies().orElseThrow().containsValue(CorridorCenterlineOptimizer.OriginalCostPolicy.DIRECT_POSITION_V1));
         assertTrue(run(ordinary,CancellationProbe.NONE).corridorReceipt().orElseThrow().originalCostPolicies().isEmpty());
     }
+    @Test void retainedRowsPreserveOriginalAndPreparedNativeAndFinalRoutes() {
+        var oldPolicy = CorridorTraceInput.ExecutionPolicy.R7_OWNED_MEASURED_CORE_COST_V1;
+        var newPolicy = CorridorTraceInput.ExecutionPolicy.R8_OWNED_MEASURED_CORE_RETAINED_ROWS_V1;
+        var pipeline = new ModernTracePipeline(new CorridorEngineAdapter("native"));
+        for (var fixture : List.of(CorridorPolicyFixture.straight(true, false, Set.of()),
+                CorridorPolicyFixture.admittedParabola())) {
+            var old = pipeline.runWithUsage(policyRequest(fixture.request(), oldPolicy), fixture.evidence(),
+                fixture.network(), fixture.options(), CancellationProbe.NONE);
+            var current = pipeline.runWithUsage(policyRequest(fixture.request(), newPolicy), fixture.evidence(),
+                fixture.network(), fixture.options(), CancellationProbe.NONE);
+            assertFalse(old.result().routes().isEmpty());
+            assertEquals(old.result(), current.result());
+            assertEquals(old.usage(), current.usage());
+            var before = old.corridorReceipt().orElseThrow();
+            var after = current.corridorReceipt().orElseThrow();
+            assertEquals(before.tracks(), after.tracks());
+            assertEquals(before.totals(), after.totals());
+            assertEquals(before.originalCostPolicies(), after.originalCostPolicies());
+            assertEquals(before.candidates().keySet(), after.candidates().keySet());
+            if (fixture.request().profileChainage().cumulativeGroundMeters().size() == 21)
+                assertFalse(before.candidates().isEmpty(), "Retain the actual certified prepared lane");
+            assertNotEquals(before.requestHash(), after.requestHash());
+            var work = after.sampling().orElseThrow();
+            assertEquals(work.originalAnchorCount(), work.temporaryAnchorCount());
+            assertEquals(before.sampling().orElseThrow().retainedProfileCount(), work.sampledProfileCount());
+        }
+    }
+
     private static TraceEngineRun run(CorridorPolicyFixture.Fixture f,CancellationProbe probe){
         return new CorridorEngineAdapter("native").traceWithUsage(f.request(),f.evidence(),f.network(),probe);
     }

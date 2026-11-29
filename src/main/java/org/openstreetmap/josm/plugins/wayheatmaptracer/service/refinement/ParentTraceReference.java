@@ -303,7 +303,7 @@ public final class ParentTraceReference {
             throw new IllegalArgumentException("B requires its unchanged deterministic profile resampling");
         var profiles=measuredSampling.orElseGet(()->new ProbabilisticProfileFactory().profileChainage(points,original.configuredSampleStepMeters()));
         Optional<CorridorTraceInput> input=engine==TrackerMode.CORRIDOR_AWARE?Optional.of(CorridorTraceInput.from(profiles,points,
-            evidence.coordinateFrame(),evidence.transform(),lateralStep).withPolicy(CorridorTraceInput.ExecutionPolicy.R7_OWNED_MEASURED_CORE_COST_V1,frozen.keySet())):Optional.empty();
+            evidence.coordinateFrame(),evidence.transform(),lateralStep).withPolicy(CorridorTraceInput.ExecutionPolicy.R8_OWNED_MEASURED_CORE_RETAINED_ROWS_V1,frozen.keySet())):Optional.empty();
         return new TraceRequest(original.selectedWayKey(),originalRange(),engine,original.geometryMode(),original.permissions(),remaining,
             evidence.snapshotId(),evidence.canonicalHash(),original.networkSnapshotId(),original.networkContentHash(),original.settingsHash(),
             parameterHash(engine,evidence),original.samplerId()+SAMPLER_SUFFIX,original.configuredSampleStepMeters(),profiles,evidence.resolution(),input,original.disconnectionSource());
@@ -342,7 +342,11 @@ public final class ParentTraceReference {
         double step=request.corridorInput().map(CorridorTraceInput::lateralStepMeters).orElse(1.0);
         if(!request.equals(request(request.engine(),evidence,request.budgets(),step,cancel)))throw new IllegalArgumentException("Derived request differs from exact parent binding");
     }
-    private String parameterHash(TrackerMode engine,EvidenceSnapshot evidence){return hash(root.request().parameterHash()+"\n"+identity+"\n"+engine+"\nR7/reference-v1\n"+evidence.canonicalHash());}
+    private String parameterHash(TrackerMode engine,EvidenceSnapshot evidence) {
+        String policy = engine == TrackerMode.CORRIDOR_AWARE ? "R8/retained-rows/reference-v1" : "R7/reference-v1";
+        return hash(root.request().parameterHash() + "\n" + identity + "\n" + engine + "\n"
+            + policy + "\n" + evidence.canonicalHash());
+    }
     public static MetricPoint interpolate(MetricPoint a,MetricPoint b,double f){return f==0?a:f==1?b:new MetricPoint(a.xMeters()+f*(b.xMeters()-a.xMeters()),a.yMeters()+f*(b.yMeters()-a.yMeters()));}
     private static void field(StringBuilder target,String value){target.append(value.length()).append(':').append(value);}
     private static String hash(String text){try{return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(text.getBytes(StandardCharsets.UTF_8)));}catch(NoSuchAlgorithmException impossible){throw new IllegalStateException(impossible);}}

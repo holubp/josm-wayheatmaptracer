@@ -28,6 +28,35 @@ class CorridorPolicyCodecTest {
             assertEquals(golden.requestHash(),FrozenReplayCodec.canonicalRequestHash(input.request()));
         }
     }
+    @Test void currentAPoliciesRoundTripWithTheirOwnOriginAndIdentity() throws Exception {
+        var base = V022ProductionReplayTest.syntheticRidgeInput();
+        var r = base.request();
+        for (var mode : AlignmentMode.values()) {
+            var policy = mode == AlignmentMode.MOVE_EXISTING_NODES
+                ? CorridorTraceInput.ExecutionPolicy.R8_DIRECT_MOVE_SPLIT_WORK_V1
+                : CorridorTraceInput.ExecutionPolicy.R8_OWNED_MEASURED_CORE_RETAINED_ROWS_V1;
+            var corridor = r.corridorInput().orElseThrow().withPolicy(policy, Set.of());
+            var effective = new TraceRequest(r.selectedWayKey(), r.selectedRange(), TrackerMode.CORRIDOR_AWARE,
+                mode, r.permissions(), r.budgets(), r.evidenceSnapshotId(), r.evidenceContentHash(),
+                r.networkSnapshotId(), r.networkContentHash(), r.settingsHash(), r.parameterHash(), r.samplerId(),
+                r.configuredSampleStepMeters(), r.profileChainage().withSourceOrigin(11.5), r.evidenceResolution(),
+                Optional.of(corridor));
+            var input = new FrozenReplayInput(effective, base.evidence(), base.network(), base.options());
+            byte[] encoded = FrozenReplayCodec.encode(input);
+            var decoded = FrozenReplayCodec.decode(encoded);
+            assertEquals(effective, decoded.request());
+            assertArrayEquals(encoded, FrozenReplayCodec.encode(decoded));
+            assertNotEquals(base.canonicalHash(), decoded.canonicalHash());
+            var requestBytes = FrozenReplayCodec.encodeRequestOnly(effective);
+            assertEquals(effective, FrozenReplayCodec.decodeRequestOnly(requestBytes, base.evidence()));
+            int index = indexOf(requestBytes, policy.name().getBytes(StandardCharsets.UTF_8));
+            assertTrue(index >= 0);
+            requestBytes[index] = 'X';
+            assertThrows(IllegalArgumentException.class, () ->
+                FrozenReplayCodec.decodeRequestOnly(requestBytes, base.evidence()));
+        }
+    }
+
     @Test void r6AndR7RoundTripWithDistinctIdentity() {
         var r6=modern(Set.of(0),CorridorTraceInput.ExecutionPolicy.R6_OWNED_DIRECT_POSITION_COST_V1);
         var r7=modern(Set.of(0),CorridorTraceInput.ExecutionPolicy.R7_OWNED_MEASURED_CORE_COST_V1);
@@ -38,9 +67,10 @@ class CorridorPolicyCodecTest {
             assertEquals(input.request(),FrozenReplayCodec.decodeRequestOnly(FrozenReplayCodec.encodeRequestOnly(input.request()),input.evidence()));
         }
     }
-    @Test void r6AndR7RejectMoveAndCorruptionInFrozenRequests() {
+    @Test void ownedCostPoliciesRejectNakedMoveAndCorruptionInFrozenRequests() {
         for(var policy:List.of(CorridorTraceInput.ExecutionPolicy.R6_OWNED_DIRECT_POSITION_COST_V1,
-                CorridorTraceInput.ExecutionPolicy.R7_OWNED_MEASURED_CORE_COST_V1)) {
+                CorridorTraceInput.ExecutionPolicy.R7_OWNED_MEASURED_CORE_COST_V1,
+                CorridorTraceInput.ExecutionPolicy.R8_OWNED_MEASURED_CORE_RETAINED_ROWS_V1)) {
             var input=modern(Set.of(),policy);var r=input.request();
             var move=new TraceRequest(r.selectedWayKey(),r.selectedRange(),r.engine(),AlignmentMode.MOVE_EXISTING_NODES,r.permissions(),r.budgets(),
                 r.evidenceSnapshotId(),r.evidenceContentHash(),r.networkSnapshotId(),r.networkContentHash(),r.settingsHash(),r.parameterHash(),r.samplerId(),

@@ -545,6 +545,24 @@ public final class RenderedHeatmapSampler {
         EvidenceSnapshot evidence,
         CancellationProbe cancellation
     ) {
+        return sampleMultiScaleProfilesOnDetachedField(levelZero, anchors, searchHalfWidthRasterPixels,
+            lateralStepRasterPixels, sourcePixelPitchRasterPixels, evidence, cancellation, 1);
+    }
+
+    /** Reuses the scalar sampler with a wider secant on the original anchor sequence. */
+    MultiScaleProfileSet sampleMultiScaleProfilesOnDetachedField(
+        ScalarIntensityField levelZero,
+        List<? extends ProfileSamplingLocation> anchors,
+        double searchHalfWidthRasterPixels,
+        double lateralStepRasterPixels,
+        double sourcePixelPitchRasterPixels,
+        EvidenceSnapshot evidence,
+        CancellationProbe cancellation,
+        int normalStride
+    ) {
+        if (normalStride != 1 && normalStride != 3) {
+            throw new IllegalArgumentException("Detached profile stride must be one or three");
+        }
         cancellation.checkpoint();
         int maximumReduction = Math.max(4, (int) Math.ceil(4.0 * sourcePixelPitchRasterPixels));
         long started = System.nanoTime();
@@ -557,7 +575,7 @@ public final class RenderedHeatmapSampler {
             levels.add(new MultiScaleProfileSet.ScaleProfileLevel(level.level(), level.reduction(),
                 level.effectiveSigmaL0(), sampleProfilesFromField(level, anchors,
                     searchHalfWidthRasterPixels, lateralStepRasterPixels, 1.0, null,
-                    evidence, cancellation)));
+                    evidence, cancellation, normalStride)));
         }
         return new MultiScaleProfileSet(levels, buildNanos, pyramid.estimatedBytes());
     }
@@ -666,7 +684,7 @@ public final class RenderedHeatmapSampler {
         RasterCoordinateProjector projectedCoordinateProjector
     ) {
         return sampleProfilesFromField(level, anchors, scaledHalfWidth, scaledStep, coordinateScale,
-            projectedCoordinateProjector, null, CancellationProbe.NONE);
+            projectedCoordinateProjector, null, CancellationProbe.NONE, 1);
     }
 
     private List<CrossSectionProfile> sampleProfilesFromField(
@@ -677,7 +695,8 @@ public final class RenderedHeatmapSampler {
         double coordinateScale,
         RasterCoordinateProjector projectedCoordinateProjector,
         EvidenceSnapshot detachedEvidence,
-        CancellationProbe cancellation
+        CancellationProbe cancellation,
+        int normalStride
     ) {
         List<CrossSectionProfile> profiles = new ArrayList<>(anchors.size());
         double physicalStep = Math.max(scaledStep, coordinateScale * level.reduction());
@@ -687,8 +706,8 @@ public final class RenderedHeatmapSampler {
             cancellation.checkpoint();
             ProfileSamplingLocation samplingAnchor = anchors.get(i);
             Point2D.Double current = samplingAnchor.anchorScreen();
-            Point2D.Double previous = anchors.get(Math.max(0, i - 1)).anchorScreen();
-            Point2D.Double next = anchors.get(Math.min(anchors.size() - 1, i + 1)).anchorScreen();
+            Point2D.Double previous = anchors.get(Math.max(0, i - normalStride)).anchorScreen();
+            Point2D.Double next = anchors.get(Math.min(anchors.size() - 1, i + normalStride)).anchorScreen();
             Point2D.Double tangent = PolylineMath.normalize(next.x - previous.x, next.y - previous.y);
             Point2D.Double normal = new Point2D.Double(-tangent.y, tangent.x);
             List<OffsetSample> offsets = new ArrayList<>();

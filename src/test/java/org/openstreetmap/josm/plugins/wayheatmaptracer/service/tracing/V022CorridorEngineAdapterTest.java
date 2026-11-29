@@ -54,6 +54,166 @@ class V022CorridorEngineAdapterTest {
     private static final String FIELD = "native";
 
     @Test
+    void longFourTrackMoveFitsSeparateProductionWorkCaps() {
+        var fixture = longFixture(250, AlignmentMode.MOVE_EXISTING_NODES, 20,
+            List.of(34, 44, 56, 66), CorridorTraceInput.ExecutionPolicy.R8_DIRECT_MOVE_SPLIT_WORK_V1);
+        var input = fixture.request().corridorInput().orElseThrow();
+        var historical = withInput(fixture.request(),
+            input.withPolicy(CorridorTraceInput.ExecutionPolicy.HISTORICAL_V1, Set.of()));
+        var old = new CorridorEngineAdapter(FIELD).traceWithUsage(historical, fixture.evidence(),
+            fixture.network(), CancellationProbe.NONE);
+        assertEquals(TraceHypothesisSet.Status.RESOURCE_LIMIT, old.result().status());
+        assertEquals(4, old.usage().rawAlternatives());
+        var run = trace(fixture);
+        assertEquals(TraceHypothesisSet.Status.AMBIGUOUS, run.result().status(), run.result().explanation());
+        assertEquals(4, run.result().hypotheses().size());
+        assertEquals(4, run.usage().rawAlternatives());
+        assertTrue(run.usage().pairVisits() > 0 && run.usage().pairVisits() < run.usage().transitions());
+        assertTrue(run.usage().pairVisits() <= TraceBudgets.defaults().maximumPairVisits());
+        assertTrue(run.usage().transitions() <= TraceBudgets.defaults().maximumTransitions());
+    }
+
+    @Test
+    void longPreciseSamplesOnlyRetainedRowsUnderTheProductionComponentCap() {
+        var fixture = longFixture(700, AlignmentMode.PRECISE_SHAPE, 25, List.of(53),
+            CorridorTraceInput.ExecutionPolicy.R8_OWNED_MEASURED_CORE_RETAINED_ROWS_V1);
+        var input = fixture.request().corridorInput().orElseThrow();
+        var historical = withInput(fixture.request(), input.withPolicy(
+            CorridorTraceInput.ExecutionPolicy.R7_OWNED_MEASURED_CORE_COST_V1, Set.of()));
+        var oldRefusal = assertThrows(IllegalArgumentException.class, () -> new CorridorEngineAdapter(FIELD)
+            .traceWithUsage(historical, fixture.evidence(), fixture.network(), CancellationProbe.NONE));
+        assertTrue(oldRefusal.getMessage().contains("temporary profile materialization"));
+        var run = trace(fixture);
+        assertEquals(TraceHypothesisSet.Status.COMPLETE, run.result().status(), run.result().explanation());
+        assertEquals(700, run.result().hypotheses().get(0).points().size());
+        var work = run.corridorReceipt().orElseThrow().sampling().orElseThrow();
+        assertEquals(700, work.originalAnchorCount());
+        assertEquals(700, work.temporaryAnchorCount());
+        assertEquals(2100, work.sampledProfileCount());
+        assertEquals(work.sampledProfileCount(), work.retainedProfileCount());
+    }
+
+    @Test
+    void realSamplingOverflowRefusesBeforeAnySamplerWork() {
+        var fixture = longFixture(1800, AlignmentMode.PRECISE_SHAPE, 25, List.of(53),
+            CorridorTraceInput.ExecutionPolicy.R8_OWNED_MEASURED_CORE_RETAINED_ROWS_V1);
+        var run = trace(fixture);
+        assertEquals(TraceHypothesisSet.Status.RESOURCE_LIMIT, run.result().status());
+        assertTrue(run.result().explanation().contains("stage=SAMPLING"), run.result().explanation());
+        assertTrue(run.result().explanation().contains("LIMIT_COMPONENT_BYTES=134217728_bytes"), run.result().explanation());
+        assertTrue(run.result().explanation().contains("RESERVED_SAMPLING_BYTES=0_bytes"), run.result().explanation());
+        var receipt = run.corridorReceipt().orElseThrow();
+        assertTrue(receipt.sampling().isEmpty());
+        var refusal = receipt.samplingRefusal().orElseThrow();
+        assertEquals(org.openstreetmap.josm.plugins.wayheatmaptracer.service.CorridorResourceLimitException.Reason.COMPONENT_BYTES_CAP,
+            refusal.reason());
+        assertEquals(0, receipt.totals().solverStarts());
+        var options = new ModernTracePipeline.Options(FIELD, GeometryCleanupConfig.disabled(), "synthetic", 0);
+        var input = new org.openstreetmap.josm.plugins.wayheatmaptracer.diagnostics.replay.format15.FrozenReplayInput(
+            fixture.request(), fixture.evidence(), fixture.network(), options);
+        var bundle = org.openstreetmap.josm.plugins.wayheatmaptracer.diagnostics.replay.format15
+            .Format15ProductionBundleFactory.create("sampling-cap-test", input);
+        var withReceipt = org.openstreetmap.josm.plugins.wayheatmaptracer.diagnostics.replay.format15
+            .CorridorExecutionArtifacts.attach(bundle, input, run.result(), receipt);
+        var csv = new String(withReceipt.artifact("corridor-execution.csv").bytes(), java.nio.charset.StandardCharsets.UTF_8);
+        assertTrue(csv.contains("COMPONENT_BYTES_CAP"));
+        assertTrue(csv.contains("requested_sampling_bytes"));
+        assertTrue(csv.contains("1800"));
+    }
+
+    @Test
+    void moveAdmitsEqualityAndRefusesOneBelowEitherDeclaredBound() {
+        var fixture = longFixture(6, AlignmentMode.MOVE_EXISTING_NODES, 8, List.of(53),
+            CorridorTraceInput.ExecutionPolicy.R8_DIRECT_MOVE_SPLIT_WORK_V1);
+        var adapter = new CorridorEngineAdapter(FIELD);
+        var exact = withBudgets(fixture.request(), new TraceBudgets(96, 2_205L, 37_485L, 32, 8));
+        var accepted = adapter.traceWithUsage(exact, fixture.evidence(), fixture.network(), CancellationProbe.NONE);
+        assertEquals(TraceHypothesisSet.Status.COMPLETE, accepted.result().status(), accepted.result().explanation());
+        for (var budget : List.of(new TraceBudgets(96, 2_204L, 37_485L, 32, 8),
+                new TraceBudgets(96, 2_205L, 37_484L, 32, 8))) {
+            var refused = adapter.traceWithUsage(withBudgets(exact, budget), fixture.evidence(),
+                fixture.network(), CancellationProbe.NONE);
+            assertEquals(TraceHypothesisSet.Status.RESOURCE_LIMIT, refused.result().status());
+            assertTrue(refused.result().explanation().contains("DECLARED_PAIRS=2205_count"), refused.result().explanation());
+            assertTrue(refused.result().explanation().contains("DECLARED_TRANSITIONS=37485_count"), refused.result().explanation());
+            assertEquals(0, refused.usage().pairVisits());
+            assertEquals(0, refused.usage().transitions());
+        }
+    }
+
+    @Test
+    void shortMoveRetainsFullHistoricalHypothesesAndTransitionCount() {
+        var fixture = longFixture(24, AlignmentMode.MOVE_EXISTING_NODES, 8, List.of(53),
+            CorridorTraceInput.ExecutionPolicy.R8_DIRECT_MOVE_SPLIT_WORK_V1);
+        var current = trace(fixture);
+        var oldRequest = withInput(fixture.request(), fixture.request().corridorInput().orElseThrow()
+            .withPolicy(CorridorTraceInput.ExecutionPolicy.HISTORICAL_V1, Set.of()));
+        var old = new CorridorEngineAdapter(FIELD).traceWithUsage(oldRequest, fixture.evidence(),
+            fixture.network(), CancellationProbe.NONE);
+        assertFalse(old.result().hypotheses().isEmpty());
+        assertEquals(old.result(), current.result());
+        assertEquals(old.usage().transitions(), current.usage().transitions());
+        assertEquals(old.usage().transitions(), old.usage().pairVisits());
+        assertTrue(current.usage().pairVisits() < current.usage().transitions());
+        assertEquals(current.usage().pairVisits(),
+            current.corridorReceipt().orElseThrow().totals().adjacentObjectiveEntries());
+    }
+
+    @Test
+    void interruptedMoveReportsActualPartialWorkAndNoHypotheses() {
+        var fixture = longFixture(80, AlignmentMode.MOVE_EXISTING_NODES, 8, List.of(53),
+            CorridorTraceInput.ExecutionPolicy.R8_DIRECT_MOVE_SPLIT_WORK_V1);
+        var full = trace(fixture);
+        var rowChecks = new java.util.concurrent.atomic.AtomicInteger();
+        CancellationProbe stopDuringDp = () -> StackWalker.getInstance().walk(frames -> {
+            var methods = frames.map(StackWalker.StackFrame::getMethodName).toList();
+            return methods.contains("solveExactInternal") && !methods.contains("buildStateTables");
+        }) && rowChecks.incrementAndGet() == 8;
+        var partial = new CorridorEngineAdapter(FIELD).traceWithUsage(fixture.request(), fixture.evidence(),
+            fixture.network(), stopDuringDp);
+        assertEquals(TraceHypothesisSet.Status.CANCELLED, partial.result().status());
+        assertTrue(partial.result().hypotheses().isEmpty());
+        assertTrue(partial.usage().pairVisits() > 0 && partial.usage().pairVisits() < full.usage().pairVisits());
+        assertTrue(partial.usage().transitions() > 0 && partial.usage().transitions() < full.usage().transitions());
+        var receipt = partial.corridorReceipt().orElseThrow();
+        assertEquals(CorridorExecutionReceipt.Phase.TRACKING, receipt.phase());
+        receipt.requireBinding(fixture.request(), fixture.evidence(), fixture.network(), partial.result());
+        assertEquals(receipt.totals().attemptedTransitions(), partial.usage().transitions());
+    }
+
+    @Test
+    void completeNoSignalMoveRetainsFactualSamplingAndZeroSolverWork() {
+        var fixture = longFixture(24, AlignmentMode.MOVE_EXISTING_NODES, 8, List.of(),
+            CorridorTraceInput.ExecutionPolicy.R8_DIRECT_MOVE_SPLIT_WORK_V1);
+        var run = trace(fixture);
+        assertEquals(TraceHypothesisSet.Status.NO_ROUTE, run.result().status());
+        assertEquals(TraceWorkUsage.none(), run.usage());
+        var receipt = run.corridorReceipt().orElseThrow();
+        assertEquals(0, receipt.discoveredTracks().orElseThrow());
+        assertEquals(72, receipt.sampling().orElseThrow().sampledProfileCount());
+    }
+
+    private static TraceEngineRun trace(Fixture fixture) {
+        return new CorridorEngineAdapter(FIELD).traceWithUsage(fixture.request(), fixture.evidence(),
+            fixture.network(), CancellationProbe.NONE);
+    }
+
+    private static Fixture longFixture(int count, AlignmentMode mode, double radius,
+            List<Integer> ridges, CorridorTraceInput.ExecutionPolicy policy) {
+        int width = count + 40, height = 101;
+        double[] values = new double[width * height];
+        Arrays.fill(values, 0.02);
+        for (int center : ridges) {
+            for (int y = center - 1; y <= center + 1; y++) {
+                Arrays.fill(values, y * width, (y + 1) * width, y == center ? 1.0 : 0.6);
+            }
+        }
+        var xs = java.util.stream.IntStream.range(20, 20 + count).mapToDouble(x -> x).boxed().toList();
+        var chainage = java.util.stream.IntStream.range(0, count).mapToDouble(x -> x).boxed().toList();
+        return fixture(width, height, values, xs, chainage, mode, radius, 1.0, policy);
+    }
+
+    @Test
     void explicitNewPolicyRunsRadiusThreeOwnedAllTrackPath() {
         var f = fixture(true); var r = f.request();
         var input = r.corridorInput().orElseThrow().withPolicy(
@@ -222,11 +382,6 @@ class V022CorridorEngineAdapterTest {
     private static Fixture fixture(boolean ridge) {
         int width = 161;
         int height = 101;
-        GeographicPoint origin = new GeographicPoint(50, 14);
-        LocalMetricFrame frame = LocalMetricFrame.certifiedEquirectangular(origin,
-            new GeographicPoint(49.99, 13.99), new GeographicPoint(50.01, 14.02));
-        RasterMetricTransform transform = RasterMetricTransform.metricGrid(
-            new MetricPoint(0, 0), 1, 0, 0, 1);
         double[] values = new double[width * height];
         Arrays.fill(values, 0.02);
         if (ridge) {
@@ -234,6 +389,19 @@ class V022CorridorEngineAdapterTest {
                 Arrays.fill(values, y * width, (y + 1) * width, y == 53 ? 1.0 : 0.6);
             }
         }
+        return fixture(width, height, values,
+            List.of(20.0, 35.0, 58.0, 90.0, 115.0, 140.0), List.of(0.0, 15.0, 38.0, 70.0, 95.0, 120.0),
+            AlignmentMode.PRECISE_SHAPE, 8.0, 20.0, CorridorTraceInput.ExecutionPolicy.HISTORICAL_V1);
+    }
+
+    private static Fixture fixture(int width, int height, double[] values, List<Double> xs,
+            List<Double> chainage, AlignmentMode mode, double radius, double step,
+            CorridorTraceInput.ExecutionPolicy policy) {
+        GeographicPoint origin = new GeographicPoint(50, 14);
+        LocalMetricFrame frame = LocalMetricFrame.certifiedEquirectangular(origin,
+            new GeographicPoint(49.98, 13.98), new GeographicPoint(50.02, 14.04));
+        RasterMetricTransform transform = RasterMetricTransform.metricGrid(
+            new MetricPoint(0, 0), 1, 0, 0, 1);
         boolean[] valid = new boolean[values.length];
         Arrays.fill(valid, true);
         ScalarEvidenceField field = new ScalarEvidenceField(width, height, values, valid,
@@ -241,11 +409,9 @@ class V022CorridorEngineAdapterTest {
                 EvidenceFieldLineage.DerivationKind.DIRECT_INTENSITY, FIELD,
                 EvidenceCorrelationGroup.SYNTHETIC_TRUTH, false));
         EvidenceResolution resolution = EvidenceResolution.nativeSource(2.0, 1.0).resampledTo(1.0);
-        MetricRegion region = MetricRegion.rectangle(1, 1, 159, 99);
+        MetricRegion region = MetricRegion.rectangle(1, 1, width - 2, height - 2);
         EvidenceSnapshot evidence = new EvidenceSnapshot("evidence", frame, transform, resolution,
-            region, MetricRegion.rectangle(-0.5, -0.5, 160.5, 100.5), Map.of(FIELD, field), "source");
-        List<Double> xs = List.of(20.0, 35.0, 58.0, 90.0, 115.0, 140.0);
-        List<Double> chainage = List.of(0.0, 15.0, 38.0, 70.0, 95.0, 120.0);
+            region, MetricRegion.rectangle(-0.5, -0.5, width - 0.5, height - 0.5), Map.of(FIELD, field), "source");
         List<DetachedProfileSamplingLocation> locations = new java.util.ArrayList<>();
         for (int index = 0; index < xs.size(); index++) {
             locations.add(DetachedProfileSamplingLocation.at(
@@ -268,12 +434,21 @@ class V022CorridorEngineAdapterTest {
             "dataset", 1, closure, primitives,
             org.openstreetmap.josm.plugins.wayheatmaptracer.model.V022SnapshotFixtures
                 .closedWorldReferrerWatches(primitives));
+        var profileChainage = new ProfileChainage(chainage, step);
+        var input = new CorridorTraceInput(locations, 1.0);
+        if (policy == CorridorTraceInput.ExecutionPolicy.R8_OWNED_MEASURED_CORE_RETAINED_ROWS_V1) {
+            var geographic = List.of(locations.get(0).geographicPoint(), locations.get(locations.size() - 1).geographicPoint());
+            var metric = geographic.stream().map(frame::toMetric).toList();
+            var measuredChainage = new java.util.ArrayList<>(chainage);
+            measuredChainage.set(measuredChainage.size() - 1, metric.get(0).distanceTo(metric.get(1)));
+            profileChainage = new ProfileChainage(measuredChainage, step);
+            input = IntervalTraceRequestFactory.corridorForAnchors(profileChainage, metric, geographic, evidence);
+        }
         TraceRequest request = new TraceRequest(way, new OccurrenceRange(0, 1), TrackerMode.CORRIDOR_AWARE,
-            AlignmentMode.PRECISE_SHAPE, RecoveryPermissions.disabled(8.0), TraceBudgets.defaults(),
+            mode, RecoveryPermissions.disabled(radius), TraceBudgets.defaults(),
             evidence.snapshotId(), evidence.canonicalHash(), network.snapshotId(), network.canonicalHash(),
-            "settings", "parameters", "sampler", 20.0,
-            new ProfileChainage(chainage, 20.0), resolution,
-            Optional.of(new CorridorTraceInput(locations, 1.0)));
+            "1".repeat(64), "2".repeat(64), "sampler", step,
+            profileChainage, resolution, Optional.of(input.withPolicy(policy, Set.of())));
         return new Fixture(request, evidence, network);
     }
 

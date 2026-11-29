@@ -18,7 +18,11 @@ public record CorridorTraceInput(
     Set<Integer> additionalFixedOccurrences
 ) {
     /** Versioned frozen A behavior; historical inputs never opt in implicitly. */
-    public enum ExecutionPolicy { HISTORICAL_V1, R3_OWNED_BOUNDED_BRIDGE_V1, R4_OWNED_GAP_DOMAIN_V1, R5_OWNED_OBSERVED_SHOULDER_V1, R6_OWNED_DIRECT_POSITION_COST_V1, R7_OWNED_MEASURED_CORE_COST_V1 }
+    public enum ExecutionPolicy {
+        HISTORICAL_V1, R3_OWNED_BOUNDED_BRIDGE_V1, R4_OWNED_GAP_DOMAIN_V1,
+        R5_OWNED_OBSERVED_SHOULDER_V1, R6_OWNED_DIRECT_POSITION_COST_V1, R7_OWNED_MEASURED_CORE_COST_V1,
+        R8_DIRECT_MOVE_SPLIT_WORK_V1, R8_OWNED_MEASURED_CORE_RETAINED_ROWS_V1
+    }
 
     /** Preserves historical constructors, behavior and wire encoding. */
     public CorridorTraceInput(List<DetachedProfileSamplingLocation> profileLocations, double lateralStepMeters) {
@@ -31,7 +35,8 @@ public record CorridorTraceInput(
             || !Double.isFinite(lateralStepMeters) || lateralStepMeters <= 0.0
             || executionPolicy == null || additionalFixedOccurrences == null
             || additionalFixedOccurrences.stream().anyMatch(i -> i == null || i < 0)
-            || executionPolicy == ExecutionPolicy.HISTORICAL_V1 && !additionalFixedOccurrences.isEmpty()) {
+            || (executionPolicy == ExecutionPolicy.HISTORICAL_V1
+                || executionPolicy == ExecutionPolicy.R8_DIRECT_MOVE_SPLIT_WORK_V1) && !additionalFixedOccurrences.isEmpty()) {
             throw new IllegalArgumentException("Corridor trace input is incomplete");
         }
         profileLocations = List.copyOf(profileLocations);
@@ -44,11 +49,15 @@ public record CorridorTraceInput(
         return new CorridorTraceInput(profileLocations, lateralStepMeters, policy, fixedOccurrences);
     }
 
+    public boolean versionedPolicy() { return executionPolicy != ExecutionPolicy.HISTORICAL_V1; }
+    public boolean splitMoveWorkPolicy() { return executionPolicy == ExecutionPolicy.R8_DIRECT_MOVE_SPLIT_WORK_V1; }
+    public boolean retainedRowsPolicy() { return executionPolicy == ExecutionPolicy.R8_OWNED_MEASURED_CORE_RETAINED_ROWS_V1; }
+
     public boolean boundedBridgePolicy() { return executionPolicy == ExecutionPolicy.R3_OWNED_BOUNDED_BRIDGE_V1
             || executionPolicy == ExecutionPolicy.R4_OWNED_GAP_DOMAIN_V1 || observedShoulderPolicy() || directPositionCostPolicy(); }
     public boolean certifiedGapDomainPolicy() { return executionPolicy == ExecutionPolicy.R4_OWNED_GAP_DOMAIN_V1 || observedShoulderPolicy() || directPositionCostPolicy(); }
     public boolean directPositionCostPolicy() { return executionPolicy == ExecutionPolicy.R6_OWNED_DIRECT_POSITION_COST_V1 || measuredCoreCostPolicy(); }
-    public boolean measuredCoreCostPolicy() { return executionPolicy == ExecutionPolicy.R7_OWNED_MEASURED_CORE_COST_V1; }
+    public boolean measuredCoreCostPolicy() { return executionPolicy == ExecutionPolicy.R7_OWNED_MEASURED_CORE_COST_V1 || retainedRowsPolicy(); }
     public boolean observedShoulderPolicy() { return executionPolicy == ExecutionPolicy.R5_OWNED_OBSERVED_SHOULDER_V1; }
 
 

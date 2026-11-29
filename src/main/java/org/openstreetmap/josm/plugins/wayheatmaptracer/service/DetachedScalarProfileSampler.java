@@ -3,10 +3,16 @@ package org.openstreetmap.josm.plugins.wayheatmaptracer.service;
 import java.util.List;
 import java.util.Objects;
 import java.util.ArrayList;
+import java.util.EnumMap;
+import java.util.Map;
 
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.EvidenceSnapshot;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.RasterMetricTransform;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.ScalarEvidenceField;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.CorridorResourceLimitException.Metric;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.CorridorResourceLimitException.Reason;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.CorridorResourceLimitException.Stage;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.AttemptMemoryLedger;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.CancellationProbe;
 
 /** Bounded detached scalar-to-profile input prerequisite for corridor-aware Engine A. */
@@ -139,10 +145,94 @@ public final class DetachedScalarProfileSampler {
             sampled, kept, estimate, construction, sampling, selection));
     }
 
+    /** Samples current direct Move with its historical adjacent-anchor normal. */
+    public RadiusThreeSampling sampleCurrentAdjacent(EvidenceSnapshot evidence, String fieldName,
+            List<DetachedProfileSamplingLocation> anchors, double searchHalfWidthMeters,
+            double lateralStepMeters, CancellationProbe cancellation, double sourceOriginGroundMeters) {
+        return sampleRetainedRows(evidence, fieldName, anchors, searchHalfWidthMeters, lateralStepMeters,
+            cancellation, sourceOriginGroundMeters, null, 1);
+    }
+
+    /** Samples each original radius-three secant exactly once per selected scale. */
+    public RadiusThreeSampling sampleRetainedRadiusThree(EvidenceSnapshot evidence, String fieldName,
+            List<DetachedProfileSamplingLocation> anchors, double searchHalfWidthMeters,
+            double lateralStepMeters, CancellationProbe cancellation, double sourceOriginGroundMeters,
+            AttemptMemoryLedger.Owner memoryOwner) {
+        return sampleRetainedRows(evidence, fieldName, anchors, searchHalfWidthMeters, lateralStepMeters,
+            cancellation, sourceOriginGroundMeters, memoryOwner, 3);
+    }
+
+    private RadiusThreeSampling sampleRetainedRows(EvidenceSnapshot evidence, String fieldName,
+            List<DetachedProfileSamplingLocation> anchors, double searchHalfWidthMeters,
+            double lateralStepMeters, CancellationProbe cancellation, double sourceOriginGroundMeters,
+            AttemptMemoryLedger.Owner memoryOwner, int normalStride) {
+        validateInputs(evidence, fieldName, anchors, searchHalfWidthMeters, lateralStepMeters,
+            cancellation, sourceOriginGroundMeters);
+        cancellation.checkpoint();
+        var source = evidence.fields().get(fieldName);
+        double pitch = evidence.resolution().outputRasterPitchMeters();
+        double sourcePitch = maximumSourcePitch(evidence, anchors, sourceOriginGroundMeters) / pitch;
+        if (!Double.isFinite(sourcePitch) || sourcePitch <= 0 || sourcePitch > Integer.MAX_VALUE / 4.0)
+            throw new IllegalArgumentException("Source pitch cannot be represented on the output raster");
+        double width = searchHalfWidthMeters / pitch, step = lateralStepMeters / pitch;
+        int reduction = Math.max(4, (int) Math.ceil(4 * sourcePitch));
+        var facts = new EnumMap<Metric, Long>(Metric.class);
+        facts.put(Metric.ORIGINAL_ANCHORS, (long) anchors.size());
+        facts.put(Metric.RASTER_WIDTH, (long) source.width());
+        facts.put(Metric.RASTER_HEIGHT, (long) source.height());
+        facts.put(Metric.LIMIT_COMPONENT_BYTES, maximumEstimatedBytes);
+        facts.put(Metric.RESERVED_SAMPLING_BYTES, 0L);
+        long estimate;
+        try {
+            long profiles = estimatedMaterializationBytes(source.width(), source.height(), reduction,
+                anchors.size(), width, step);
+            // Retained radius-three rows charge owned anchor references, level wrappers and scratch.
+            // Direct Move keeps the historically admitted adjacent sampler estimate.
+            estimate = normalStride == 3
+                ? Math.addExact(profiles, Math.addExact(Math.multiplyExact(128L, anchors.size()), 65_536L))
+                : profiles;
+        } catch (IllegalArgumentException failure) {
+            if (!(failure.getCause() instanceof ArithmeticException)) throw failure;
+            throw samplingLimit(Reason.ARITHMETIC_OVERFLOW, facts);
+        } catch (ArithmeticException overflow) {
+            throw samplingLimit(Reason.ARITHMETIC_OVERFLOW, facts);
+        }
+        facts.put(Metric.REQUESTED_SAMPLING_BYTES, estimate);
+        if (estimate > maximumEstimatedBytes) throw samplingLimit(Reason.COMPONENT_BYTES_CAP, facts);
+        cancellation.checkpoint();
+        if (memoryOwner != null) {
+            try {
+                memoryOwner.reserve(estimate);
+            } catch (AttemptMemoryLedger.ResourceLimitException limited) {
+                facts.put(Metric.CURRENT_ATTEMPT_BYTES, limited.currentBytes());
+                facts.put(Metric.LIMIT_ATTEMPT_BYTES, limited.limitBytes());
+                throw samplingLimit(Reason.ATTEMPT_BYTES_CAP, facts);
+            }
+        }
+        long started = System.nanoTime();
+        var retainedAnchors = List.copyOf(anchors);
+        long construction = System.nanoTime() - started;
+        cancellation.checkpoint();
+        started = System.nanoTime();
+        var scalar = ScalarIntensityField.fromEvidence(source, cancellation::checkpoint);
+        var profiles = new RenderedHeatmapSampler().sampleMultiScaleProfilesOnDetachedField(
+            scalar, retainedAnchors, width, step, sourcePitch, evidence, cancellation, normalStride);
+        long sampling = System.nanoTime() - started;
+        long rows = profiles.levels().stream().mapToLong(level -> level.profiles().size()).sum();
+        return new RadiusThreeSampling(profiles, new RadiusThreeWork(anchors.size(), retainedAnchors.size(),
+            rows, rows, estimate, construction, sampling, 0));
+    }
+
+    private static CorridorResourceLimitException samplingLimit(Reason reason, Map<Metric, Long> facts) {
+        return new CorridorResourceLimitException("Detached scalar sampling preflight refused",
+            Stage.SAMPLING, reason, facts);
+    }
+
     /** Successful explicit sampling output; no inference or engine execution is represented. */
     public record RadiusThreeSampling(MultiScaleProfileSet profiles, RadiusThreeWork work) { }
 
-    /** Actual temporary/retained row work; sampling time includes scalar and single pyramid creation. */
+    /** Actual materialized/retained row work. The temporary count includes original rows.
+     * Sampling time includes scalar and single pyramid creation. */
     public record RadiusThreeWork(int originalAnchorCount, int temporaryAnchorCount,
         long sampledProfileCount, long retainedProfileCount, long materializationEstimateBytes,
         long constructionNanos, long samplingNanos, long selectionNanos) { }

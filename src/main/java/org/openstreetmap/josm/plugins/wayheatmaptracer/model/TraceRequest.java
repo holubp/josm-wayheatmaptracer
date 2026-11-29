@@ -55,7 +55,8 @@ public record TraceRequest(
             permissions, budgets, profileChainage, evidenceResolution, corridorInput));
         if (corridorInput.isPresent()) {
             var corridor = corridorInput.get();
-            if (corridor.boundedBridgePolicy() && engine != TrackerMode.CORRIDOR_AWARE
+            if (corridor.versionedPolicy() && engine != TrackerMode.CORRIDOR_AWARE
+                    || corridor.splitMoveWorkPolicy() && geometryMode != AlignmentMode.MOVE_EXISTING_NODES
                     || corridor.additionalFixedOccurrences().stream().anyMatch(i ->
                         i < selectedRange.firstIndex() || i > selectedRange.lastIndex()))
                 throw new IllegalArgumentException("Frozen A policy or fixed occurrence range differs");

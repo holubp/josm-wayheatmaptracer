@@ -2,9 +2,11 @@ package org.openstreetmap.josm.plugins.wayheatmaptracer.diagnostics.replay.forma
 
 import java.util.Objects;
 
+import org.openstreetmap.josm.plugins.wayheatmaptracer.model.AlignmentMode;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.EvidenceSnapshot;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.NetworkSnapshot;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.TraceRequest;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.ParentTraceReference;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.ModernTracePipeline;
 
 /** Complete detached input required for strict offline scalar and final-geometry replay. */
@@ -25,6 +27,11 @@ public record FrozenReplayInput(TraceRequest request, EvidenceSnapshot evidence,
         Objects.requireNonNull(evidence, "evidence");
         Objects.requireNonNull(network, "network");
         Objects.requireNonNull(options, "options");
+        if (request.corridorInput().filter(input -> input.retainedRowsPolicy()).isPresent()
+                && (request.geometryMode() == AlignmentMode.MOVE_EXISTING_NODES
+                    || request.samplerId().endsWith(ParentTraceReference.SAMPLER_SUFFIX))) {
+            throw new IllegalArgumentException("Refined A requires selected-parent authority outside standalone replay");
+        }
         if (!Double.isFinite(planSearchRadiusMeters) || planSearchRadiusMeters <= 0
                 || planSearchRadiusMeters < request.permissions().ordinaryRadiusMeters())
             throw new IllegalArgumentException("Frozen plan search radius is invalid");

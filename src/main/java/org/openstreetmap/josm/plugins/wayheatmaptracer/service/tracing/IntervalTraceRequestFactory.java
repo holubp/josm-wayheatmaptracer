@@ -88,7 +88,7 @@ public final class IntervalTraceRequestFactory {
         }
         ProfileChainage fullChainage = new ProbabilisticProfileFactory().profileChainage(metric,
                 fullRequest.configuredSampleStepMeters());
-        if (fullRequest.corridorInput().filter(c -> c.boundedBridgePolicy()).isPresent())
+        if (fullRequest.corridorInput().filter(CorridorTraceInput::versionedPolicy).isPresent())
             fullChainage = fullChainage.withSourceOrigin(fullRequest.profileChainage().sourceOriginGroundMeters());
         Optional<CorridorTraceInput> fullCorridor = fullRequest.engine() == TrackerMode.CORRIDOR_AWARE
                 || fullRequest.engine() == TrackerMode.HYBRID
@@ -199,6 +199,8 @@ public final class IntervalTraceRequestFactory {
                 if (interval.endBoundary().kind() == SelectedWayIntervalPartitioner.BoundaryKind.FIXED_ISLAND)
                     fixed.add(interval.endBoundary().occurrenceIndex());
                 corridor = Optional.of(corridor.get().withPolicy(frozen.executionPolicy(), fixed));
+            } else if (frozen.splitMoveWorkPolicy()) {
+                corridor = Optional.of(corridor.get().withPolicy(frozen.executionPolicy(), java.util.Set.of()));
             }
         }
         return new TraceRequest(fullRequest.selectedWayKey(), trace, fullRequest.engine(),

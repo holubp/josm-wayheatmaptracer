@@ -60,7 +60,7 @@ public final class CorridorEngineAdapter implements BudgetReportingTraceEngine {
     @Override
     public TraceEngineRun traceWithUsage(TraceRequest request, EvidenceSnapshot evidence,
             NetworkSnapshot network, CancellationProbe cancellation) {
-        if (request != null && request.corridorInput().filter(c -> c.boundedBridgePolicy()).isPresent())
+        if (request != null && request.corridorInput().filter(CorridorTraceInput::versionedPolicy).isPresent())
             return new OwnedInvocation(request,evidence,network,cancellation).execute();
         try {
             return traceInternal(request, evidence, network, cancellation);
@@ -159,6 +159,7 @@ public final class CorridorEngineAdapter implements BudgetReportingTraceEngine {
         private final AttemptMemoryLedger.Owner samplingOwner;
         private CorridorExecutionReceipt.Phase phase=CorridorExecutionReceipt.Phase.SAMPLING;
         private java.util.Optional<DetachedScalarProfileSampler.RadiusThreeWork> sampling=java.util.Optional.empty();
+        private java.util.Optional<CorridorExecutionReceipt.SamplingRefusal> samplingRefusal=java.util.Optional.empty();
         private CorridorSourceProtection.Certificate certificate;
         private CorridorAwareTracker tracker;
         private CorridorAwareTracker.TrackingResult tracked;
@@ -180,55 +181,31 @@ public final class CorridorEngineAdapter implements BudgetReportingTraceEngine {
             try{
                 validate(request,evidence,network,cancellation,parent);
                 var input=request.corridorInput().orElseThrow();
-                var sampled=new DetachedScalarProfileSampler().sampleRadiusThree(evidence,fieldName,input.profileLocations(),
-                    request.permissions().ordinaryRadiusMeters(),input.lateralStepMeters(),cancellation,
-                    request.profileChainage().sourceOriginGroundMeters(),samplingOwner);
-                sampling=java.util.Optional.of(sampled.work());
-                phase=CorridorExecutionReceipt.Phase.SOURCE_CERTIFICATE;
-                if(memoryOwner!=null) {
-                    var source=evidence.fields().get(fieldName);
-                    // BoundContext's strict native segment authority creates a separate L0 field.
-                    // Its constructor clones values/masks: temporary and retained arrays coexist.
-                    long cells=(long)source.width()*source.height();
-                    long scalar=5L*cells+(long)(source.width()-1)*(source.height()-1);
-                    samplingOwner.reserve(Math.addExact(65536L,Math.multiplyExact(2L,scalar)));
+                var sampler = new DetachedScalarProfileSampler();
+                var anchors = input.profileLocations();
+                double radius = request.permissions().ordinaryRadiusMeters();
+                double step = input.lateralStepMeters();
+                double origin = request.profileChainage().sourceOriginGroundMeters();
+                var sampled = input.splitMoveWorkPolicy()
+                    ? sampler.sampleCurrentAdjacent(evidence, fieldName, anchors, radius, step, cancellation, origin)
+                    : input.retainedRowsPolicy()
+                        ? sampler.sampleRetainedRadiusThree(evidence, fieldName, anchors, radius, step,
+                            cancellation, origin, samplingOwner)
+                        : sampler.sampleRadiusThree(evidence, fieldName, anchors, radius, step,
+                            cancellation, origin, samplingOwner);
+                sampling = java.util.Optional.of(sampled.work());
+                if (input.splitMoveWorkPolicy()) {
+                    phase = CorridorExecutionReceipt.Phase.TRACKING;
+                    double outputPitch = evidence.resolution().outputRasterPitchMeters();
+                    double sourcePixel = maximumSourcePitch(evidence, anchors, origin) / outputPitch;
+                    tracker = CorridorAwareTracker.withSplitMoveWork(cancellation);
+                    var profiles = sampled.profiles();
+                    tracked = tracker.trackDetailed(profiles, sourcePixel,
+                        junctionContext(request, network, profiles.levelZeroProfiles().size()),
+                        fieldName, GeometryCleanupConfig.disabled(), outputPitch, request.budgets());
+                } else {
+                    trackOwned(input, sampled.profiles());
                 }
-                certificate=CorridorSourceProtection.inspect(request,evidence,network,fieldName,cancellation,parent);
-                double nativePitch=maximumSourcePitch(evidence,input.profileLocations(),request.profileChainage().sourceOriginGroundMeters());
-                var optimizer=new CorridorCenterlineOptimizer().withLocalHardBacktrackGuard(evidence.transform(),cancellation);
-                if(memoryOwner!=null)optimizer=optimizer.withMemoryOwner(memoryOwner);
-                if(certificate.available()){
-                    var context=certificate.bind(cancellation);
-                    CorridorAwareTracker.PreparedCorrespondencePolicy policy=domain->org.openstreetmap.josm.plugins.wayheatmaptracer.service.CorridorWorkingSchedule.prepare(
-                        domain,context,nativePitch,cancellation);
-                    tracker=input.measuredCoreCostPolicy()
-                        ?CorridorAwareTracker.withTargetOwnedMeasuredCoreCostDomain(optimizer,context,policy,request.permissions().ordinaryRadiusMeters())
-                        :input.directPositionCostPolicy()
-                        ?CorridorAwareTracker.withTargetOwnedDirectPositionCostDomain(optimizer,context,policy,request.permissions().ordinaryRadiusMeters())
-                        :input.observedShoulderPolicy()
-                        ?CorridorAwareTracker.withTargetOwnedObservedShoulderDomain(optimizer,context,policy,request.permissions().ordinaryRadiusMeters())
-                        :input.certifiedGapDomainPolicy()
-                        ?CorridorAwareTracker.withTargetOwnedGapDomain(optimizer,context,policy,request.permissions().ordinaryRadiusMeters())
-                        :CorridorAwareTracker.withTargetOwnedBridgeCorrespondence(optimizer,context,policy);
-                }else{
-                    CorridorAwareTracker.PreparedCorrespondencePolicy unavailable=domain->org.openstreetmap.josm.plugins.wayheatmaptracer.service.CorridorWorkingSchedule.refusal(certificate.status());
-                    tracker=input.measuredCoreCostPolicy()
-                        ?CorridorAwareTracker.withTargetOwnedMeasuredCoreCostDomainWithoutAuthority(optimizer,unavailable)
-                        :input.directPositionCostPolicy()
-                        ?CorridorAwareTracker.withTargetOwnedDirectPositionCostDomainWithoutAuthority(optimizer,unavailable)
-                        :input.observedShoulderPolicy()
-                        ?CorridorAwareTracker.withTargetOwnedObservedShoulderDomainWithoutAuthority(optimizer,unavailable)
-                        :input.certifiedGapDomainPolicy()
-                        ?CorridorAwareTracker.withTargetOwnedGapDomainWithoutAuthority(optimizer,unavailable)
-                        :CorridorAwareTracker.withTargetOwnedBridgeCorrespondence(optimizer,unavailable);
-                }
-                if(memoryOwner!=null)tracker.withMemoryOwner(memoryOwner);
-                phase=CorridorExecutionReceipt.Phase.TRACKING;
-                double outputPitch=evidence.resolution().outputRasterPitchMeters();
-                double sourcePixel=nativePitch/outputPitch;
-                tracked=tracker.trackDetailed(sampled.profiles(),sourcePixel,
-                    junctionContext(request,network,sampled.profiles().levelZeroProfiles().size(),parent!=null),fieldName,
-                    GeometryCleanupConfig.disabled(),outputPitch,request.budgets());
                 phase=CorridorExecutionReceipt.Phase.ADAPTING;cancellation.checkpoint();
                 var usable=tracked.candidates().stream().filter(candidate->candidate.evidence().hasSignal()).toList();
                 int count=Math.min(usable.size(),request.budgets().maximumDistinctAlternatives());
@@ -243,20 +220,80 @@ public final class CorridorEngineAdapter implements BudgetReportingTraceEngine {
                 boolean truncated=count<usable.size();
                 var status=truncated?TraceHypothesisSet.Status.RESOURCE_LIMIT:hypotheses.isEmpty()?TraceHypothesisSet.Status.NO_ROUTE:
                     hypotheses.size()==1?TraceHypothesisSet.Status.COMPLETE:TraceHypothesisSet.Status.AMBIGUOUS;
-                return finish(status,hypotheses,truncated,"production opt-in owned correspondence completed");
+                String explanation = input.splitMoveWorkPolicy()
+                    ? truncated ? "corridor alternatives exceeded the retained-result budget"
+                        : hypotheses.isEmpty() ? "corridor tracker found no route with measured signal"
+                        : "production corridor tracker completed"
+                    : "production opt-in owned correspondence completed";
+                return finish(status,hypotheses,truncated,explanation);
             }catch(CancellationException cancelled){
-                return finish(TraceHypothesisSet.Status.CANCELLED,List.of(),false,"cancelled opt-in owned correspondence");
+                String explanation = request.corridorInput().orElseThrow().splitMoveWorkPolicy()
+                    ? "cancelled" : "cancelled opt-in owned correspondence";
+                return finish(TraceHypothesisSet.Status.CANCELLED,List.of(),false,explanation);
             }catch(AttemptMemoryLedger.ResourceLimitException limited){
                 return finish(TraceHypothesisSet.Status.RESOURCE_LIMIT,List.of(),true,"family=ATTEMPT_MEMORY_LIMIT");
             }catch(CorridorResourceLimitException|CorridorCenterlineOptimizer.HardGeometryResourceLimitException limited){
+                if (limited instanceof CorridorResourceLimitException resource
+                        && resource.stage() == CorridorResourceLimitException.Stage.SAMPLING) {
+                    samplingRefusal = java.util.Optional.of(
+                        new CorridorExecutionReceipt.SamplingRefusal(resource.reason(), resource.metrics()));
+                }
                 return finish(TraceHypothesisSet.Status.RESOURCE_LIMIT,List.of(),true,resourceExplanation(limited));
             }
         }
+        private void trackOwned(CorridorTraceInput input, MultiScaleProfileSet profiles) {
+            phase=CorridorExecutionReceipt.Phase.SOURCE_CERTIFICATE;
+            if(memoryOwner!=null) {
+                var source=evidence.fields().get(fieldName);
+                // BoundContext's strict native segment authority creates a separate L0 field.
+                // Its constructor clones values/masks: temporary and retained arrays coexist.
+                long cells=(long)source.width()*source.height();
+                long scalar=5L*cells+(long)(source.width()-1)*(source.height()-1);
+                samplingOwner.reserve(Math.addExact(65536L,Math.multiplyExact(2L,scalar)));
+            }
+            certificate=CorridorSourceProtection.inspect(request,evidence,network,fieldName,cancellation,parent);
+            double nativePitch=maximumSourcePitch(evidence,input.profileLocations(),request.profileChainage().sourceOriginGroundMeters());
+            var optimizer=new CorridorCenterlineOptimizer().withLocalHardBacktrackGuard(evidence.transform(),cancellation);
+            if(memoryOwner!=null)optimizer=optimizer.withMemoryOwner(memoryOwner);
+            if(certificate.available()){
+                var context=certificate.bind(cancellation);
+                CorridorAwareTracker.PreparedCorrespondencePolicy policy=domain->org.openstreetmap.josm.plugins.wayheatmaptracer.service.CorridorWorkingSchedule.prepare(
+                    domain,context,nativePitch,cancellation);
+                tracker=input.measuredCoreCostPolicy()
+                    ?CorridorAwareTracker.withTargetOwnedMeasuredCoreCostDomain(optimizer,context,policy,request.permissions().ordinaryRadiusMeters())
+                    :input.directPositionCostPolicy()
+                    ?CorridorAwareTracker.withTargetOwnedDirectPositionCostDomain(optimizer,context,policy,request.permissions().ordinaryRadiusMeters())
+                    :input.observedShoulderPolicy()
+                    ?CorridorAwareTracker.withTargetOwnedObservedShoulderDomain(optimizer,context,policy,request.permissions().ordinaryRadiusMeters())
+                    :input.certifiedGapDomainPolicy()
+                    ?CorridorAwareTracker.withTargetOwnedGapDomain(optimizer,context,policy,request.permissions().ordinaryRadiusMeters())
+                    :CorridorAwareTracker.withTargetOwnedBridgeCorrespondence(optimizer,context,policy);
+            }else{
+                CorridorAwareTracker.PreparedCorrespondencePolicy unavailable=domain->org.openstreetmap.josm.plugins.wayheatmaptracer.service.CorridorWorkingSchedule.refusal(certificate.status());
+                tracker=input.measuredCoreCostPolicy()
+                    ?CorridorAwareTracker.withTargetOwnedMeasuredCoreCostDomainWithoutAuthority(optimizer,unavailable)
+                    :input.directPositionCostPolicy()
+                    ?CorridorAwareTracker.withTargetOwnedDirectPositionCostDomainWithoutAuthority(optimizer,unavailable)
+                    :input.observedShoulderPolicy()
+                    ?CorridorAwareTracker.withTargetOwnedObservedShoulderDomainWithoutAuthority(optimizer,unavailable)
+                    :input.certifiedGapDomainPolicy()
+                    ?CorridorAwareTracker.withTargetOwnedGapDomainWithoutAuthority(optimizer,unavailable)
+                    :CorridorAwareTracker.withTargetOwnedBridgeCorrespondence(optimizer,unavailable);
+            }
+            if(memoryOwner!=null)tracker.withMemoryOwner(memoryOwner);
+            phase=CorridorExecutionReceipt.Phase.TRACKING;
+            double outputPitch=evidence.resolution().outputRasterPitchMeters();
+            double sourcePixel=nativePitch/outputPitch;
+            tracked=tracker.trackDetailed(profiles,sourcePixel,
+                junctionContext(request,network,profiles.levelZeroProfiles().size(),parent!=null),fieldName,
+                GeometryCleanupConfig.disabled(),outputPitch,request.budgets());
+        }
+
         private TraceEngineRun finish(TraceHypothesisSet.Status status,List<TraceHypothesis> hypotheses,boolean truncated,String reason){
             var totals=CorridorExecutionReceipt.totals(tracker);
             var result=new TraceHypothesisSet(TrackerMode.CORRIDOR_AWARE,hypotheses,status,truncated,
                 totals.unaryEvaluations(),totals.attemptedTransitions(),reason);
-            var receipt=CorridorExecutionReceipt.freeze(request,evidence,network,result,phase,sampling,certificate,tracker,tracked);
+            var receipt=CorridorExecutionReceipt.freeze(request,evidence,network,result,phase,sampling,samplingRefusal,certificate,tracker,tracked);
             int raw=tracker==null?0:tracker.correspondenceDiscoveredTracks().orElse(0);
             return new TraceEngineRun(result,new TraceWorkUsage(totals.pairVisits(),totals.attemptedTransitions(),raw,hypotheses.size()),
                 memoryOwner==null?0L:memoryOwner.peakBytes(),java.util.Optional.of(receipt));
@@ -474,9 +511,12 @@ public final class CorridorEngineAdapter implements BudgetReportingTraceEngine {
         if(parent==null && input.observedShoulderPolicy()
                 && request.geometryMode()!=org.openstreetmap.josm.plugins.wayheatmaptracer.model.AlignmentMode.PRECISE_SHAPE)
             throw new IllegalArgumentException("R5 observed shoulder policy requires Precise Shape");
-        if(parent==null && input.directPositionCostPolicy()
-                && request.geometryMode()!=org.openstreetmap.josm.plugins.wayheatmaptracer.model.AlignmentMode.PRECISE_SHAPE)
-            throw new IllegalArgumentException("R6 direct position policy requires Precise Shape");
+        if (parent == null && input.directPositionCostPolicy()
+                && request.geometryMode() != org.openstreetmap.josm.plugins.wayheatmaptracer.model.AlignmentMode.PRECISE_SHAPE) {
+            throw new IllegalArgumentException(input.retainedRowsPolicy()
+                ? "Owned position policy requires Precise Shape or its bound parent"
+                : "R6 direct position policy requires Precise Shape");
+        }
         if (input.profileLocations().size() != request.profileChainage().cumulativeGroundMeters().size()) {
             throw new IllegalArgumentException("Corridor locations do not match measured profile chainage");
         }

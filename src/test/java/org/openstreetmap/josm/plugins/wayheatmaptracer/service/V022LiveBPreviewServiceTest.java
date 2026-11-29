@@ -297,6 +297,55 @@ class V022LiveBPreviewServiceTest {
     }
 
     @Test
+    void currentManagedMoveDebitsBothCountersAcrossSourceChoices() throws Exception {
+        var fixture = fiveNodeFixture();
+        for (int i = 0; i < fixture.selection().segmentNodes().size(); i++) {
+            var node = fixture.selection().segmentNodes().get(i);
+            var p = node.getEastNorth();
+            node.setCoor(ProjectionRegistry.getProjection().eastNorth2latlon(
+                new org.openstreetmap.josm.data.coor.EastNorth(p.east() + 100, p.north() + 100)));
+            node.setModified(false);
+        }
+        var base = managedConfig().heatmap().withAlignmentMode(AlignmentMode.MOVE_EXISTING_NODES);
+        var heatmap = new ManagedHeatmapConfig(base.keyPairId(), base.policy(), base.signature(), base.sessionToken(),
+            base.activity(), base.color(), base.manualLayerName(), base.layerRegex(), base.alignmentMode(),
+            base.trackerMode(), base.verbose(), base.debug(), true, false, base.showAggregateIntensityLayer(),
+            base.candidateRatingEnabled(), base.parallelWayAwareness(), base.allowUndownloadedAlignment(),
+            base.adjustJunctionNodes(), base.simplifyEnabled(), base.crossSectionHalfWidthPx(), base.crossSectionStepPx(),
+            base.simplifyTolerancePx(), base.inferenceMode(), base.inferenceZoom(), base.validationZoom(),
+            base.searchHalfWidthMeters(), base.sampleStepMeters(), base.intensitySamplingMode(), base.cacheBuster());
+        var service = LiveBPreviewService.current();
+        var seeds = new LiveBPreviewService.ManagedCaptureSeed[1];
+        String sourceIdentity = "managed-current-a-move";
+        SwingUtilities.invokeAndWait(() -> seeds[0] = service.captureManagedSeed(fixture.dataSet(), fixture.selection(),
+            new AlignmentConfig(heatmap, GeometryCleanupConfig.disabled()), sourceIdentity));
+        var decoder = new TileDecoderClassifier();
+        try (var coordinator = new TileFetchCoordinator((request, credentials) ->
+                new TransportResponse(TileFetchStatus.SUCCESS_NETWORK, 200, "image/png",
+                    originalManagedRidge(request.address()), null, Duration.ZERO, ""),
+                new ManagedTileCache(managedTileCache, decoder), decoder, TileReliabilityPolicy.defaults())) {
+            coordinator.updateActiveGeneration(new ManagedTileGeneration(heatmap.cacheBuster()));
+            var source = new ManagedModernPreviewSource(coordinator).acquireSources(seeds[0].sourceGeographic(),
+                heatmap, sourceIdentity, CredentialSnapshot.fromConfig(null), CancellationProbe.NONE);
+            var computed = service.compute(service.attachManagedSources(seeds[0], source, coordinator), CancellationProbe.NONE);
+            var runs = computed.productionRuns();
+            assertTrue(runs.size() > 1, "Real selected source and alternative mappings must run");
+            assertFalse(runs.get(0).pipeline().inference().hypotheses().isEmpty());
+            long pairs = TraceBudgets.defaults().maximumPairVisits();
+            long transitions = TraceBudgets.defaults().maximumTransitions();
+            for (var run : runs) {
+                assertEquals(pairs, run.request().budgets().maximumPairVisits());
+                assertEquals(transitions, run.request().budgets().maximumTransitions());
+                var totals = run.corridorReceipt().orElseThrow().totals();
+                pairs -= totals.pairVisits();
+                transitions -= totals.attemptedTransitions();
+            }
+            var first = runs.get(0).corridorReceipt().orElseThrow().totals();
+            assertTrue(first.pairVisits() > 0 && first.pairVisits() < first.attemptedTransitions());
+        }
+    }
+
+    @Test
     void optionalScalarCopyRefusalKeepsRealNativeProductionAndAllRequestedDiagnostics()
             throws Exception {
         Fixture fixture = fiveNodeFixture();
@@ -1460,6 +1509,60 @@ class V022LiveBPreviewServiceTest {
         assertOldCaptureIdentities(service,v[0],v[1].parameterHash(),m[1].parameterHash(),
             "ad19cdf50d385cb176ab983e226372a08046dbfbaadb639be9cbbca41a07e53b",
             "7fbc3d7384235337884c4d26f1ea90826a18fbb0a1323d1cff70d7faef928d4e");
+    }
+
+    @Test
+    void currentAUsesVersionedWorkPoliciesAndFrozenServiceRetainsItsIdentities() throws Exception {
+        var fixture = fixture();
+        var historical = new LiveBPreviewService();
+        var current = LiveBPreviewService.current();
+        var visible = config(TrackerMode.CORRIDOR_AWARE);
+        var managed = managedConfig();
+        for (var mode : AlignmentMode.values()) {
+            boolean move = mode == AlignmentMode.MOVE_EXISTING_NODES;
+            String liveId = move ? "corridor-a-r8-direct-move-split-work-v1"
+                : "corridor-a-r8-owned-measured-core-retained-rows-v1";
+            String oldVisibleBase = "ee1cad009b68bcd5c1071244c474415cd85a5de082508f3f6c3f21de797a66fc";
+            String oldManagedBase = "dd53a96a60a638c51b3c256d87d6e615a2d9699d93be7a89790c6681835cf936";
+            var visibleMode = new AlignmentConfig(visible.heatmap().withAlignmentMode(mode), visible.cleanup());
+            var managedMode = new AlignmentConfig(managed.heatmap().withAlignmentMode(mode), managed.cleanup());
+            LiveBPreviewService.Captured[] captures = new LiveBPreviewService.Captured[2];
+            LiveBPreviewService.ManagedCaptureSeed[] seeds = new LiveBPreviewService.ManagedCaptureSeed[2];
+            SwingUtilities.invokeAndWait(() -> {
+                captures[0] = historical.capture(fixture.dataSet(), fixture.selection(), raster(), visibleMode);
+                captures[1] = current.capture(fixture.dataSet(), fixture.selection(), raster(), visibleMode);
+                seeds[0] = historical.captureManagedSeed(fixture.dataSet(), fixture.selection(), managedMode, "synthetic");
+                seeds[1] = current.captureManagedSeed(fixture.dataSet(), fixture.selection(), managedMode, "synthetic");
+            });
+            assertEquals(move ? oldVisibleBase : independentHash("corridor-a-r7-owned-measured-core-cost-v1", oldVisibleBase),
+                captures[0].parameterHash());
+            assertEquals(move ? oldManagedBase : independentHash("corridor-a-r7-owned-measured-core-cost-v1", oldManagedBase),
+                seeds[0].parameterHash());
+            assertEquals(independentHash(liveId, oldVisibleBase), captures[1].parameterHash());
+            assertEquals(independentHash(liveId, oldManagedBase), seeds[1].parameterHash());
+
+            var before = historical.compute(captures[0], CancellationProbe.NONE);
+            var after = current.compute(captures[1], CancellationProbe.NONE);
+            assertEquals(liveId, after.request().samplerId());
+            assertEquals(before.pipeline().inference(), after.pipeline().inference());
+            assertFalse(after.pipeline().routes().isEmpty());
+            assertEquals(before.pipeline().routes().size(), after.pipeline().routes().size());
+            for (int i = 0; i < after.pipeline().routes().size(); i++) {
+                var oldRoute = before.pipeline().routes().get(i);
+                var newRoute = after.pipeline().routes().get(i);
+                assertEquals(oldRoute.hypothesis(), newRoute.hypothesis());
+                assertEquals(oldRoute.existingAssignments(), newRoute.existingAssignments());
+                assertEquals(oldRoute.quality(), newRoute.quality());
+            }
+            var work = after.corridorReceipt().orElseThrow().sampling().orElseThrow();
+            assertEquals(work.originalAnchorCount(), work.temporaryAnchorCount());
+            assertEquals(work.sampledProfileCount(), work.retainedProfileCount());
+            var otherMode = move ? AlignmentMode.PRECISE_SHAPE : AlignmentMode.MOVE_EXISTING_NODES;
+            assertThrows(IllegalArgumentException.class, () -> frozenRequest(
+                identityCopy(captures[1], captures[1].parameterHash(), otherMode, TrackerMode.CORRIDOR_AWARE), after.evidence()));
+            assertThrows(IllegalArgumentException.class, () -> frozenRequest(
+                identityCopy(captures[1], seeds[1].parameterHash(), mode, TrackerMode.CORRIDOR_AWARE), after.evidence()));
+        }
     }
 
     @Test

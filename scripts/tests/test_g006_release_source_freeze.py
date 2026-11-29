@@ -1,10 +1,11 @@
-"""Preserve exact historical source pins with named, reviewed RC19 additions.
+"""Preserve exact historical source pins with named, reviewed overlays.
 
 The Legacy58 path set and original RC15 digests remain historical authority;
 two reviewed G004 capture-file digests override those RC15 pins. Embedded
 digests keep this guard usable in shallow public CI checkouts. G010 changes
 only the lifetime of B's temporary binding-workspace reservation.
 RC19 adds the source-bound B V2 kernel and canonical closed-way handling.
+The Corridor A retained-row overlay adds an explicit detached-only secant stride.
 """
 import hashlib
 import pathlib
@@ -68,6 +69,10 @@ RC19_REVIEWED_CLOSED_WAY_SHA256 = {
         "5c3883863ecf5379ced8eceb13374c32044681ff7efb2bb760c612682ea97b1d",
 }
 SERVICE_DIR = "src/main/java/org/openstreetmap/josm/plugins/wayheatmaptracer/service"
+R8_REVIEWED_CORRIDOR_A_SAMPLER_SHA256 = {
+    f"{SERVICE_DIR}/RenderedHeatmapSampler.java":
+        "cf1da332a1dfeeb97df4a678942dabd4605ba020bf3bddc39d39f7539da84020",
+}
 G004_REVIEWED_LEGACY_CAPTURE_SHA256 = {
     # a0abe733: controller-reviewed native viewport/producer/repeat authority since
     # 941ee0ec. Legacy false-flag capture and all tracker/objective kernels remain
@@ -257,7 +262,10 @@ def expected_b_sources():
 
 
 def expected_legacy_sources():
-    return {**LEGACY_SHA256, **G004_REVIEWED_LEGACY_CAPTURE_SHA256, **RC19_REVIEWED_CLOSED_WAY_SHA256}
+    return {
+        **LEGACY_SHA256, **G004_REVIEWED_LEGACY_CAPTURE_SHA256, **RC19_REVIEWED_CLOSED_WAY_SHA256,
+        **R8_REVIEWED_CORRIDOR_A_SAMPLER_SHA256,
+    }
 
 
 class ReleasedSourceFreezeTest(unittest.TestCase):
@@ -303,6 +311,8 @@ class ReleasedSourceFreezeTest(unittest.TestCase):
         )
         self.assertTrue(set(G004_REVIEWED_LEGACY_CAPTURE_SHA256) <= set(LEGACY_SHA256))
         self.assertTrue(set(RC19_REVIEWED_CLOSED_WAY_SHA256) <= set(LEGACY_SHA256))
+        self.assertEqual({f"{SERVICE_DIR}/RenderedHeatmapSampler.java"}, set(R8_REVIEWED_CORRIDOR_A_SAMPLER_SHA256))
+        self.assertTrue(set(R8_REVIEWED_CORRIDOR_A_SAMPLER_SHA256) <= set(LEGACY_SHA256))
         self.assert_bytes(expected_legacy_sources())
 
     def test_guard_rejects_mutated_reviewed_g004_legacy_capture_files(self):
@@ -315,6 +325,9 @@ class ReleasedSourceFreezeTest(unittest.TestCase):
 
     def test_guard_rejects_mutated_rc19_ring_safety(self):
         self.assert_legacy_guard_rejects_mutation(f"{SERVICE_DIR}/LegacyFinalPreviewSafety.java")
+
+    def test_guard_rejects_mutated_r8_detached_sampler_overlay(self):
+        self.assert_legacy_guard_rejects_mutation(f"{SERVICE_DIR}/RenderedHeatmapSampler.java")
 
     def assert_legacy_guard_rejects_mutation(self, relative_path):
         with tempfile.TemporaryDirectory() as directory:

@@ -9,7 +9,7 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.diagnostics.replay.Replay
 /** Additive checksummed coordinate-free A receipts; frozen input/result encodings are unchanged. */
 public final class CorridorExecutionArtifacts {
     private CorridorExecutionArtifacts(){ }
-    /** Completed engine work only; no frozen input, inferred final route or edit plan is fabricated. */
+    /** Factual engine work only; the cancellation sidecar has no preview or edit-plan authority. */
     public static Format15Bundle attachCancellation(Format15Bundle bundle, CorridorCancellationDiagnostics summary){
         var csv = new Csv();
         bindingRows(csv,"UNAVAILABLE","UNAVAILABLE");
@@ -20,8 +20,9 @@ public final class CorridorExecutionArtifacts {
         csv.row("attempt", "engine-request", "final_geometry", summary.finalGeometryAvailability());
         csv.row("attempt", "engine-request", "assignments", summary.assignmentsAvailability());
         csv.row("attempt", "engine-request", "plan", summary.planAvailability());
-        csv.row("attempt", "engine-request", "completed_engine_states", summary.evaluatedStates());
-        csv.row("attempt", "engine-request", "completed_engine_transitions", summary.evaluatedTransitions());
+        String work = summary.finalization() ? "completed_engine_" : "partial_engine_";
+        csv.row("attempt", "engine-request", work + "states", summary.evaluatedStates());
+        csv.row("attempt", "engine-request", work + "transitions", summary.evaluatedTransitions());
         append(csv, "engine-request", summary.receipt());
         return attachCsv(bundle, csv.text());
     }
@@ -204,15 +205,31 @@ public final class CorridorExecutionArtifacts {
         csv.row("receipt",scope,"track_diagnostics_truncated",receipt.trackDiagnosticsTruncated());
         csv.row("receipt",scope,"retained_heap_peak",receipt.retainedHeapPeakAvailability());
         csv.row("sampling",scope,"availability",receipt.samplingAvailability());
+        var policy = receipt.executionPolicy();
+        boolean retainedRows = policy == CorridorTraceInput.ExecutionPolicy.R8_OWNED_MEASURED_CORE_RETAINED_ROWS_V1;
+        boolean splitMove = policy == CorridorTraceInput.ExecutionPolicy.R8_DIRECT_MOVE_SPLIT_WORK_V1;
+        if (retainedRows || splitMove) {
+            csv.row("sampling",scope,"normal_stride",retainedRows ? 3 : 1);
+            receipt.samplingRefusal().ifPresent(refusal -> {
+                csv.row("sampling",scope,"resource_stage","SAMPLING");
+                csv.row("sampling",scope,"resource_reason",refusal.reason());
+                for (var metric : org.openstreetmap.josm.plugins.wayheatmaptracer.service.CorridorResourceLimitException.Metric.values()) {
+                    var value = refusal.facts().get(metric);
+                    if (value != null) csv.row("sampling",scope,metric.name().toLowerCase(java.util.Locale.ROOT),value);
+                }
+            });
+        }
+        if (splitMove) csv.row("receipt",scope,"a_execution_policy",policy);
         receipt.sampling().ifPresent(work->{
-            csv.row("sampling",scope,"original_anchors",work.originalAnchorCount());csv.row("sampling",scope,"temporary_anchors",work.temporaryAnchorCount());
+            csv.row("sampling",scope,"original_anchors",work.originalAnchorCount());
+            csv.row("sampling",scope,retainedRows || splitMove ? "materialized_anchors" : "temporary_anchors",work.temporaryAnchorCount());
             csv.row("sampling",scope,"sampled_profiles",work.sampledProfileCount());csv.row("sampling",scope,"retained_profiles",work.retainedProfileCount());
             csv.row("sampling",scope,"scoped_materialization_estimate_bytes",work.materializationEstimateBytes());
             csv.row("sampling",scope,"construction_ns",work.constructionNanos());csv.row("sampling",scope,"sampling_ns",work.samplingNanos());csv.row("sampling",scope,"selection_ns",work.selectionNanos());
         });
         var t=receipt.totals();
         boolean costPolicy=receipt.executionPolicy()==CorridorTraceInput.ExecutionPolicy.R6_OWNED_DIRECT_POSITION_COST_V1
-                || receipt.executionPolicy()==CorridorTraceInput.ExecutionPolicy.R7_OWNED_MEASURED_CORE_COST_V1;
+                || policy == CorridorTraceInput.ExecutionPolicy.R7_OWNED_MEASURED_CORE_COST_V1 || retainedRows;
         if(receipt.executionPolicy()==org.openstreetmap.josm.plugins.wayheatmaptracer.model.CorridorTraceInput.ExecutionPolicy.R4_OWNED_GAP_DOMAIN_V1
                 || receipt.executionPolicy()==org.openstreetmap.josm.plugins.wayheatmaptracer.model.CorridorTraceInput.ExecutionPolicy.R5_OWNED_OBSERVED_SHOULDER_V1 || costPolicy){
             csv.row("receipt",scope,"a_execution_policy",receipt.executionPolicy());

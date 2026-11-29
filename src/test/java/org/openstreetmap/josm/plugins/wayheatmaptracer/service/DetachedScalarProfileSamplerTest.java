@@ -40,6 +40,92 @@ class DetachedScalarProfileSamplerTest {
     private static final String FIELD_NAME = "scalar";
 
     @Test
+    void retainedRadiusThreeMatchesEveryHistoricalProfileAtEachScale() {
+        var sampler = new DetachedScalarProfileSampler();
+        for (int count : List.of(2, 3, 4, 9)) for (boolean curved : List.of(false, true)) {
+            var fixture = secantFixture(count, curved);
+            var historical = sampler.sampleRadiusThree(fixture.evidence(), FIELD_NAME, fixture.anchors(),
+                8, 1, CancellationProbe.NONE, 0);
+            var current = sampler.sampleRetainedRadiusThree(fixture.evidence(), FIELD_NAME, fixture.anchors(),
+                8, 1, CancellationProbe.NONE, 0, null);
+            assertEquals(historical.profiles().levels(), current.profiles().levels(),
+                "all profile records for " + count + " rows, curved=" + curved);
+            assertEquals(historical.profiles().estimatedBytes(), current.profiles().estimatedBytes());
+            assertEquals(count, current.work().temporaryAnchorCount());
+            assertEquals(count * current.profiles().levels().size(), current.work().sampledProfileCount());
+            assertEquals(current.work().sampledProfileCount(), current.work().retainedProfileCount());
+            assertEquals(0L, current.work().selectionNanos());
+        }
+    }
+
+    @Test
+    void retainedRadiusThreePreservesRotatedSupportAndAbsolutePitchLookup() {
+        var fixture = secantFixture(9, true);
+        var base = fixture.evidence();
+        double angle = 0.49;
+        var transform = RasterMetricTransform.metricGrid(new MetricPoint(20, 35),
+            Math.cos(angle), Math.sin(angle), -Math.sin(angle), Math.cos(angle));
+        var resolution = new EvidenceResolution(EvidenceResolution.Kind.NATIVE_SOURCE,
+            java.util.OptionalDouble.of(1), 1, List.of(
+                new EvidenceResolution.PitchSample(0, java.util.OptionalDouble.of(1), 1),
+                new EvidenceResolution.PitchSample(45, java.util.OptionalDouble.of(1), 1),
+                new EvidenceResolution.PitchSample(55, java.util.OptionalDouble.of(4), 1),
+                new EvidenceResolution.PitchSample(200, java.util.OptionalDouble.of(4), 1)));
+        var source = base.fields().get(FIELD_NAME);
+        var validity = source.copiedInterpolationValidity();
+        validity[55 * 119 + 40] = false;
+        var rotated = snapshot(120, 120, base.coordinateFrame(), transform, resolution,
+            rasterRectangle(transform, 18, 42, 106, 64), source.copiedValues(), source.copiedValidity(), validity);
+        var anchors = fixture.anchors().stream().map(anchor ->
+            detachedAt(base.coordinateFrame(), transform, anchor.rasterPoint(),
+                anchor.cumulativeGroundDistanceMeters())).toList();
+        var sampler = new DetachedScalarProfileSampler();
+        var original = sampler.sampleRadiusThree(rotated, FIELD_NAME, anchors, 8, 1,
+            CancellationProbe.NONE, 60);
+        var retained = sampler.sampleRetainedRadiusThree(rotated, FIELD_NAME, anchors, 8, 1,
+            CancellationProbe.NONE, 60, null);
+        assertEquals(List.of(1, 8, 16), retained.profiles().levels().stream().map(ScaleProfileLevel::reduction).toList());
+        assertEquals(original.profiles().levels(), retained.profiles().levels());
+    }
+
+    @Test
+    void retainedSamplingRefusesAttemptReservationWithTypedFactsBeforeAllocatingRows() {
+        var fixture = secantFixture(9, true);
+        var sampler = new DetachedScalarProfileSampler();
+        var current = sampler.sampleRetainedRadiusThree(fixture.evidence(), FIELD_NAME, fixture.anchors(),
+            8, 1, CancellationProbe.NONE, 0, null);
+        long requested = current.work().materializationEstimateBytes();
+        var ledger = new org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.AttemptMemoryLedger(requested);
+        try (var owner = ledger.rootOwner()) {
+            owner.reserve(1);
+            var refused = assertThrows(CorridorResourceLimitException.class,
+                () -> sampler.sampleRetainedRadiusThree(fixture.evidence(), FIELD_NAME, fixture.anchors(),
+                    8, 1, CancellationProbe.NONE, 0, owner));
+            assertEquals(CorridorResourceLimitException.Stage.SAMPLING, refused.stage());
+            assertEquals(CorridorResourceLimitException.Reason.ATTEMPT_BYTES_CAP, refused.reason());
+            var facts = refused.metrics();
+            assertEquals(requested, facts.get(CorridorResourceLimitException.Metric.REQUESTED_SAMPLING_BYTES));
+            assertEquals(requested, facts.get(CorridorResourceLimitException.Metric.LIMIT_ATTEMPT_BYTES));
+            assertEquals(1L, facts.get(CorridorResourceLimitException.Metric.CURRENT_ATTEMPT_BYTES));
+            assertEquals(0L, facts.get(CorridorResourceLimitException.Metric.RESERVED_SAMPLING_BYTES));
+            assertEquals(1L, ledger.currentBytes());
+        }
+    }
+
+    @Test
+    void retainedSamplingCancellationDuringAnOriginalRowStopsWithoutAReceipt() {
+        var fixture = secantFixture(9, true);
+        var reached = new AtomicInteger();
+        CancellationProbe probe = () -> StackWalker.getInstance().walk(frames -> frames.anyMatch(
+            frame -> frame.getMethodName().equals("sampleProfilesFromField")))
+            && reached.incrementAndGet() == 12;
+        assertThrows(CancellationException.class, () -> new DetachedScalarProfileSampler()
+            .sampleRetainedRadiusThree(fixture.evidence(), FIELD_NAME, fixture.anchors(),
+                8, 1, probe, 0, null));
+        assertEquals(12, reached.get());
+    }
+
+    @Test
     void radiusThreeRetainsExactStandaloneContextRecordsAcrossScales() {
         var fixture = secantFixture(9, true);
         var actual = new DetachedScalarProfileSampler().sampleRadiusThree(fixture.evidence(), FIELD_NAME,
@@ -77,6 +163,9 @@ class DetachedScalarProfileSamplerTest {
         var actual = new DetachedScalarProfileSampler().sampleRadiusThree(e, FIELD_NAME,
             f.anchors(), 8, 1, CancellationProbe.NONE, 0).profiles();
         assertSecantContexts(new SecantFixture(e, f.anchors()), actual);
+        var retained = new DetachedScalarProfileSampler().sampleRetainedRadiusThree(e, FIELD_NAME,
+            f.anchors(), 8, 1, CancellationProbe.NONE, 0, null).profiles();
+        assertEquals(actual.levels(), retained.levels());
         assertTrue(actual.levelZeroProfiles().stream().flatMap(p -> p.intensitySamples().stream())
             .anyMatch(s -> !s.insideRaster()));
     }

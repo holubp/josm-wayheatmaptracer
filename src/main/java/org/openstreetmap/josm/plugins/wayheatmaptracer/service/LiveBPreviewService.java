@@ -86,9 +86,9 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.imagery.VisibleSourceEpoc
 /** Detached live producer for the supported modern alignment engines. */
 public final class LiveBPreviewService {
     private final RasterEvidenceCapture evidenceCapture;
-    private final boolean currentBCaptures;
+    private final boolean currentCaptures;
 
-    /** Preserves detached callers' original capture and exact B policy. */
+    /** Preserves detached callers' and frozen benchmark capture policies. */
     public LiveBPreviewService() {
         this(new RasterEvidenceCapture());
     }
@@ -97,12 +97,12 @@ public final class LiveBPreviewService {
         this(evidenceCapture, false);
     }
 
-    private LiveBPreviewService(RasterEvidenceCapture evidenceCapture, boolean currentBCaptures) {
+    private LiveBPreviewService(RasterEvidenceCapture evidenceCapture, boolean currentCaptures) {
         this.evidenceCapture = Objects.requireNonNull(evidenceCapture, "evidenceCapture");
-        this.currentBCaptures = currentBCaptures;
+        this.currentCaptures = currentCaptures;
     }
 
-    /** Creates the ordinary interactive capture policy with source-bound B dispatch. */
+    /** Creates the ordinary interactive capture policy for current modern engines. */
     public static LiveBPreviewService current() {
         return new LiveBPreviewService(new RasterEvidenceCapture(), true);
     }
@@ -2113,40 +2113,24 @@ public final class LiveBPreviewService {
                         captured.sourceGeographic(), evidence))
                 : Optional.empty();
         boolean managed = captured.managedRaster() != null;
-        String currentA = newCaptureParameterHash(TrackerMode.CORRIDOR_AWARE, AlignmentMode.PRECISE_SHAPE, managed);
-        String otherA = newCaptureParameterHash(TrackerMode.CORRIDOR_AWARE, AlignmentMode.PRECISE_SHAPE, !managed);
-        boolean current = captured.parameterHash().equals(currentA);
-        String r3 = r3CaptureParameterHash(managed), otherR3 = r3CaptureParameterHash(!managed);
-        String r4 = r4CaptureParameterHash(managed), otherR4 = r4CaptureParameterHash(!managed);
-        String r5 = r5CaptureParameterHash(managed), otherR5 = r5CaptureParameterHash(!managed);
-        boolean currentR3 = captured.parameterHash().equals(r3), currentR4=captured.parameterHash().equals(r4),
-                currentR5=captured.parameterHash().equals(r5), owned = current || currentR3 || currentR4 || currentR5;
-        if ((owned || captured.parameterHash().equals(otherA) || captured.parameterHash().equals(otherR3) || captured.parameterHash().equals(otherR4) || captured.parameterHash().equals(otherR5))
-                && (!owned || captured.engine() != TrackerMode.CORRIDOR_AWARE
-                        || captured.geometryMode() != AlignmentMode.PRECISE_SHAPE)) {
-            throw new IllegalArgumentException("Corridor A capture identity contradicts its source or mode");
-        }
-        if (owned) {
+        CorridorCapturePolicy aPolicy = corridorCapturePolicy(captured, managed);
+        if (aPolicy != null) {
             Set<Integer> fixed = new java.util.TreeSet<>();
-            if (partition != null) {
+            if (partition != null && aPolicy != CorridorCapturePolicy.R8_MOVE) {
                 for (var island : partition.fixedIslands()) {
                     for (int occurrence = island.range().firstIndex(); occurrence <= island.range().lastIndex(); occurrence++) {
                         fixed.add(occurrence);
                     }
                 }
             }
-            corridorInput = Optional.of(corridorInput.orElseThrow().withPolicy(
-                    current ? CorridorTraceInput.ExecutionPolicy.R7_OWNED_MEASURED_CORE_COST_V1
-                            : currentR5 ? CorridorTraceInput.ExecutionPolicy.R5_OWNED_OBSERVED_SHOULDER_V1
-                            : currentR4 ? CorridorTraceInput.ExecutionPolicy.R4_OWNED_GAP_DOMAIN_V1
-                            : CorridorTraceInput.ExecutionPolicy.R3_OWNED_BOUNDED_BRIDGE_V1, fixed));
+            corridorInput = Optional.of(corridorInput.orElseThrow().withPolicy(aPolicy.policy, fixed));
         }
         return new TraceRequest(captured.specification().selectedWayKey(),
                 captured.specification().selectedRange(), captured.engine(),
                 captured.geometryMode(), captured.specification().permissions(),
                 TraceBudgets.defaults(), evidence.snapshotId(), measuredHash,
                 captured.network().snapshotId(), captured.network().canonicalHash(),
-                captured.settingsHash(), captured.parameterHash(), owned ? (current ? CORRIDOR_A_CAPTURE_ID : currentR5 ? CORRIDOR_A_R5_CAPTURE_ID : currentR4 ? CORRIDOR_A_R4_CAPTURE_ID : CORRIDOR_A_R3_CAPTURE_ID) : "visible-"
+                captured.settingsHash(), captured.parameterHash(), aPolicy != null ? aPolicy.id : "visible-"
                         + captured.engine().name().toLowerCase(java.util.Locale.ROOT) + "-v1",
                 captured.sampleStepMeters(), chainage, evidence.resolution(), corridorInput,
                 captured.specification().permissions().sharedNodeDisconnectionIntent().isEmpty()
@@ -2514,42 +2498,69 @@ public final class LiveBPreviewService {
 
     /** Current normal B selection intent. The actual cohort or historical route is recorded after execution. */
     private static final String SOURCE_COHORT_B_CAPTURE_ID = "engine-b-source-cohort-dispatch-v1";
-    private static final String CORRIDOR_A_R3_CAPTURE_ID = "corridor-a-r3-owned-bounded-bridge-v1";
-    private static final String CORRIDOR_A_R4_CAPTURE_ID = "corridor-a-r4-owned-gap-domain-v1";
-    private static final String CORRIDOR_A_R5_CAPTURE_ID = "corridor-a-r5-owned-observed-shoulder-v1";
-    private static final String CORRIDOR_A_CAPTURE_ID = "corridor-a-r7-owned-measured-core-cost-v1";
+    private enum CorridorCapturePolicy {
+        R3("corridor-a-r3-owned-bounded-bridge-v1", AlignmentMode.PRECISE_SHAPE,
+            CorridorTraceInput.ExecutionPolicy.R3_OWNED_BOUNDED_BRIDGE_V1),
+        R4("corridor-a-r4-owned-gap-domain-v1", AlignmentMode.PRECISE_SHAPE,
+            CorridorTraceInput.ExecutionPolicy.R4_OWNED_GAP_DOMAIN_V1),
+        R5("corridor-a-r5-owned-observed-shoulder-v1", AlignmentMode.PRECISE_SHAPE,
+            CorridorTraceInput.ExecutionPolicy.R5_OWNED_OBSERVED_SHOULDER_V1),
+        R7("corridor-a-r7-owned-measured-core-cost-v1", AlignmentMode.PRECISE_SHAPE,
+            CorridorTraceInput.ExecutionPolicy.R7_OWNED_MEASURED_CORE_COST_V1),
+        R8_MOVE("corridor-a-r8-direct-move-split-work-v1", AlignmentMode.MOVE_EXISTING_NODES,
+            CorridorTraceInput.ExecutionPolicy.R8_DIRECT_MOVE_SPLIT_WORK_V1),
+        R8_PRECISE("corridor-a-r8-owned-measured-core-retained-rows-v1", AlignmentMode.PRECISE_SHAPE,
+            CorridorTraceInput.ExecutionPolicy.R8_OWNED_MEASURED_CORE_RETAINED_ROWS_V1);
 
-    private static String r5CaptureParameterHash(boolean managed) {
-        return hash(CORRIDOR_A_R5_CAPTURE_ID, hash((managed ? "managed-live-" : "live-") + "corridor_aware-v2",
-                parameterIdentity(TrackerMode.CORRIDOR_AWARE)));
+        private final String id;
+        private final AlignmentMode mode;
+        private final CorridorTraceInput.ExecutionPolicy policy;
+
+        CorridorCapturePolicy(String id, AlignmentMode mode, CorridorTraceInput.ExecutionPolicy policy) {
+            this.id = id;
+            this.mode = mode;
+            this.policy = policy;
+        }
     }
 
-    private static String r4CaptureParameterHash(boolean managed) {
-        return hash(CORRIDOR_A_R4_CAPTURE_ID, hash((managed ? "managed-live-" : "live-") + "corridor_aware-v2",
-                parameterIdentity(TrackerMode.CORRIDOR_AWARE)));
-    }
-
-    private static String r3CaptureParameterHash(boolean managed) {
-        return hash(CORRIDOR_A_R3_CAPTURE_ID, hash((managed ? "managed-live-" : "live-") + "corridor_aware-v2",
-                parameterIdentity(TrackerMode.CORRIDOR_AWARE)));
+    private static CorridorCapturePolicy corridorCapturePolicy(Captured captured, boolean managed) {
+        String sourceHash = historicalCaptureParameterHash(TrackerMode.CORRIDOR_AWARE, managed);
+        String otherSourceHash = historicalCaptureParameterHash(TrackerMode.CORRIDOR_AWARE, !managed);
+        for (var policy : CorridorCapturePolicy.values()) {
+            boolean matches = captured.parameterHash().equals(hash(policy.id, sourceHash));
+            if (matches || captured.parameterHash().equals(hash(policy.id, otherSourceHash))) {
+                if (!matches || captured.engine() != TrackerMode.CORRIDOR_AWARE || captured.geometryMode() != policy.mode) {
+                    throw new IllegalArgumentException("Corridor A capture identity contradicts its source or mode");
+                }
+                return policy;
+            }
+        }
+        return null;
     }
 
     private String captureParameterHash(TrackerMode engine, AlignmentMode mode, boolean managed) {
-        String baseline = newCaptureParameterHash(engine, mode, managed);
-        return currentBCaptures && engine == TrackerMode.PROBABILISTIC
+        String baseline = historicalCaptureParameterHash(engine, managed);
+        if (engine == TrackerMode.CORRIDOR_AWARE) {
+            if (currentCaptures) {
+                var policy = mode == AlignmentMode.MOVE_EXISTING_NODES
+                    ? CorridorCapturePolicy.R8_MOVE : CorridorCapturePolicy.R8_PRECISE;
+                return hash(policy.id, baseline);
+            }
+            if (mode == AlignmentMode.PRECISE_SHAPE) return hash(CorridorCapturePolicy.R7.id, baseline);
+        }
+        return currentCaptures && engine == TrackerMode.PROBABILISTIC
             ? hash(SOURCE_COHORT_B_CAPTURE_ID, baseline) : baseline;
     }
 
     static boolean usesCurrentB(Captured captured) {
         if (captured.engine() != TrackerMode.PROBABILISTIC) return false;
-        var baseline = newCaptureParameterHash(captured.engine(), captured.geometryMode(), captured.managedRaster() != null);
+        var baseline = historicalCaptureParameterHash(captured.engine(), captured.managedRaster() != null);
         return captured.parameterHash().equals(hash(SOURCE_COHORT_B_CAPTURE_ID, baseline));
     }
 
-    private static String newCaptureParameterHash(TrackerMode engine, AlignmentMode mode, boolean managed) {
-        String historical=hash((managed?"managed-live-":"live-")+engine.name().toLowerCase(java.util.Locale.ROOT)+"-v2",parameterIdentity(engine));
-        if(engine==TrackerMode.CORRIDOR_AWARE && mode==AlignmentMode.PRECISE_SHAPE) return hash(CORRIDOR_A_CAPTURE_ID, historical);
-        return historical;
+    private static String historicalCaptureParameterHash(TrackerMode engine, boolean managed) {
+        return hash((managed ? "managed-live-" : "live-") + engine.name().toLowerCase(java.util.Locale.ROOT) + "-v2",
+            parameterIdentity(engine));
     }
 
     static String parameterIdentity(TrackerMode engine) {
