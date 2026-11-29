@@ -96,6 +96,69 @@ class V022SealedKernelTest {
         assertEquals(0, ledger.currentBytes());
     }
 
+    @Test void reportsTheRealCohortDebitWhenSealedValidationRefusesBeforeEntry() throws Exception {
+        try (var owner = AttemptMemoryLedger.production().rootOwner()) {
+            var fixture = prepare(owner, false);
+            var budget = fixture.budget();
+            budget.charge(budget.limit() - budget.consumed());
+            var observed = new java.util.concurrent.atomic.AtomicReference<ProbabilisticPreparationRefusal>();
+            var refusal = new ProbabilisticInference().solveSealedCosts(fixture.evaluated(), fixture.parameters(),
+                TraceBudgets.defaults(), fixture.evidence().decisionRegion(), CancellationProbe.NONE, owner,
+                fixture.costs(), refusalObserver(observed));
+            assertEquals(ProbabilisticInferenceResult.Status.RESOURCE_LIMIT, refusal.status());
+            assertEquals(0, refusal.evaluatedPairVisits());
+            assertEquals(0, refusal.evaluatedTransitions());
+            assertSealedBudgetRefusal(observed.get(), "SEALED_COST_ADMISSION", false);
+        }
+    }
+
+    @Test void reportsTheRealCohortDebitAfterNativeEntryWithoutInventingScoredWork() throws Exception {
+        try (var owner = AttemptMemoryLedger.production().rootOwner()) {
+            var fixture = prepare(owner, true);
+            var budget = fixture.budget();
+            var stopped = new java.util.concurrent.atomic.AtomicBoolean();
+            CancellationProbe saturateDuringOwnedKernel = () -> {
+                if (insideSegmentAuthority() && stopped.compareAndSet(false, true)) {
+                    budget.charge(budget.limit() - budget.consumed());
+                }
+                return false;
+            };
+            var observed = new java.util.concurrent.atomic.AtomicReference<ProbabilisticPreparationRefusal>();
+            var refusal = new ProbabilisticInference().solveSealedCosts(fixture.evaluated(), fixture.parameters(),
+                TraceBudgets.defaults(), fixture.evidence().decisionRegion(), saturateDuringOwnedKernel, owner,
+                fixture.costs(), refusalObserver(observed));
+            assertTrue(stopped.get());
+            assertEquals(ProbabilisticInferenceResult.Status.RESOURCE_LIMIT, refusal.status());
+            assertEquals(0, refusal.evaluatedPairVisits());
+            assertEquals(0, refusal.evaluatedTransitions());
+            assertSealedBudgetRefusal(observed.get(), "NATIVE_INFERENCE", true);
+        }
+    }
+
+    private static ProbabilisticInference.WorkProgress refusalObserver(
+            java.util.concurrent.atomic.AtomicReference<ProbabilisticPreparationRefusal> observed) {
+        return (ProbabilisticInference.WorkProgress) java.lang.reflect.Proxy.newProxyInstance(
+            ProbabilisticInference.WorkProgress.class.getClassLoader(),
+            new Class<?>[]{ProbabilisticInference.WorkProgress.class}, (proxy, method, values) -> {
+                if (method.getName().equals("preparationRefused")) {
+                    observed.set((ProbabilisticPreparationRefusal) values[0]);
+                }
+                return null;
+            });
+    }
+
+    private static void assertSealedBudgetRefusal(ProbabilisticPreparationRefusal refusal, String phase, boolean entered)
+            throws Exception {
+        assertNotNull(refusal, "The failed cohort debit must survive this production solver boundary");
+        assertEquals(phase, refusal.phase().name());
+        assertEquals(entered, refusal.getClass().getMethod("nativeSolverEntered").invoke(refusal));
+        assertEquals(ProbabilisticPreparationRefusal.Resource.SOURCE_COHORT_UNITS, refusal.debit().resource());
+        assertEquals(8_000_000, refusal.debit().acceptedUnits());
+        assertEquals(8_000_000, refusal.debit().limitUnits());
+        assertTrue(refusal.debit().requestedUnits()>0, "The refusal retains the actual attempted cost, not a guessed delta");
+        assertTrue(refusal.rasterWork().isEmpty());
+    }
+
     private record Fixture(SourceContinuitySnapshot.Budget budget, EvidenceSnapshot evidence,
             EvidenceModelParameters parameters, List<InferenceProfile> evaluated,
             BExperimentalCostView costs, int[] widths, int[] path) { }

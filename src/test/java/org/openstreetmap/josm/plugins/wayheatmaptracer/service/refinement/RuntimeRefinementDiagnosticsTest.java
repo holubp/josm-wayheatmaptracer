@@ -170,6 +170,12 @@ class RuntimeRefinementDiagnosticsTest {
   var decoded=RefinementLineageCodec.read(artifact).latestAttempt().orElseThrow().attempts().get(0);
   assertEquals(debit,decoded.bPreparationRefusal().orElseThrow());
   assertEquals(OptionalInt.of(1),decoded.nativeCalls());
+  var compactArtifact=RefinementLineageCodec.compactNativeRefusals(operation).orElseThrow();
+  var compact=jakarta.json.Json.createReader(new java.io.ByteArrayInputStream(compactArtifact.bytes())).readObject();
+  var row=compact.getJsonArray("runs").getJsonObject(0);
+  assertEquals("REFINEMENT_INTERVAL",row.getString("scope"));
+  assertEquals("blue",row.getString("mapping"));
+  assertEquals(2L,row.getJsonObject("refusal").getJsonNumber("requestedUnits").longValueExact());
   var object=jakarta.json.Json.createReader(new java.io.ByteArrayInputStream(artifact.bytes())).readObject();
   var attempts=object.getJsonObject("latestAttempt").getJsonArray("attempts");
   var previousAttempt=jakarta.json.Json.createObjectBuilder(attempts.getJsonObject(0)).remove("bPreparationRefusal");

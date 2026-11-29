@@ -74,6 +74,14 @@ public final class LastSlideDebugBundle {
     private final String detectorAttemptsJson;
     private final String tileAcquisitionJson;
     private final Map<String, BufferedImage> tileImages;
+    private final TileHeatmapSampler.TileMosaicSet aggregateMosaics;
+    private final TileHeatmapSampler.AggregateVisualization retainedAggregate;
+
+    /** Returns only the already-built complete aggregate visualization for this exact held mosaic set. */
+    public java.util.Optional<TileHeatmapSampler.AggregateVisualization> retainedAggregate(
+            TileHeatmapSampler.TileMosaicSet mosaics) {
+        return mosaics!=null&&mosaics==aggregateMosaics?java.util.Optional.ofNullable(retainedAggregate):java.util.Optional.empty();
+    }
 
     /** Current factual UI ratings, using the existing redacted calibration schema. */
     public static String redactedCandidateRatings(Map<String,CandidateRating> ratings) {
@@ -136,7 +144,9 @@ public final class LastSlideDebugBundle {
         String aggregateMetadataJson,
         String detectorAttemptsJson,
         String tileAcquisitionJson,
-        Map<String, BufferedImage> tileImages
+        Map<String, BufferedImage> tileImages,
+        TileHeatmapSampler.TileMosaicSet aggregateMosaics,
+        TileHeatmapSampler.AggregateVisualization retainedAggregate
     ) {
         this.diagnosticsJson = diagnosticsJson;
         this.verboseLog = verboseLog;
@@ -174,6 +184,8 @@ public final class LastSlideDebugBundle {
         this.detectorAttemptsJson = detectorAttemptsJson;
         this.tileAcquisitionJson = tileAcquisitionJson;
         this.tileImages = tileImages;
+        this.aggregateMosaics = aggregateMosaics;
+        this.retainedAggregate = retainedAggregate;
     }
 
     /**
@@ -233,6 +245,7 @@ public final class LastSlideDebugBundle {
         String tileManifest = "{\"sampling\":\"rendered-visible-layer\",\"images\":[\"rendered-layer-capture.png\"],"
             + "\"details\":\"see diagnostics.json sampling and profiles\"}";
         String aggregateMetadata = "{}";
+        TileHeatmapSampler.AggregateVisualization retainedAggregate = null;
         if (result.tileMosaics() != null) {
             tileManifest = result.tileMosaics().manifestJson();
             for (TileHeatmapSampler.TileMosaic mosaic : result.tileMosaics().mosaics().values()) {
@@ -247,6 +260,7 @@ public final class LastSlideDebugBundle {
                 if (visualization != null) {
                     images.put("aggregate-intensity/all-colors-combined-z" + visualization.zoom() + ".png", visualization.image());
                     aggregateMetadata = visualization.metadataJson();
+                    retainedAggregate = visualization;
                 }
             } catch (RuntimeException ex) {
                 aggregateMetadata = "{\"error\":\"" + escape(redactSensitiveValues(ex.getMessage())) + "\"}";
@@ -332,7 +346,7 @@ public final class LastSlideDebugBundle {
             redactSensitiveValues(aggregateMetadata),
             attemptsJson,
             redactSensitiveValues(ManagedTileRuntime.diagnosticsJsonIfInitialized()),
-            images
+            images, retainedAggregate==null?null:result.tileMosaics(), retainedAggregate
         );
     }
 

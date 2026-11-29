@@ -371,6 +371,14 @@ class ModernRefinementBootstrapTest {
                         var archive=org.openstreetmap.josm.plugins.wayheatmaptracer.diagnostics.replay.format15.Format15ArchiveReader.read(path);
                         var actual=new String(archive.artifact("latest-smoothing-attempt.json").orElseThrow().bytes(),java.nio.charset.StandardCharsets.UTF_8);
                         assertTrue(actual.contains("\"method\":\"existing-gaussian-capture-reference-v1\""));assertTrue(actual.contains("\"nativeCalls\":0"));
+                        var report=jakarta.json.Json.createReader(new java.io.ByteArrayInputStream(
+                            archive.artifact("refinement-candidate-quality.json").orElseThrow().bytes())).readObject().getJsonArray("candidates").getJsonObject(0);
+                        var stored=computed.pipeline().routes().get(selected.localRouteIndex()).quality();
+                        var quality=report.getJsonObject("quality");
+                        assertTrue(quality.getBoolean("originalNoChangeProof"));
+                        assertEquals(stored.totalLengthMeters(),quality.getJsonNumber("totalLengthMeters").doubleValue());
+                        assertEquals(stored.findings().size(),quality.getInt("findingCount"));
+                        assertEquals(archive.artifact(report.getString("geometryArtifact")).orElseThrow().sha256(),report.getString("geometrySha256"));
                     }catch(Exception unavailable){throw new AssertionError("Factual no-change-root smoothing receipt required",unavailable);}
                     if(!workflow[0].atRoot()){assertEquals(RefinementModels.StageKind.SMOOTH,workflow[0].currentStage().kind());((javax.swing.JButton)VisibleRefinementWorkflowTest.find(workflow[0].controls(),"undo")).doClick();}
                     assertTrue(workflow[0].currentNoChangeRoot().isPresent(),workflow[0].computationEvidence());assertTrue(workflow[0].currentNative().isEmpty());

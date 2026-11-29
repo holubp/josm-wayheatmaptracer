@@ -48,8 +48,8 @@ public record TraceHypothesisSet(TrackerMode engine, List<TraceHypothesis> hypot
         }
         boolean hasRoutes = !hypotheses.isEmpty();
         if (preparationRefusal.isPresent() && (engine != TrackerMode.PROBABILISTIC || status != Status.RESOURCE_LIMIT
-                || hasRoutes || evaluatedTransitions != 0 || workAccounting.isPresent())) {
-            throw new IllegalArgumentException("Only a pre-solver B resource refusal can carry preparation work");
+                || hasRoutes || !preparationRefusal.orElseThrow().nativeSolverEntered() && evaluatedTransitions != 0)) {
+            throw new IllegalArgumentException("B preparation refusal does not agree with the reported engine work");
         }
         if ((status == Status.COMPLETE || status == Status.AMBIGUOUS) && !hasRoutes
             || (status == Status.NO_ROUTE || status == Status.CANCELLED) && hasRoutes) {

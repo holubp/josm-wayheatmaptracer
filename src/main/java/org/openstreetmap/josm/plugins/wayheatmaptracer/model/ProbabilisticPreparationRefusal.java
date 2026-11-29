@@ -3,9 +3,14 @@ package org.openstreetmap.josm.plugins.wayheatmaptracer.model;
 import java.util.Objects;
 import java.util.Optional;
 
-/** A refused work debit observed before the native B solver starts. */
-public record ProbabilisticPreparationRefusal(Phase phase, Debit debit, Optional<RasterWork> rasterWork) {
-    public enum Phase { PROFILE_SAMPLING, SOURCE_COHORT_PREPARATION }
+/** A refused debit against a B preparation counter, including charges made by the sealed kernel. */
+public record ProbabilisticPreparationRefusal(Phase phase, Debit debit, Optional<RasterWork> rasterWork,
+        boolean nativeSolverEntered) {
+    public ProbabilisticPreparationRefusal(Phase phase, Debit debit, Optional<RasterWork> rasterWork) {
+        this(phase, debit, rasterWork, false);
+    }
+
+    public enum Phase { PROFILE_SAMPLING, SOURCE_COHORT_PREPARATION, SEALED_COST_ADMISSION, NATIVE_INFERENCE }
     public enum Resource { BRIDGE_FEATURES, INTERVAL_SAMPLING, SOURCE_COHORT_UNITS }
     public enum RequestKind { DEBIT, QUERY_UPPER_BOUND, CAP_EXCEEDANCE_SENTINEL }
 
@@ -34,6 +39,10 @@ public record ProbabilisticPreparationRefusal(Phase phase, Debit debit, Optional
         Objects.requireNonNull(debit);
         Objects.requireNonNull(rasterWork);
         var resource = debit.resource();
+        if ((phase == Phase.NATIVE_INFERENCE) != nativeSolverEntered
+                || (phase == Phase.SEALED_COST_ADMISSION || phase == Phase.NATIVE_INFERENCE) && resource != Resource.SOURCE_COHORT_UNITS) {
+            throw new IllegalArgumentException("B refusal phase and native entry disagree");
+        }
         if (resource == Resource.SOURCE_COHORT_UNITS ? rasterWork.isPresent()
                 : rasterWork.isEmpty() || debit.acceptedUnits() != (resource == Resource.BRIDGE_FEATURES
                         ? rasterWork.orElseThrow().featureUnits() : rasterWork.orElseThrow().samplingUnits())) {

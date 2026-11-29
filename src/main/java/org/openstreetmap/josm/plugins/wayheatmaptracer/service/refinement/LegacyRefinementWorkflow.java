@@ -273,7 +273,7 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
                 legacyParent=legacy.choices().stream().filter(choice->choice.id().equals(latestAction.displayed().choice()))
                     .map(LegacyReviewOwner.Choice::candidate).findFirst().orElse(null);
             }
-            RefinementVisualDiagnostics.add(artifacts,legacy,legacyParent,geometry,legacyContextAvailability,
+            RefinementVisualDiagnostics.add(artifacts,legacy,legacyParent,geometry,legacyDiagnosticContext,legacyContextAvailability,
                 nestedContextEncodedBytes,NESTED_CONTEXT_BYTES);
         }
     }
@@ -580,8 +580,12 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
             }else facts.add("reason",exportUnavailable.name());
             var omissions=Format15Artifact.text("refinement-export-omissions.json",facts.build()+"\n");
             var artifacts=new LinkedHashMap<String,Format15Artifact>();artifacts.put(action.name(),action);artifacts.put(omissions.name(),omissions);
-            var prepared=activeEntry!=null&&activeEntry.workerReturned()&&activeProgress!=null
-                ?activeProgress.sourcePreparation:Optional.ofNullable(latestDiagnostics).flatMap(RefinementAttemptDiagnostics::sourcePreparation);
+            var settled=Optional.ofNullable(latestDiagnostics);
+            boolean workerReturned=activeEntry!=null&&activeEntry.workerReturned()&&activeProgress!=null;
+            var operation=workerReturned?activeProgress.receipt:settled.flatMap(RefinementAttemptDiagnostics::pipeline);
+            operation.flatMap(RefinementLineageCodec::compactNativeRefusals)
+                .ifPresent(receipt->artifacts.put(receipt.name(),receipt));
+            var prepared=workerReturned?activeProgress.sourcePreparation:settled.flatMap(RefinementAttemptDiagnostics::sourcePreparation);
             if(prepared.isPresent()) {
                 var work=prepared.orElseThrow();
                 var summary=jakarta.json.Json.createObjectBuilder().add("schema",1).add("cause",work.cause().name())

@@ -7,6 +7,7 @@ import java.util.*;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.*;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.CorridorResourceLimitException.Metric;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.CorridorResourceLimitException.Reason;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.CorridorResourceLimitException;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.*;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementAttemptDiagnostics.FailureFacts;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementAttemptDiagnostics.FailureKind;
@@ -15,6 +16,7 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.Refine
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementAttemptDiagnostics.SourceFailure;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementModels.*;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.CorridorExecutionReceipt.SamplingRefusal;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.CorridorExecutionReceipt.AdmissionRefusal;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.TraceWorkUsage;
 
 /**
@@ -411,8 +413,18 @@ public final class RefinementLineageCodec {
                     || !a.nativeCalls().equals(OptionalInt.of(1))
                     || !a.nativeStatus().equals(Optional.of(TraceHypothesisSet.Status.RESOURCE_LIMIT))
                     || !a.outcome().equals(Optional.of(Outcome.RESOURCE_LIMIT))
-                    || a.actualWork().isEmpty() || a.actualWork().orElseThrow().transitions() != 0
+                    || a.actualWork().isEmpty() || !a.bPreparationRefusal().orElseThrow().nativeSolverEntered()
+                        && a.actualWork().orElseThrow().transitions() != 0
                     || !a.nativeCandidateIds().isEmpty())) {
+                throw invalid();
+            }
+            if (a.aAdmissionRefusal().isPresent() && (t.kind() != StageKind.REFINE_A
+                    || a.samplingRefusal().isPresent()
+                    || a.kind() != RefinementPipeline.AttemptKind.WHOLE && a.kind() != RefinementPipeline.AttemptKind.INTERVAL
+                    || !a.nativeCalls().equals(OptionalInt.of(1))
+                    || !a.nativeStatus().equals(Optional.of(TraceHypothesisSet.Status.RESOURCE_LIMIT))
+                    || !a.outcome().equals(Optional.of(Outcome.RESOURCE_LIMIT))
+                    || a.actualWork().isEmpty() || !a.nativeCandidateIds().isEmpty())) {
                 throw invalid();
             }
             var ids=new HashSet<String>(); for(var id:a.nativeCandidateIds()) {text(id); if(!ids.add(id)) throw invalid();}
@@ -531,35 +543,83 @@ public final class RefinementLineageCodec {
                 "nativeStatus",a.nativeStatus().map(Enum::name).orElse(null),"nativeCandidates",a.nativeCandidateIds());
             a.samplingRefusal().ifPresent(refusal -> item.put("samplingRefusal", samplingRefusalMap(refusal)));
             a.bPreparationRefusal().ifPresent(refusal -> item.put("bPreparationRefusal", BPreparationRefusalArtifacts.members(refusal)));
+            a.aAdmissionRefusal().ifPresent(refusal -> item.put("admissionRefusal", admissionRefusalMap(refusal)));
             attempts.add(item);
         }
         return map("ticket",ticketMap(t),"parentIdentity",r.parentIdentity(),"originalNetworkHash",r.originalNetworkHash(),
             "outcome",r.outcome().name(),"attempts",attempts,"work",workMap(r.actualWork()),"truncated",r.truncated());
     }
     private static Map<String,Object> samplingRefusalMap(SamplingRefusal refusal) {
+        return resourceRefusalMap("SAMPLING",refusal.reason(),refusal.facts());
+    }
+
+    private static Map<String,Object> admissionRefusalMap(AdmissionRefusal refusal) {
+        return resourceRefusalMap(refusal.stage().name(),refusal.reason(),refusal.facts());
+    }
+
+    private static Map<String,Object> resourceRefusalMap(String stage,Reason reason,Map<Metric,Long> values) {
         var facts = new LinkedHashMap<String,Long>();
         for (var metric : Metric.values()) {
-            Long fact = refusal.facts().get(metric);
+            Long fact = values.get(metric);
             if (fact != null) facts.put(metric.name(), fact);
         }
-        return map("stage", "SAMPLING", "reason", refusal.reason().name(), "facts", facts);
+        return map("stage",stage,"reason",reason.name(),"facts",facts);
+    }
+
+    /** Bounded retained producer receipts for the compact archive when full lineage cannot be encoded. */
+    public static Optional<Format15Artifact> compactNativeRefusals(RefinementOperationReceipt operation) {
+        final int maximumRows=12;
+        int observed=0;
+        var rows=new ArrayList<Map<String,Object>>();
+        var ticket=operation.ticket();
+        for(var attempt:operation.attempts()) {
+            var b=attempt.bPreparationRefusal();
+            var a=attempt.aAdmissionRefusal();
+            var sampling=attempt.samplingRefusal();
+            if(b.isEmpty()&&a.isEmpty()&&sampling.isEmpty())continue;
+            if(observed++>=maximumRows)continue;
+            var refusal=b.map(BPreparationRefusalArtifacts::members).orElseGet(()->
+                a.map(RefinementLineageCodec::admissionRefusalMap)
+                    .orElseGet(()->samplingRefusalMap(sampling.orElseThrow())));
+            text(attempt.palette());text(attempt.mapping());
+            rows.add(map("scope",attempt.kind()==RefinementPipeline.AttemptKind.INTERVAL?"REFINEMENT_INTERVAL":"REFINEMENT_WHOLE",
+                "engine",ticket.engine().name(),"palette",attempt.palette(),"mapping",attempt.mapping(),
+                "firstOccurrence",attempt.range().firstIndex(),"lastOccurrence",attempt.range().lastIndex(),
+                "nativeCalls",attempt.nativeCalls().isPresent()?attempt.nativeCalls().getAsInt():null,
+                "actualWork",workMap(attempt.actualWork()),"refusal",refusal));
+        }
+        if(observed==0)return Optional.empty();
+        text(ticket.choice().value());
+        return Optional.of(Format15Artifact.text("refinement-native-resource-refusals.json",json(map("schema",1,
+            "scope","RETAINED_REFINEMENT_PRODUCER_DIAGNOSTICS_ONLY","sequence",ticket.sequence(),
+            "parentStage",ticket.parent().value().toString(),"parentChoice",ticket.choice().value(),
+            "observedRefusals",observed,"truncated",observed>maximumRows,"runs",rows))+"\n"));
     }
 
     private static SamplingRefusal readSamplingRefusal(Object value) {
         var bounds = fields(value, "stage", "reason", "facts");
         if (!"SAMPLING".equals(bounds.get("stage")) || !(bounds.get("facts") instanceof Map<?,?> encoded)
                 || encoded.size() > Metric.values().length) throw invalid();
-        var facts = new EnumMap<Metric,Long>(Metric.class);
-        for (var entry : encoded.entrySet()) {
-            facts.put(enumeration(Metric.class, entry.getKey()), number(entry.getValue()));
-        }
-        return new SamplingRefusal(enumeration(Reason.class, bounds.get("reason")), facts);
+        return new SamplingRefusal(enumeration(Reason.class,bounds.get("reason")),readResourceFacts(encoded));
+    }
+
+    private static AdmissionRefusal readAdmissionRefusal(Object value) {
+        var bounds=fields(value,"stage","reason","facts");
+        if(!(bounds.get("facts") instanceof Map<?,?> encoded)||encoded.size()>Metric.values().length)throw invalid();
+        return new AdmissionRefusal(enumeration(CorridorResourceLimitException.Stage.class,bounds.get("stage")),
+            enumeration(Reason.class,bounds.get("reason")),readResourceFacts(encoded));
+    }
+
+    private static Map<Metric,Long> readResourceFacts(Map<?,?> encoded) {
+        var facts=new EnumMap<Metric,Long>(Metric.class);
+        for(var entry:encoded.entrySet())facts.put(enumeration(Metric.class,entry.getKey()),number(entry.getValue()));
+        return facts;
     }
 
     private static ProbabilisticPreparationRefusal readBPreparationRefusal(Object value) {
         var data = fields(value,"phase","resource","requestKind","acceptedUnits","requestedUnits","limitUnits",
                 "nativeSolverEntered","rasterWork");
-        if (!Boolean.FALSE.equals(data.get("nativeSolverEntered"))) throw invalid();
+        if (!(data.get("nativeSolverEntered") instanceof Boolean entered)) throw invalid();
         Optional<ProbabilisticPreparationRefusal.RasterWork> raster = Optional.empty();
         if (data.get("rasterWork") != null) {
             var work = fields(data.get("rasterWork"),"samplingUnits","featureUnits");
@@ -571,7 +631,7 @@ public final class RefinementLineageCodec {
             enumeration(ProbabilisticPreparationRefusal.RequestKind.class,data.get("requestKind")),
             number(data.get("acceptedUnits")),number(data.get("requestedUnits")),number(data.get("limitUnits")));
         return new ProbabilisticPreparationRefusal(
-            enumeration(ProbabilisticPreparationRefusal.Phase.class,data.get("phase")),debit,raster);
+            enumeration(ProbabilisticPreparationRefusal.Phase.class,data.get("phase")),debit,raster,entered);
     }
 
     private static Map<String,Object> ticketMap(OperationTicket t) {
@@ -598,6 +658,8 @@ public final class RefinementLineageCodec {
             if (hasRefusal) keys.add("samplingRefusal");
             boolean hasBRefusal = item instanceof Map<?,?> encoded && encoded.containsKey("bPreparationRefusal");
             if (hasBRefusal) keys.add("bPreparationRefusal");
+            boolean hasAAdmission = item instanceof Map<?,?> encoded && encoded.containsKey("admissionRefusal");
+            if(hasAAdmission)keys.add("admissionRefusal");
             var a=fields(item, keys.toArray(String[]::new));
             var refusal = hasRefusal ? Optional.of(readSamplingRefusal(a.get("samplingRefusal"))) : Optional.<SamplingRefusal>empty();
             var ids=new ArrayList<String>(); for(var id:array(a.get("nativeCandidates"),32)) ids.add(string(id));
@@ -606,7 +668,8 @@ public final class RefinementLineageCodec {
                 string(a.get("reason")),optionalEnum(Outcome.class,a.get("outcome")),a.get("nativeCalls")==null?OptionalInt.empty():OptionalInt.of(integer(a.get("nativeCalls"))),
                 work(a.get("work")),optionalString(a.get("evidence")),optionalString(a.get("parameters")),optionalString(a.get("sampler")),
                 optionalEnum(TraceHypothesisSet.Status.class,a.get("nativeStatus")),ids,refusal,
-                hasBRefusal?Optional.of(readBPreparationRefusal(a.get("bPreparationRefusal"))):Optional.empty()));
+                hasBRefusal?Optional.of(readBPreparationRefusal(a.get("bPreparationRefusal"))):Optional.empty(),
+                hasAAdmission?Optional.of(readAdmissionRefusal(a.get("admissionRefusal"))):Optional.empty()));
         }
         if(!(r.get("truncated") instanceof Boolean truncated)) throw invalid();
         return Optional.of(new RefinementOperationReceipt(ticket,string(r.get("parentIdentity")),string(r.get("originalNetworkHash")),

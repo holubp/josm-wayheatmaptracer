@@ -25,7 +25,7 @@ public final class BPreparationRefusalArtifacts {
         result.put("acceptedUnits", debit.acceptedUnits());
         result.put("requestedUnits", debit.requestedUnits());
         result.put("limitUnits", debit.limitUnits());
-        result.put("nativeSolverEntered", false);
+        result.put("nativeSolverEntered", refusal.nativeSolverEntered());
         result.put("rasterWork", refusal.rasterWork().map(work -> Map.of("samplingUnits", work.samplingUnits(),
             "featureUnits", work.featureUnits())).orElse(null));
         return result;

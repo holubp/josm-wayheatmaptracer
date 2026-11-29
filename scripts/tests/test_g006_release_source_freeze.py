@@ -54,8 +54,9 @@ RC19_REVIEWED_B_V2_SHA256 = {
     f"{B_DIR}/TransitionAdmissionMemo.java": "af27a23749287b998a7dd5d090844de238cf2d33281ed00e697b09f20bb12a8f",
 }
 RC19_DIAGNOSTIC_B_SHA256 = {
+    f"{B_DIR}/ProbabilisticInference.java": "9d6ac533371af5ba56345068197ebb6fac41186e6c07fae21707ac1571c5aced",
     f"{B_DIR}/ProbabilisticProfileFactory.java": "ab769a93c3a22bb55eb8d71ddb231abf4272d4067cbc0bd319b5bdf345a98dda",
-    f"{B_DIR}/ProbabilisticTraceEngine.java": "0668334372b87c857b81fefceab9ab1f9c29e9b0e67fee24a66d8970dfd91af7",
+    f"{B_DIR}/ProbabilisticTraceEngine.java": "1f6240f36ed031c574094e8ef652d081514cf2052193fcb5c8a40ba7c2ab5eaf",
     f"{B_DIR}/SourceContinuitySnapshot.java": "8542d8ed7d5fe7c451e6612739495ace2339c47d3d58b849bfd13122a08f19ec",
 }
 RC19_REVIEWED_CLOSED_WAY_SHA256 = {

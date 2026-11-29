@@ -10,6 +10,7 @@ import java.util.Optional;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 
+import org.openstreetmap.josm.plugins.wayheatmaptracer.model.ProbabilisticPreparationRefusal;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.MetricPoint;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.MetricRegion;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.ObservationOwnership;
@@ -29,6 +30,7 @@ public final class ProbabilisticInference {
     interface WorkProgress {
         WorkProgress NONE = (pairs, scores) -> { };
         void computed(long pairVisits, long computedScores);
+        default void preparationRefused(ProbabilisticPreparationRefusal refusal) { }
     }
 
     public ProbabilisticInferenceResult solve(List<InferenceProfile> profiles,
@@ -85,9 +87,11 @@ public final class ProbabilisticInference {
         if (!fitsPairAllowance(profiles, budgets.maximumPairVisits(), cancellation)) {
             return preEntryRefusal("original pair inventory exceeds remaining request allowance", profiles, owner, mode, null);
         }
+        boolean nativeEntered = false;
         try {
             costs.validate(profiles, parameters, decisionRegion, cancellation);
             costs.beginNativeEvaluation(budgets);
+            nativeEntered = true;
             org.openstreetmap.josm.plugins.wayheatmaptracer.util.ModernDiagnosticCounters.add(
                 "b.sourceCohort.nativeEntries", 1);
             CancellationProbe guarded = allocated(owner, AttemptMemoryLedger.objectBytes(16),
@@ -99,6 +103,10 @@ public final class ProbabilisticInference {
             guarded.checkpoint();
             return result;
         } catch (SourceContinuitySnapshot.PreparationLimit refusal) {
+            if (progress != null) progress.preparationRefused(new ProbabilisticPreparationRefusal(
+                nativeEntered ? ProbabilisticPreparationRefusal.Phase.NATIVE_INFERENCE
+                    : ProbabilisticPreparationRefusal.Phase.SEALED_COST_ADMISSION,
+                refusal.debit(), Optional.empty(), nativeEntered));
             return preEntryRefusal(refusal.getMessage(), profiles, owner, mode, null);
         }
     }
@@ -282,6 +290,8 @@ public final class ProbabilisticInference {
                     exception.getMessage(), exception.stage(), exception.limitCause(),
                     profiles, resultOwner, workCounter);
         } catch (SourceContinuitySnapshot.PreparationLimit refusal) {
+            if (progress != null) progress.preparationRefused(new ProbabilisticPreparationRefusal(
+                ProbabilisticPreparationRefusal.Phase.NATIVE_INFERENCE, refusal.debit(), Optional.empty(), true));
             workOwner.close();
             return failureOwned(ProbabilisticInferenceResult.Status.RESOURCE_LIMIT,
                     workCounter == null ? 0 : workCounter.pairVisits, workCounter == null ? 0 : workCounter.transitions,

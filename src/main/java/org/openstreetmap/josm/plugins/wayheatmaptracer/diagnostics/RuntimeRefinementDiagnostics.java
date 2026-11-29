@@ -38,9 +38,10 @@ public final class RuntimeRefinementDiagnostics {
                 row.add("appliedGeometry",jakarta.json.Json.createObjectBuilder().add("role","OBSERVED_APPLIED_FULL_SELECTED_WAY")
                     .add("artifact",appliedGeometry.name()).add("sha256",appliedGeometry.sha256()));
             }else row.addNull("appliedGeometry");
-            var nativeReview=candidate.payload().nativeReview().orElse(null);
-            if(nativeReview!=null&&nativeReview.quality()!=null) {
-                var measured=nativeReview.quality();
+            var noChange=candidate.payload().rootNoChangeReview();
+            var measured=candidate.payload().nativeReview().map(RefinementPayload.NativeReview::quality)
+                .or(()->noChange.map(RefinementPayload.NoChangeReview::quality)).orElse(null);
+            if(measured!=null) {
                 var findings=jakarta.json.Json.createArrayBuilder();
                 int count=Math.min(findingAllowance,Math.min(128,measured.findings().size()));
                 findingAllowance-=count;
@@ -53,7 +54,8 @@ public final class RuntimeRefinementDiagnostics {
                     findings.add(entry);
                 }
                 var values=jakarta.json.Json.createObjectBuilder().add("scope","FINAL_GEOMETRY_EVALUATOR")
-                    .add("disposition",measured.disposition().name()).add("findingCount",measured.findings().size())
+                    .add("vertexIndexScope","BOUND_FINAL_PREVIEW_GEOMETRY")
+                    .add("originalNoChangeProof",noChange.isPresent()).add("disposition",measured.disposition().name()).add("findingCount",measured.findings().size())
                     .add("findingsTruncated",measured.findings().size()!=count).add("findings",findings);
                 finite(values,"totalLengthMeters",measured.totalLengthMeters());
                 finite(values,"directlySupportedLengthMeters",measured.directlySupportedLengthMeters());

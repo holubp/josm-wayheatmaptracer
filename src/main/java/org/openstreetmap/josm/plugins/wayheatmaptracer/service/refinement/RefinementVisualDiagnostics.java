@@ -7,6 +7,7 @@ import java.util.Map;
 import jakarta.json.Json;
 import jakarta.json.JsonObjectBuilder;
 import javax.imageio.ImageIO;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.diagnostics.LastSlideDebugBundle;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.diagnostics.RuntimeRefinementDiagnostics;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.diagnostics.replay.format15.Format15Artifact;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.CenterlineCandidate;
@@ -22,7 +23,8 @@ final class RefinementVisualDiagnostics {
     private RefinementVisualDiagnostics() { }
 
     static void add(Map<String, Format15Artifact> artifacts, LegacyReviewOwner legacy, CenterlineCandidate parent,
-            Format15Artifact parentGeometry, String nestedStatus, Long nestedBytes, long nestedLimit) {
+            Format15Artifact parentGeometry, LastSlideDebugBundle retainedContext, String nestedStatus,
+            Long nestedBytes, long nestedLimit) {
         var report = Json.createObjectBuilder().add("schema", 1).add("scope", "ORIGINAL_LEGACY_REVIEW_ONLY")
             .add("nestedArchiveStatus", nestedStatus).add("nestedArchiveLimitBytes", nestedLimit);
         if (nestedBytes == null) report.addNull("nestedArchiveEncodedBytes");
@@ -33,7 +35,7 @@ final class RefinementVisualDiagnostics {
         String status = "PARENT_SOURCE_UNAVAILABLE";
         if (parent != null && legacy != null) {
             try {
-                status = attachRaster(artifacts, report, legacy, parent);
+                status = attachRaster(artifacts, report, legacy, parent, retainedContext);
             } catch (IOException | RuntimeException failure) {
                 status = "OVERVIEW_ENCODING_UNAVAILABLE";
             }
@@ -45,23 +47,35 @@ final class RefinementVisualDiagnostics {
     }
 
     private static String attachRaster(Map<String, Format15Artifact> artifacts, JsonObjectBuilder report,
-            LegacyReviewOwner legacy, CenterlineCandidate parent) throws IOException {
+            LegacyReviewOwner legacy, CenterlineCandidate parent, LastSlideDebugBundle retainedContext) throws IOException {
         var result = legacy.originalResult();
         var sources = result.detectorAttempts().stream().filter(attempt -> attempt.candidateIds().contains(parent.id()))
             .map(attempt -> new Source(attempt.sourcePalette(), attempt.mappingName())).distinct().limit(2).toList();
         if (sources.size() != 1) return "SELECTED_SOURCE_UNAVAILABLE";
         var source = sources.get(0);
         if (!safeSource(source.palette()) || !safeSource(source.mapping())) return "SOURCE_IDENTITY_UNAVAILABLE";
-        if ("all-colors-combined".equals(source.mapping())) return "ALL_COLOR_FIELD_NOT_RETAINED";
+        boolean aggregate = "all-colors-combined".equals(source.mapping());
 
         var registration = Json.createObjectBuilder().add("sourcePalette", source.palette()).add("mapping", source.mapping());
         BufferedImage raster;
         if (result.tileMosaics() != null) {
             var mosaics = result.tileMosaics();
-            var mosaic = mosaics.mosaics().get(source.palette() + "@" + mosaics.inferenceZoom());
+            var visual = !aggregate || retainedContext==null ? null : retainedContext.retainedAggregate(mosaics).orElse(null);
+            if (aggregate && (visual==null || visual.zoom()!=mosaics.inferenceZoom() || visual.colors().isEmpty()))
+                return "COMPLETE_AGGREGATE_VISUALIZATION_NOT_RETAINED";
+            // The producer inserts its actual registration source first in the complete palette inventory.
+            var registrationPalette=aggregate?visual.colors().get(0):source.palette();
+            var mosaic = mosaics.mosaics().get(registrationPalette + "@" + mosaics.inferenceZoom());
             if (mosaic == null || mosaic.image() == null) return "MANAGED_INFERENCE_MOSAIC_UNAVAILABLE";
-            raster = mosaic.image();
-            registration.add("sourceKind", "MANAGED_MOSAIC").add("projection", "EPSG:3857")
+            raster = aggregate?visual.image():mosaic.image();
+            if (raster.getWidth()!=mosaic.image().getWidth() || raster.getHeight()!=mosaic.image().getHeight())
+                return "MANAGED_OVERVIEW_FRAME_MISMATCH";
+            if(aggregate) {
+                var colors=Json.createArrayBuilder();visual.colors().forEach(colors::add);
+                registration.add("completeAggregatePalettes",colors).add("registrationPalette",registrationPalette)
+                    .add("visualization","retained-white-on-transparent-scalar-display");
+            }
+            registration.add("sourceKind",aggregate?"MANAGED_AGGREGATE_VISUALIZATION":"MANAGED_MOSAIC").add("projection", "EPSG:3857")
                 .add("zoom", mosaic.zoom()).add("tileSizeNativePixels", mosaics.tileSize())
                 .add("originWorldPxX", mosaic.originWorldPxX()).add("originWorldPxY", mosaic.originWorldPxY())
                 .add("nativeGroundMetersPerPixel", mosaic.parameters().metersPerPixel())
@@ -69,19 +83,14 @@ final class RefinementVisualDiagnostics {
                 .add("storedSampleCenterOffsetNativePixels", 0.5)
                 .add("coordinateConvention", "world-pixel-boundary-origin-plus-stored-index-plus-half");
         } else {
+            if(aggregate)return "VISIBLE_AGGREGATE_VISUALIZATION_UNAVAILABLE";
             raster = result.capturedHeatmap();
             if (raster == null) return "VISIBLE_RASTER_UNAVAILABLE";
             var metadata = legacy.originalVisibleSource();
             var frame = metadata == null ? null : metadata.paintedFrame().orElse(null);
-            if (frame == null || frame.width() != raster.getWidth() || frame.height() != raster.getHeight()
-                    || !"EPSG:3857".equals(frame.projectionCode())) return "VISIBLE_PAINTED_FRAME_UNAVAILABLE";
-            var pitch = frame.projectionUnitsPerViewPixel() / RenderedHeatmapSampler.RASTER_SCALE;
-            registration.add("sourceKind", "VISIBLE_PAINTED_FRAME").add("projection", frame.projectionCode())
-                .add("leftEast", frame.minimumEast()).add("topNorth", frame.maximumNorth())
-                .add("projectionUnitsPerStoredPixel", pitch)
-                .add("groundMetersPerStoredPixel", frame.groundMetersPerViewPixel() / RenderedHeatmapSampler.RASTER_SCALE)
-                .add("coordinateConvention", "attested-painted-frame-raster-index");
-            finite(registration, "nativeGroundMetersPerPixel", frame.nativePitchMeters().orElse(Double.NaN));
+            if (frame == null || frame.width() != raster.getWidth() || frame.height() != raster.getHeight())
+                return "VISIBLE_PAINTED_FRAME_UNAVAILABLE";
+            registerVisibleFrame(registration,frame);
         }
         int width = raster.getWidth(), height = raster.getHeight();
         int stride = 1 + (Math.max(width, height) - 1) / MAX_DIMENSION;
@@ -101,6 +110,19 @@ final class RefinementVisualDiagnostics {
             .add("sampling", "nearest-retained-argb")
             .add("interpolationCellSupport", "UNAVAILABLE_FROM_OVERVIEW"));
         return "AVAILABLE";
+    }
+
+    static void registerVisibleFrame(JsonObjectBuilder registration,LegacyVisibleSource.PaintedFrame frame) {
+        var pitch=frame.projectionUnitsPerViewPixel()/RenderedHeatmapSampler.RASTER_SCALE;
+        registration.add("sourceKind","VISIBLE_PAINTED_FRAME").add("projection",frame.projectionCode())
+            .add("leftEast",frame.minimumEast()).add("topNorth",frame.maximumNorth())
+            .add("projectionUnitsPerStoredPixel",pitch).add("coordinateConvention","attested-painted-frame-raster-index");
+        boolean common=frame.commonResolution();
+        finite(registration,"groundMetersPerStoredPixel",common
+            ?frame.groundMetersPerViewPixel()/RenderedHeatmapSampler.RASTER_SCALE:Double.NaN);
+        finite(registration,"nativeGroundMetersPerPixel",common?frame.nativePitchMeters().orElse(Double.NaN):Double.NaN);
+        int zoom=frame.chunks().get(0).sourceZoom();
+        if(common&&zoom>=0)registration.add("zoom",zoom);else registration.addNull("zoom");
     }
 
     private record Source(String palette, String mapping) { }

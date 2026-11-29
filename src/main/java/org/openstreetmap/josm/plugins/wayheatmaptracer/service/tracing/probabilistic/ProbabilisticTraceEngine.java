@@ -456,10 +456,7 @@ public final class ProbabilisticTraceEngine implements BudgetReportingTraceEngin
             ? solver.solve(evaluated, parameters, request.budgets(), evidence.decisionRegion(), cancellation, workingOwner,
                 ProbabilisticExecutionPolicy.Mode.EXACT_DOMINANCE_V2)
             : solver.solveSealedCosts(evaluated, parameters, prepared.nativeBudgets(), evidence.decisionRegion(),
-                cancellation, cohortOwner, prepared.costs(), (pairs, scores) -> {
-                    work.nativePairVisits = pairs;
-                    work.transitions = scores;
-                });
+                cancellation, cohortOwner, prepared.costs(), work);
         work.nativePairVisits = inference.evaluatedPairVisits();
         boolean conditional = prepared != null;
         work.transitions = inference.evaluatedTransitions();
@@ -491,7 +488,8 @@ public final class ProbabilisticTraceEngine implements BudgetReportingTraceEngin
         TraceHypothesisSet result = accountedSet(candidateOwner, workingOwner, hypotheses,
                 status, inference.alternativeSearchTruncated(), stateCount,
                 inference.evaluatedTransitions(), conditional && usableRoutes
-                    ? "Conditional source cohort requires review" : inference.explanation(), accounting);
+                    ? "Conditional source cohort requires review" : inference.explanation(), accounting,
+                Optional.ofNullable(work.preparationRefusal));
         if (preparation != null) {
             org.openstreetmap.josm.plugins.wayheatmaptracer.util.ModernDiagnosticCounters.record(
                 "b.sourceCohort.preparation", preparation.consumed());
@@ -618,9 +616,10 @@ public final class ProbabilisticTraceEngine implements BudgetReportingTraceEngin
             AttemptMemoryLedger.Owner workingOwner, List<TraceHypothesis> hypotheses,
             TraceHypothesisSet.Status status, boolean alternativesTruncated, long stateCount,
             long transitions, String explanation,
-            java.util.Optional<org.openstreetmap.josm.plugins.wayheatmaptracer.model.InferenceWorkAccounting> accounting) {
+            java.util.Optional<org.openstreetmap.josm.plugins.wayheatmaptracer.model.InferenceWorkAccounting> accounting,
+            Optional<ProbabilisticPreparationRefusal> preparationRefusal) {
         AttemptMemoryLedger.Reservation output = reserve(resultOwner,
-                AttemptMemoryLedger.objectBytes(72)
+                AttemptMemoryLedger.objectBytes(72) + (preparationRefusal.isPresent() ? 256L : 0L)
                     + (accounting.isPresent() ? executionReceiptBytes() : 0L), "engine result materialization");
         AttemptMemoryLedger.Owner validationOwner = workingOwner.child("result-validation");
         AttemptMemoryLedger.Reservation validation = reserve(validationOwner,
@@ -635,7 +634,7 @@ public final class ProbabilisticTraceEngine implements BudgetReportingTraceEngin
             });
             TraceHypothesisSet result = new TraceHypothesisSet(TrackerMode.PROBABILISTIC,
                     hypotheses, status, alternativesTruncated, stateCount, transitions,
-                    explanation, receipt);
+                    explanation, receipt, preparationRefusal);
             output.adopt(result);
             return result;
         } catch (RuntimeException | Error exception) {
@@ -873,7 +872,7 @@ public final class ProbabilisticTraceEngine implements BudgetReportingTraceEngin
                 });
     }
 
-    private static final class EngineWork {
+    private static final class EngineWork implements ProbabilisticInference.WorkProgress {
         private long stateCount;
         private ProbabilisticPreparationRefusal preparationRefusal;
         private ProbabilisticPreparationRefusal.Phase preparationPhase = ProbabilisticPreparationRefusal.Phase.PROFILE_SAMPLING;
@@ -881,6 +880,15 @@ public final class ProbabilisticTraceEngine implements BudgetReportingTraceEngin
         private long nativePairVisits;
         private long transitions;
         private int rawAlternatives;
+
+        @Override public void computed(long pairs, long scores) {
+            nativePairVisits = pairs;
+            transitions = scores;
+        }
+
+        @Override public void preparationRefused(ProbabilisticPreparationRefusal refusal) {
+            preparationRefusal = refusal;
+        }
 
         private long pairVisits() {
             return Math.addExact(hardPairVisits, nativePairVisits);

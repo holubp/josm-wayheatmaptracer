@@ -197,6 +197,37 @@ class StepwiseRuntimeDiagnosticsTest {
    } finally {SwingUtilities.invokeAndWait(()->{if(holder[0]!=null){holder[0].workflow().close();holder[0].review().close();}owners.closeAll();});}
   }
  }
+ @Test void matchingRetainedAggregateUsesTheActualFusedVisualization() throws Exception {
+  var decoder=new TileDecoderClassifier();
+  try(var coordinator=new TileFetchCoordinator((request,credentials)->new TransportResponse(TileFetchStatus.SUCCESS_NETWORK,200,"image/png",paletteRidge(request.address()),null,Duration.ZERO,""),new ManagedTileCache(directory,decoder),decoder,TileReliabilityPolicy.defaults());
+      var owners=new PreviewSessionController<LiveBPreviewService.Computed>(SwingUtilities::invokeLater)) {
+   var work=new LinkedBlockingQueue<Runnable>();var publications=new LinkedBlockingQueue<Runnable>();var holder=new PaletteFixture[1];
+   var rendered=new TileHeatmapSampler.AggregateVisualization[1];
+   try {
+    SwingUtilities.invokeAndWait(()->{
+     var f=paletteFixture(coordinator,owners,work,publications,false,true,true);holder[0]=f;
+     var selected=f.review().selectedCandidate();var original=f.review().originalResult();
+     f.workflow().enableRuntimeDiagnostics(()->{
+      var context=LastSlideDebugBundle.fromResult(original,selected,selected,"preview-open","",Map.of());
+      rendered[0]=context.retainedAggregate(original.tileMosaics()).orElseThrow();
+      return context;
+     });
+     click(f.workflow(),"refineA");
+    });
+    settle(work,publications);
+    var bundle=export("registered-aggregate");
+    var report=jakarta.json.Json.createReader(new java.io.ByteArrayInputStream(bundle.artifact("refinement-visual-context.json").bytes())).readObject();
+    assertEquals("AVAILABLE",report.getString("rasterStatus"));
+    var image=report.getJsonObject("raster");
+    assertEquals("MANAGED_AGGREGATE_VISUALIZATION",image.getString("sourceKind"));
+    assertEquals(Set.of("hot","blue","bluered","purple","gray"),
+        new HashSet<>(image.getJsonArray("completeAggregatePalettes").getValuesAs(jakarta.json.JsonString::getString)));
+    var png=javax.imageio.ImageIO.read(new java.io.ByteArrayInputStream(bundle.artifact(image.getString("artifact")).bytes()));
+    int step=image.getInt("overviewIndexToStoredIndexStride");
+    assertEquals(rendered[0].image().getRGB(step,step),png.getRGB(1,1));
+   } finally {SwingUtilities.invokeAndWait(()->{if(holder[0]!=null){holder[0].workflow().close();holder[0].review().close();}owners.closeAll();});}
+  }
+ }
  @Test void closingDuringOriginalContextPreparationCannotEraseTheNextOwnersExport() throws Exception {
   var decoder=new TileDecoderClassifier();
   try(var coordinator=new TileFetchCoordinator((request,credentials)->new TransportResponse(TileFetchStatus.SUCCESS_NETWORK,200,"image/png",ridge(request.address()),null,Duration.ZERO,""),new ManagedTileCache(directory,decoder),decoder,TileReliabilityPolicy.defaults());
@@ -393,6 +424,9 @@ class StepwiseRuntimeDiagnosticsTest {
   return paletteFixture(coordinator,owners,work,publications,requireReview,false);
  }
  private static PaletteFixture paletteFixture(TileFetchCoordinator coordinator,PreviewSessionController<LiveBPreviewService.Computed> owners,LinkedBlockingQueue<Runnable> work,LinkedBlockingQueue<Runnable> publications,boolean requireReview,boolean cornerCut) {
+  return paletteFixture(coordinator,owners,work,publications,requireReview,cornerCut,false);
+ }
+ private static PaletteFixture paletteFixture(TileFetchCoordinator coordinator,PreviewSessionController<LiveBPreviewService.Computed> owners,LinkedBlockingQueue<Runnable> work,LinkedBlockingQueue<Runnable> publications,boolean requireReview,boolean cornerCut,boolean aggregate) {
   var data=new org.openstreetmap.josm.data.osm.DataSet();var nodes=new ArrayList<org.openstreetmap.josm.data.osm.Node>();
   for(int i=0;i<5;i++){
    double lat=cornerCut?50+Math.max(0,i-2)*.00018:50.000018;
@@ -408,7 +442,9 @@ class StepwiseRuntimeDiagnosticsTest {
   if(cornerCut) {
    // Two original endpoints belong to the corridor, but their diagonal cuts across the inside of the bend.
    var diagonal=List.of(result.sourcePolyline().get(0),result.sourcePolyline().get(4));
-   var choice=result.candidates().get(0).withFinalPreviewGeometry(diagonal,Map.of());
+   var candidate=aggregate?result.candidates().stream().filter(value->value.id().startsWith("all-colors-combined/")).findFirst().orElseThrow()
+       :result.candidates().get(0);
+   var choice=candidate.withFinalPreviewGeometry(diagonal,Map.of());
    var valid=choice.withId("hot/ridge-99").withFinalPreviewGeometry(result.sourcePolyline(),Map.of());
    var attempts=result.detectorAttempts().stream().map(attempt->{
     if(!attempt.candidateIds().contains(choice.id()))return attempt;
