@@ -2591,7 +2591,21 @@ public class AlignWayAction extends JosmAction {
             json.append("{\"phase\":\"").append(receipt.phase().name()).append("\",\"originalStates\":").append(work.originalStates()).append(",\"retainedUnaryEvaluations\":").append(work.retainedUnaryEvaluations()).append(",\"bridgeUnaryEvaluations\":").append(work.bridgeUnaryEvaluations())
                 .append(",\"admissionContacts\":").append(work.admissionContacts()).append(",\"admissionPairs\":").append(work.admissionPairs()).append(",\"adjacentObjectiveEntries\":").append(work.adjacentObjectiveEntries()).append(",\"solverStarts\":").append(work.solverStarts())
                 .append(",\"attemptedTransitions\":").append(work.attemptedTransitions()).append(",\"testedTriples\":").append(work.testedTriples()).append(",\"rejectedTriples\":").append(work.rejectedTriples()).append(",\"scoredTransitions\":").append(work.scoredTransitions())
-                .append(",\"gapAdmissionUnits\":").append(work.gapAdmissionUnits().isPresent()?Long.toString(work.gapAdmissionUnits().getAsLong()):"null").append(",\"observedAdmissionUnits\":").append(work.observedAdmissionUnits().isPresent()?Long.toString(work.observedAdmissionUnits().getAsLong()):"null").append('}');
+                .append(",\"gapAdmissionUnits\":").append(work.gapAdmissionUnits().isPresent()?Long.toString(work.gapAdmissionUnits().getAsLong()):"null").append(",\"observedAdmissionUnits\":").append(work.observedAdmissionUnits().isPresent()?Long.toString(work.observedAdmissionUnits().getAsLong()):"null");
+            receipt.samplingRefusal().ifPresent(refusal -> {
+                json.append(",\"samplingRefusal\":{\"stage\":\"SAMPLING\",\"reason\":\"")
+                    .append(refusal.reason().name()).append("\",\"facts\":{");
+                boolean first = true;
+                for (var metric : org.openstreetmap.josm.plugins.wayheatmaptracer.service.CorridorResourceLimitException.Metric.values()) {
+                    Long fact = refusal.facts().get(metric);
+                    if (fact == null) continue;
+                    if (!first) json.append(',');
+                    first = false;
+                    json.append('"').append(metric.name()).append("\":").append(fact);
+                }
+                json.append("}}");
+            });
+            json.append('}');
         }
     }
 

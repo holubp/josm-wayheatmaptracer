@@ -1,6 +1,9 @@
 package org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement;
 
 import java.util.*;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.CorridorExecutionReceipt;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.CorridorExecutionReceipt.SamplingRefusal;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.TraceEngineRun;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.TraceWorkUsage;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.*;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementModels.*;
@@ -11,8 +14,19 @@ public record RefinementOperationReceipt(OperationTicket ticket,String parentIde
     public record Attempt(String palette,String mapping,RefinementPipeline.AttemptKind kind,OccurrenceRange range,
             String reason,Optional<Outcome> outcome,OptionalInt nativeCalls,Optional<TraceWorkUsage> actualWork,
             Optional<String> evidenceHash,Optional<String> parameterHash,Optional<String> samplerId,
-            Optional<TraceHypothesisSet.Status> nativeStatus,List<String> nativeCandidateIds) {
-        public Attempt {nativeCandidateIds=List.copyOf(nativeCandidateIds);}
+            Optional<TraceHypothesisSet.Status> nativeStatus,List<String> nativeCandidateIds,
+            Optional<SamplingRefusal> samplingRefusal) {
+        public Attempt(String palette,String mapping,RefinementPipeline.AttemptKind kind,OccurrenceRange range,
+                String reason,Optional<Outcome> outcome,OptionalInt nativeCalls,Optional<TraceWorkUsage> actualWork,
+                Optional<String> evidenceHash,Optional<String> parameterHash,Optional<String> samplerId,
+                Optional<TraceHypothesisSet.Status> nativeStatus,List<String> nativeCandidateIds) {
+            this(palette,mapping,kind,range,reason,outcome,nativeCalls,actualWork,evidenceHash,parameterHash,samplerId,
+                nativeStatus,nativeCandidateIds,Optional.empty());
+        }
+        public Attempt {
+            nativeCandidateIds=List.copyOf(nativeCandidateIds);
+            Objects.requireNonNull(samplingRefusal);
+        }
     }
     public RefinementOperationReceipt {attempts=List.copyOf(attempts);}
     public static RefinementOperationReceipt capture(OperationTicket ticket,ParentTraceReference parent,RefinementPipeline.Result result) {
@@ -23,7 +37,8 @@ public record RefinementOperationReceipt(OperationTicket ticket,String parentIde
                 a.run().map(RefinementEngineAdapter.Run::outcome),a.nativeCallAvailability(),
                 a.run().flatMap(RefinementEngineAdapter.Run::actualWorkAvailability),request.map(TraceRequest::evidenceContentHash),
                 request.map(TraceRequest::parameterHash),request.map(TraceRequest::samplerId),
-                nativeRun.map(r->r.result().status()),nativeRun.map(r->r.result().hypotheses().stream().map(TraceHypothesis::id).toList()).orElse(List.of()));
+                nativeRun.map(r->r.result().status()),nativeRun.map(r->r.result().hypotheses().stream().map(TraceHypothesis::id).toList()).orElse(List.of()),
+                nativeRun.flatMap(TraceEngineRun::corridorReceipt).flatMap(CorridorExecutionReceipt::samplingRefusal));
         }).toList();
         return new RefinementOperationReceipt(ticket,parent.canonicalIdentity(),parent.root().network().canonicalHash(),result.outcome(),attempts,result.actualWork(),result.truncated());
     }

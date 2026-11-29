@@ -135,6 +135,84 @@ class RuntimeRefinementDiagnosticsTest {
   var hash=assertDoesNotThrow(()->RuntimeRefinementDiagnostics.frozenSettingsIdentity(authority),"Optional export admission cannot block native workflow binding");assertTrue(hash.matches("[a-f0-9]{64}"));
  }
 
+ @Test void actualRefineASamplingRefusalsSurviveTheProductionArchive() throws Exception {
+  var base=root();
+  for(boolean componentCap:List.of(false,true)){
+   var authority=componentCap?denseSamplingRoot(base):base;
+   var choice=RefinementParentFixtures.parent(authority,"blue");
+   var stage=Stage.root(List.of(choice),choice.id());
+   var session=new SessionId(UUID.randomUUID());
+   var ticket=new OperationTicket(session,1,stage.id(),stage.selected(),TrackerMode.CORRIDOR_AWARE,AlignmentMode.PRECISE_SHAPE);
+   var parent=new ParentReferenceBinder().bind(authority,stage.id(),choice);
+   var ledger=AttemptMemoryLedger.production();
+   try(var owner=ledger.rootOwner()){
+    Runnable nativeEntry=()->{if(!componentCap)owner.reserve(ledger.limitBytes()-ledger.currentBytes());};
+    var adapter=new RefinementEngineAdapter(TrackerMode.CORRIDOR_AWARE,"native",nativeEntry);
+    var accounted=adapter.run(parent,authority.evidence(),TraceBudgets.defaults(),
+        org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.CancellationProbe.NONE,owner);
+    try(var resultOwner=accounted.owner()){
+     var run=accounted.value();
+     assertEquals(Outcome.RESOURCE_LIMIT,run.outcome());
+     assertEquals(1,run.nativeCalls());
+     var actual=run.nativeRun().orElseThrow().corridorReceipt().orElseThrow().samplingRefusal().orElseThrow();
+     var expected=componentCap?"COMPONENT_BYTES_CAP":"ATTEMPT_BYTES_CAP";
+     assertEquals(expected,actual.reason().name());
+     var attempt=new RefinementPipeline.Attempt(parent.selectedSource(),RefinementPipeline.AttemptKind.WHOLE,parent.originalRange(),
+         Optional.of(run),"native-result");
+     var pipeline=new RefinementPipeline.Result(Outcome.RESOURCE_LIMIT,List.of(),List.of(attempt),
+         Optional.of(run.actualWork()),false,List.of(),Optional.empty(),List.of());
+     var factual=RefinementOperationReceipt.capture(ticket,parent,pipeline);
+     var binding=new RefinementAttemptDiagnostics.Binding(ticket,stage.id(),authority.sourceIdentity(),authority.network().canonicalHash(),
+         RuntimeRefinementDiagnostics.frozenSettingsIdentity(authority),authority.frozenGeometryIdentity(),factual.parentIdentity());
+     var diagnostic=new RefinementAttemptDiagnostics(binding,Optional.of(factual),RefinementAttemptDiagnostics.Publication.NO_CHILD,
+         RefinementAttemptDiagnostics.Phase.PIPELINE,RefinementAttemptDiagnostics.Cause.RESOURCE_LIMIT,0);
+     var bundle=RuntimeRefinementDiagnostics.capture(authority,List.of(stage),stage,session,choice.id().value(),Optional.of(diagnostic),
+         Optional.of(new RefinementLineageCodec.CandidateKey(stage.id(),stage.selected())),RefinementAttemptDiagnostics.Availability.AVAILABLE,
+         "preview-open",Optional.empty(),Optional.empty(),Optional.empty());
+     var path=directory.resolve(expected+".zip");
+     Format15BundleWriter.write(bundle,path);
+     var archive=Format15ArchiveReader.read(path);
+     var artifact=archive.artifact(RefinementLineageCodec.ARTIFACT).orElseThrow();
+     assertTrue(new String(artifact.bytes(),java.nio.charset.StandardCharsets.UTF_8).contains(expected),
+         "Production refinement archive should retain the actual native refusal");
+     var decoded=RefinementLineageCodec.read(artifact).latestAttempt().orElseThrow();
+     assertEquals(factual,decoded);
+     assertEquals(actual,decoded.attempts().get(0).samplingRefusal().orElseThrow());
+     String malformed=new String(artifact.bytes(),java.nio.charset.StandardCharsets.UTF_8)
+         .replace("\"RESERVED_SAMPLING_BYTES\":0","\"RESERVED_SAMPLING_BYTES\":1");
+     assertThrows(IllegalArgumentException.class,()->RefinementLineageCodec.read(
+         Format15Artifact.text(RefinementLineageCodec.ARTIFACT,malformed)));
+
+     var nativeRun=run.nativeRun().orElseThrow();
+     var append=org.openstreetmap.josm.plugins.wayheatmaptracer.actions.AlignWayAction.class.getDeclaredMethod(
+         "appendOriginalRunWork",StringBuilder.class,TraceRequest.class,
+         org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.ModernTracePipeline.Result.class,
+         Optional.class,Optional.class);
+     append.setAccessible(true);
+     var fallback=new StringBuilder();
+     append.invoke(null,fallback,run.request(),
+         new org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.ModernTracePipeline.Result(nativeRun.result(),List.of()),
+         Optional.empty(),nativeRun.corridorReceipt());
+     assertTrue(fallback.toString().contains("\"samplingRefusal\":{\"stage\":\"SAMPLING\",\"reason\":\""+expected+"\""));
+    }
+   }
+  }
+ }
+
+ private static RefinementRootAuthority denseSamplingRoot(RefinementRootAuthority base) {
+  var r=base.request();
+  var way=(DetachedWay)base.network().primitives().get(r.selectedWayKey());
+  var original=way.nodeKeys().stream().map(key->base.evidence().coordinateFrame()
+      .toMetric(((DetachedNode)base.network().primitives().get(key)).coordinate())).toList();
+  double configuredStep=.020;
+  var sampled=new org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.probabilistic.ProbabilisticProfileFactory()
+      .profileChainage(original,configuredStep);
+  var request=new TraceRequest(r.selectedWayKey(),r.selectedRange(),r.engine(),r.geometryMode(),r.permissions(),r.budgets(),
+      r.evidenceSnapshotId(),r.evidenceContentHash(),r.networkSnapshotId(),r.networkContentHash(),r.settingsHash(),r.parameterHash(),
+      r.samplerId(),configuredStep,sampled,r.evidenceResolution(),r.corridorInput(),r.disconnectionSource());
+  return new RefinementRootAuthority(base.network(),request,base.evidence(),base.effectiveConfig(),base.projectionCode(),base.sourceIdentity());
+ }
+
  @Test void preNativeResourceRefusalKeepsKnownZeroCallsAndUnavailableMeasurements() throws Exception {
   var authority=root();var parent=RefinementParentFixtures.parent(authority,"blue");var root=Stage.root(List.of(parent),parent.id());var session=new SessionId(UUID.randomUUID());
   var ticket=new OperationTicket(session,1,root.id(),root.selected(),TrackerMode.CORRIDOR_AWARE,AlignmentMode.PRECISE_SHAPE);

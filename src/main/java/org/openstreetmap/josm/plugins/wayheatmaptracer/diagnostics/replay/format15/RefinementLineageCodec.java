@@ -5,6 +5,8 @@ import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.*;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.CorridorResourceLimitException.Metric;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.CorridorResourceLimitException.Reason;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.*;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementAttemptDiagnostics.FailureFacts;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementAttemptDiagnostics.FailureKind;
@@ -12,6 +14,7 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.Refine
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementAttemptDiagnostics.Phase;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementAttemptDiagnostics.SourceFailure;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementModels.*;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.CorridorExecutionReceipt.SamplingRefusal;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.TraceWorkUsage;
 
 /**
@@ -395,6 +398,14 @@ public final class RefinementLineageCodec {
             a.evidenceHash().ifPresent(h->Format15Safety.requiredHash(h,"evidence hash"));
             a.parameterHash().ifPresent(h->Format15Safety.requiredHash(h,"parameter hash"));
             a.samplerId().ifPresent(RefinementLineageCodec::text);
+            if (a.samplingRefusal().isPresent() && (t.kind() != StageKind.REFINE_A
+                    || a.kind() != RefinementPipeline.AttemptKind.WHOLE && a.kind() != RefinementPipeline.AttemptKind.INTERVAL
+                    || !a.nativeCalls().equals(OptionalInt.of(1))
+                    || !a.nativeStatus().equals(Optional.of(TraceHypothesisSet.Status.RESOURCE_LIMIT))
+                    || !a.outcome().equals(Optional.of(Outcome.RESOURCE_LIMIT))
+                    || !a.actualWork().equals(Optional.of(TraceWorkUsage.none())) || !a.nativeCandidateIds().isEmpty())) {
+                throw invalid();
+            }
             var ids=new HashSet<String>(); for(var id:a.nativeCandidateIds()) {text(id); if(!ids.add(id)) throw invalid();}
             if((a.kind()==RefinementPipeline.AttemptKind.UNAVAILABLE || a.kind()==RefinementPipeline.AttemptKind.UNATTEMPTED
                     || a.kind()==RefinementPipeline.AttemptKind.FROZEN) && (a.outcome().isPresent() || a.nativeCalls().isPresent() && a.nativeCalls().getAsInt()!=0
@@ -503,14 +514,38 @@ public final class RefinementLineageCodec {
     }
     private static Map<String,Object> receiptMap(RefinementOperationReceipt r) {
         var t=r.ticket(); var attempts=new ArrayList<Object>();
-        for(var a:r.attempts()) attempts.add(map("palette",a.palette(),"mapping",a.mapping(),"kind",a.kind().name(),
-            "first",a.range().firstIndex(),"last",a.range().lastIndex(),"reason",a.reason(),"outcome",a.outcome().map(Enum::name).orElse(null),
-            "nativeCalls",a.nativeCalls().isPresent()?a.nativeCalls().getAsInt():null,"work",workMap(a.actualWork()),
-            "evidence",a.evidenceHash().orElse(null),"parameters",a.parameterHash().orElse(null),"sampler",a.samplerId().orElse(null),
-            "nativeStatus",a.nativeStatus().map(Enum::name).orElse(null),"nativeCandidates",a.nativeCandidateIds()));
+        for (var a : r.attempts()) {
+            var item = map("palette",a.palette(),"mapping",a.mapping(),"kind",a.kind().name(),
+                "first",a.range().firstIndex(),"last",a.range().lastIndex(),"reason",a.reason(),"outcome",a.outcome().map(Enum::name).orElse(null),
+                "nativeCalls",a.nativeCalls().isPresent()?a.nativeCalls().getAsInt():null,"work",workMap(a.actualWork()),
+                "evidence",a.evidenceHash().orElse(null),"parameters",a.parameterHash().orElse(null),"sampler",a.samplerId().orElse(null),
+                "nativeStatus",a.nativeStatus().map(Enum::name).orElse(null),"nativeCandidates",a.nativeCandidateIds());
+            a.samplingRefusal().ifPresent(refusal -> item.put("samplingRefusal", samplingRefusalMap(refusal)));
+            attempts.add(item);
+        }
         return map("ticket",ticketMap(t),"parentIdentity",r.parentIdentity(),"originalNetworkHash",r.originalNetworkHash(),
             "outcome",r.outcome().name(),"attempts",attempts,"work",workMap(r.actualWork()),"truncated",r.truncated());
     }
+    private static Map<String,Object> samplingRefusalMap(SamplingRefusal refusal) {
+        var facts = new LinkedHashMap<String,Long>();
+        for (var metric : Metric.values()) {
+            Long fact = refusal.facts().get(metric);
+            if (fact != null) facts.put(metric.name(), fact);
+        }
+        return map("stage", "SAMPLING", "reason", refusal.reason().name(), "facts", facts);
+    }
+
+    private static SamplingRefusal readSamplingRefusal(Object value) {
+        var bounds = fields(value, "stage", "reason", "facts");
+        if (!"SAMPLING".equals(bounds.get("stage")) || !(bounds.get("facts") instanceof Map<?,?> encoded)
+                || encoded.size() > Metric.values().length) throw invalid();
+        var facts = new EnumMap<Metric,Long>(Metric.class);
+        for (var entry : encoded.entrySet()) {
+            facts.put(enumeration(Metric.class, entry.getKey()), number(entry.getValue()));
+        }
+        return new SamplingRefusal(enumeration(Reason.class, bounds.get("reason")), facts);
+    }
+
     private static Map<String,Object> ticketMap(OperationTicket t) {
         return map("session",t.session().value().toString(),"sequence",t.sequence(),"parent",t.parent().value().toString(),"choice",t.choice().value(),
             "engine",t.engine().name(),"mode",t.mode().name(),"kind",t.kind().name(),"smoothingInput",smoothingMap(t.smoothingInput()));
@@ -529,13 +564,18 @@ public final class RefinementLineageCodec {
         var ticket=readTicket(r.get("ticket"));
         var attempts=new ArrayList<RefinementOperationReceipt.Attempt>();
         for(var item:array(r.get("attempts"),MAX_ATTEMPTS)) {
-            var a=fields(item,"palette","mapping","kind","first","last","reason","outcome","nativeCalls","work", "evidence","parameters","sampler","nativeStatus","nativeCandidates");
+            var keys = new ArrayList<>(List.of("palette","mapping","kind","first","last","reason","outcome","nativeCalls","work",
+                "evidence","parameters","sampler","nativeStatus","nativeCandidates"));
+            boolean hasRefusal = item instanceof Map<?,?> encoded && encoded.containsKey("samplingRefusal");
+            if (hasRefusal) keys.add("samplingRefusal");
+            var a=fields(item, keys.toArray(String[]::new));
+            var refusal = hasRefusal ? Optional.of(readSamplingRefusal(a.get("samplingRefusal"))) : Optional.<SamplingRefusal>empty();
             var ids=new ArrayList<String>(); for(var id:array(a.get("nativeCandidates"),32)) ids.add(string(id));
             attempts.add(new RefinementOperationReceipt.Attempt(string(a.get("palette")),string(a.get("mapping")),
                 enumeration(RefinementPipeline.AttemptKind.class,a.get("kind")),new OccurrenceRange(integer(a.get("first")),integer(a.get("last"))),
                 string(a.get("reason")),optionalEnum(Outcome.class,a.get("outcome")),a.get("nativeCalls")==null?OptionalInt.empty():OptionalInt.of(integer(a.get("nativeCalls"))),
                 work(a.get("work")),optionalString(a.get("evidence")),optionalString(a.get("parameters")),optionalString(a.get("sampler")),
-                optionalEnum(TraceHypothesisSet.Status.class,a.get("nativeStatus")),ids));
+                optionalEnum(TraceHypothesisSet.Status.class,a.get("nativeStatus")),ids,refusal));
         }
         if(!(r.get("truncated") instanceof Boolean truncated)) throw invalid();
         return Optional.of(new RefinementOperationReceipt(ticket,string(r.get("parentIdentity")),string(r.get("originalNetworkHash")),

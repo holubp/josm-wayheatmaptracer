@@ -48,6 +48,7 @@ public final class CorridorAwareTracker {
     private final Map<String,CorridorCenterlineOptimizer.PreparedOptimization> preparedOptimizations=new LinkedHashMap<>();
     private final Map<String,TrackPreparationWork> preparationWork=new LinkedHashMap<>();
     private java.util.OptionalInt correspondenceDiscoveredTracks=java.util.OptionalInt.empty();
+    private int splitMoveVisitedTracks;
     public enum GapDomainDisposition { SKIPPED_OWNED_CORRESPONDENCE_PRIORITY }
     public record TrackPreparationWork(CorridorCenterlineOptimizer.PreparedWork preparation,
         java.util.Optional<CorridorWorkingSchedule.Preparation> admission,CorridorCenterlineOptimizer.HardGeometryWork hardGeometry,
@@ -79,6 +80,12 @@ public final class CorridorAwareTracker {
     public java.util.Optional<CorridorCenterlineOptimizer.SplitMoveWork> splitMoveWork() {
         return optimizer.splitMoveAccounting() ? java.util.Optional.of(optimizer.splitMoveWork())
             : java.util.Optional.empty();
+    }
+
+    /** Number of direct Move tracks entered, including an interrupted optimization. */
+    public java.util.OptionalInt splitMoveVisitedTracks() {
+        return optimizer.splitMoveAccounting() ? java.util.OptionalInt.of(splitMoveVisitedTracks)
+            : java.util.OptionalInt.empty();
     }
 
     /** Explicit experiment injection only; normal construction retains the unfiltered optimizer. */
@@ -537,6 +544,7 @@ public final class CorridorAwareTracker {
     ) {
         executedCostPolicies.clear();
         optimizer.startSplitMoveTracking();
+        splitMoveVisitedTracks = 0;
         if(preparedCorrespondence!=null || optimizer.splitMoveAccounting()){
             preparations.clear();preparedOptimizations.clear();preparationWork.clear();correspondenceDiscoveredTracks=java.util.OptionalInt.empty();
         }
@@ -576,6 +584,7 @@ public final class CorridorAwareTracker {
                 detectorMode, List.of(), groundMetersPerRasterPixel);
         }
         for (CorridorTrack track : grouped.tracks()) {
+            if (optimizer.splitMoveAccounting()) splitMoveVisitedTracks++;
             LongitudinalCorridorTube tube = tubeBuilder.build(
                 track, corridorProfiles, sourcePixelSizePx, effectiveScaleEvidence);
             CorridorCenterlineOptimizer.OptimizationResult optimized;

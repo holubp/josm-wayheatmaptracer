@@ -3,6 +3,8 @@ package org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing;
 import java.util.*;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.*;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.*;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.CorridorResourceLimitException.Metric;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.CorridorResourceLimitException.Reason;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.diagnostics.replay.format15.FrozenReplayCodec;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.diagnostics.replay.format15.ScalarReplayFingerprint;
 
@@ -58,9 +60,42 @@ public final class CorridorExecutionReceipt {
     private final Phase phase;
     private final Optional<DetachedScalarProfileSampler.RadiusThreeWork> sampling;
     /** Typed preflight facts only. No exception message or failed allocation is retained. */
-    public record SamplingRefusal(CorridorResourceLimitException.Reason reason,
-            Map<CorridorResourceLimitException.Metric, Long> facts) {
-        public SamplingRefusal { facts = Map.copyOf(facts); }
+    public record SamplingRefusal(Reason reason, Map<Metric, Long> facts) {
+        public SamplingRefusal {
+            Objects.requireNonNull(reason);
+            facts = Map.copyOf(facts);
+            var expected = EnumSet.of(Metric.ORIGINAL_ANCHORS, Metric.RASTER_WIDTH, Metric.RASTER_HEIGHT,
+                Metric.LIMIT_COMPONENT_BYTES, Metric.RESERVED_SAMPLING_BYTES);
+            if (reason != Reason.ARITHMETIC_OVERFLOW) expected.add(Metric.REQUESTED_SAMPLING_BYTES);
+            if (reason == Reason.ATTEMPT_BYTES_CAP) {
+                expected.add(Metric.CURRENT_ATTEMPT_BYTES);
+                expected.add(Metric.LIMIT_ATTEMPT_BYTES);
+            }
+            if (!facts.keySet().equals(expected) || facts.values().stream().anyMatch(value -> value < 0)
+                    || facts.get(Metric.ORIGINAL_ANCHORS) < 2 || facts.get(Metric.ORIGINAL_ANCHORS) > Integer.MAX_VALUE
+                    || facts.get(Metric.RASTER_WIDTH) < 1 || facts.get(Metric.RASTER_WIDTH) > Integer.MAX_VALUE
+                    || facts.get(Metric.RASTER_HEIGHT) < 1 || facts.get(Metric.RASTER_HEIGHT) > Integer.MAX_VALUE
+                    || facts.get(Metric.RESERVED_SAMPLING_BYTES) != 0) {
+                throw new IllegalArgumentException("Inconsistent sampler refusal facts");
+            }
+            long component = facts.get(Metric.LIMIT_COMPONENT_BYTES);
+            long requested = facts.getOrDefault(Metric.REQUESTED_SAMPLING_BYTES, 0L);
+            if (component <= 0 || component > DetachedScalarProfileSampler.MAX_ESTIMATED_BYTES) {
+                throw new IllegalArgumentException("Invalid sampling component cap");
+            }
+            boolean consistent = switch (reason) {
+                case ARITHMETIC_OVERFLOW -> true;
+                case COMPONENT_BYTES_CAP -> requested > component;
+                case ATTEMPT_BYTES_CAP -> {
+                    long limit = facts.get(Metric.LIMIT_ATTEMPT_BYTES);
+                    long current = facts.get(Metric.CURRENT_ATTEMPT_BYTES);
+                    yield limit > 0 && limit <= AttemptMemoryLedger.MAX_BYTES && current <= limit
+                        && requested <= component && requested > limit - current;
+                }
+                default -> false;
+            };
+            if (!consistent) throw new IllegalArgumentException("Sampling refusal does not match its limit");
+        }
     }
     private final Optional<SamplingRefusal> samplingRefusal;
     private final OptionalInt discoveredTracks;
@@ -160,6 +195,9 @@ public final class CorridorExecutionReceipt {
             provenance.put(hypothesis.id(),new CandidateProvenance(hypothesis.id(),candidate.id(),map,candidate.cleanupEvidence().status()));
         }
         var input=request.corridorInput().orElseThrow();
+        // Direct Move retains aggregate counters only. A positive entered count and an empty row
+        // map explicitly mark the omitted per-track diagnostics rather than asserting zero visits.
+        int visitedTracks = tracker == null ? 0 : tracker.splitMoveVisitedTracks().orElse(visited[0]);
         var policies=tracker!=null&&input.directPositionCostPolicy()?tracker.executedCostPolicies():Map.<String,CorridorCenterlineOptimizer.OriginalCostPolicy>of();
         var available=!policies.isEmpty();
         return new CorridorExecutionReceipt(FrozenReplayCodec.canonicalRequestHash(request),evidence.canonicalHash(),network.canonicalHash(),
@@ -167,7 +205,7 @@ public final class CorridorExecutionReceipt {
             certificate==null?Optional.empty():Optional.of(certificate.identity()),network.snapshotId(),request.settingsHash(),
             certificate==null?OptionalInt.empty():OptionalInt.of(certificate.occurrences().size()),
             certificate==null?OptionalInt.empty():OptionalInt.of((int)certificate.occurrences().stream().filter(CorridorSourceProtection.Occurrence::fixedCoordinate).count()),phase,sampling,samplingRefusal,
-            tracker==null?OptionalInt.empty():tracker.correspondenceDiscoveredTracks(),work,visited[0],provenance,totals(tracker),input.executionPolicy(),
+            tracker==null?OptionalInt.empty():tracker.correspondenceDiscoveredTracks(),work,visitedTracks,provenance,totals(tracker),input.executionPolicy(),
             available?Optional.of(policies):Optional.empty(),available?OptionalLong.of(tracker.executedCostPolicyMetadataBytes()):OptionalLong.empty());
     }
 }

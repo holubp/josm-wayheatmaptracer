@@ -1512,6 +1512,50 @@ class V022LiveBPreviewServiceTest {
     }
 
     @Test
+    void aLongOrdinaryVisibleMovePassesTheOldPairAdmissionFailure() throws Exception {
+        var fixture = fixture();
+        int width = 9360, height = 144;
+        var pixels = new int[width * height];
+        for (int y = 0; y < height; y++) {
+            double distance = ((y - 65.5) / 6) / .8;
+            int gray = (int)Math.round(255 * (.02 + .8 * Math.exp(-.5 * distance * distance)));
+            java.util.Arrays.fill(pixels, y * width, (y + 1) * width, 0xff000000 | gray << 16 | gray << 8 | gray);
+        }
+        var raster = new LiveBPreviewService.VisibleRaster(width, height, pixels, -780, -12, 780, 12,
+            1, 1, OptionalDouble.of(1), "long-public-visible-move", "EPSG:3857");
+        var base = withVisibleCrossSection(config(TrackerMode.CORRIDOR_AWARE), 3, 1);
+        var move = new AlignmentConfig(base.heatmap().withAlignmentMode(AlignmentMode.MOVE_EXISTING_NODES),
+            base.cleanup());
+        var historical = new LiveBPreviewService();
+        var current = LiveBPreviewService.current();
+        var captured = new LiveBPreviewService.Captured[2];
+        SwingUtilities.invokeAndWait(() -> {
+            var endpoints = fixture.selection().segmentNodes();
+            endpoints.get(0).setCoor(new LatLon(0, longitude(-700)));
+            endpoints.get(1).setCoor(new LatLon(0, longitude(700)));
+            endpoints.forEach(node -> node.setModified(false));
+            captured[0] = historical.capture(fixture.dataSet(), fixture.selection(), raster, move);
+            captured[1] = current.capture(fixture.dataSet(), fixture.selection(), raster, move);
+        });
+        assertEquals(captured[0].network(), captured[1].network());
+        assertEquals(captured[0].sourceMetric(), captured[1].sourceMetric());
+        var before = state(fixture.dataSet());
+        var old = historical.compute(captured[0], CancellationProbe.NONE);
+        var attempted = current.compute(captured[1], CancellationProbe.NONE);
+        assertEquals(old.request().profileChainage(), attempted.request().profileChainage());
+        assertTrue(attempted.request().profileChainage().cumulativeGroundMeters().size() > 866);
+        assertEquals(org.openstreetmap.josm.plugins.wayheatmaptracer.model.TraceHypothesisSet.Status.RESOURCE_LIMIT,
+            old.pipeline().inference().status());
+        assertFalse(attempted.pipeline().inference().hypotheses().isEmpty(), attempted.pipeline().inference().explanation());
+        assertFalse(attempted.pipeline().routes().isEmpty());
+        var receipt = attempted.corridorReceipt().orElseThrow();
+        assertTrue(receipt.totals().pairVisits() < receipt.totals().attemptedTransitions());
+        assertTrue(receipt.totals().pairVisits() <= TraceBudgets.defaults().maximumPairVisits());
+        assertTrue(receipt.totals().attemptedTransitions() <= TraceBudgets.defaults().maximumTransitions());
+        assertEquals(before, state(fixture.dataSet()));
+    }
+
+    @Test
     void currentAUsesVersionedWorkPoliciesAndFrozenServiceRetainsItsIdentities() throws Exception {
         var fixture = fixture();
         var historical = new LiveBPreviewService();
@@ -2822,6 +2866,10 @@ class V022LiveBPreviewServiceTest {
     }
 
     private static AlignmentConfig withVisibleHalfWidth(AlignmentConfig config, int halfWidthPixels) {
+        return withVisibleCrossSection(config, halfWidthPixels, config.heatmap().crossSectionStepPx());
+    }
+
+    private static AlignmentConfig withVisibleCrossSection(AlignmentConfig config, int halfWidthPixels, int stepPixels) {
         ManagedHeatmapConfig value = config.heatmap();
         return new AlignmentConfig(new ManagedHeatmapConfig(value.keyPairId(), value.policy(),
                 value.signature(), value.sessionToken(), value.activity(), value.color(),
@@ -2830,7 +2878,7 @@ class V022LiveBPreviewServiceTest {
                 value.aggregateAllColorSchemes(), value.showAggregateIntensityLayer(),
                 value.candidateRatingEnabled(), value.parallelWayAwareness(),
                 value.allowUndownloadedAlignment(), value.adjustJunctionNodes(), value.simplifyEnabled(),
-                halfWidthPixels, value.crossSectionStepPx(), value.simplifyTolerancePx(),
+                halfWidthPixels, stepPixels, value.simplifyTolerancePx(),
                 value.inferenceMode(), value.inferenceZoom(), value.validationZoom(),
                 value.searchHalfWidthMeters(), value.sampleStepMeters(),
                 value.intensitySamplingMode(), value.cacheBuster()), config.cleanup());

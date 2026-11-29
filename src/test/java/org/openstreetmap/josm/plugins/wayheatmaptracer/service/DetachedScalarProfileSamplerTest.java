@@ -113,6 +113,30 @@ class DetachedScalarProfileSamplerTest {
     }
 
     @Test
+    void currentNormalizedSamplingOverflowHasTypedFactsAndNoInventedByteEstimate() {
+        var fixture = secantFixture(4, true);
+        var base = fixture.evidence();
+        var transform = RasterMetricTransform.metricGrid(new MetricPoint(0, 0), .5, 0, 0, .5);
+        var source = base.fields().get(FIELD_NAME);
+        var scaled = snapshot(120, 120, base.coordinateFrame(), transform,
+            EvidenceResolution.nativeSource(1, .5), rasterRectangle(transform, 15, 15, 105, 105),
+            source.copiedValues(), source.copiedValidity(), source.copiedInterpolationValidity());
+        var anchors = fixture.anchors().stream().map(anchor ->
+            detachedAt(base.coordinateFrame(), transform, anchor.rasterPoint(),
+                anchor.cumulativeGroundDistanceMeters() / 2)).toList();
+        var sampler = new DetachedScalarProfileSampler();
+        for (double[] physical : List.of(new double[] {Double.MAX_VALUE, 1}, new double[] {8, Double.MAX_VALUE})) {
+            var failure = assertThrows(CorridorResourceLimitException.class, () -> sampler.sampleRetainedRadiusThree(
+                scaled, FIELD_NAME, anchors, physical[0], physical[1], CancellationProbe.NONE, 0, null));
+            assertEquals(CorridorResourceLimitException.Stage.SAMPLING, failure.stage());
+            assertEquals(CorridorResourceLimitException.Reason.ARITHMETIC_OVERFLOW, failure.reason());
+            assertEquals(4L, failure.metrics().get(CorridorResourceLimitException.Metric.ORIGINAL_ANCHORS));
+            assertEquals(0L, failure.metrics().get(CorridorResourceLimitException.Metric.RESERVED_SAMPLING_BYTES));
+            assertFalse(failure.metrics().containsKey(CorridorResourceLimitException.Metric.REQUESTED_SAMPLING_BYTES));
+        }
+    }
+
+    @Test
     void retainedSamplingCancellationDuringAnOriginalRowStopsWithoutAReceipt() {
         var fixture = secantFixture(9, true);
         var reached = new AtomicInteger();

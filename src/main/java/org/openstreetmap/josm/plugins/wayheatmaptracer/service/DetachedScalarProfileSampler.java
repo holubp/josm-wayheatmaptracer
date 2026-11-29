@@ -17,7 +17,7 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.Cancellat
 
 /** Bounded detached scalar-to-profile input prerequisite for corridor-aware Engine A. */
 public final class DetachedScalarProfileSampler {
-    static final long MAX_ESTIMATED_BYTES = 128L * 1024L * 1024L;
+    public static final long MAX_ESTIMATED_BYTES = 128L * 1024L * 1024L;
     private static final double FRAME_TOLERANCE = 1.0e-9;
     private static final long BYTES_PER_PROFILE_SAMPLE = 256L;
     private static final long BYTES_PER_PROFILE = 1_024L;
@@ -170,18 +170,21 @@ public final class DetachedScalarProfileSampler {
             cancellation, sourceOriginGroundMeters);
         cancellation.checkpoint();
         var source = evidence.fields().get(fieldName);
-        double pitch = evidence.resolution().outputRasterPitchMeters();
-        double sourcePitch = maximumSourcePitch(evidence, anchors, sourceOriginGroundMeters) / pitch;
-        if (!Double.isFinite(sourcePitch) || sourcePitch <= 0 || sourcePitch > Integer.MAX_VALUE / 4.0)
-            throw new IllegalArgumentException("Source pitch cannot be represented on the output raster");
-        double width = searchHalfWidthMeters / pitch, step = lateralStepMeters / pitch;
-        int reduction = Math.max(4, (int) Math.ceil(4 * sourcePitch));
         var facts = new EnumMap<Metric, Long>(Metric.class);
         facts.put(Metric.ORIGINAL_ANCHORS, (long) anchors.size());
         facts.put(Metric.RASTER_WIDTH, (long) source.width());
         facts.put(Metric.RASTER_HEIGHT, (long) source.height());
         facts.put(Metric.LIMIT_COMPONENT_BYTES, maximumEstimatedBytes);
         facts.put(Metric.RESERVED_SAMPLING_BYTES, 0L);
+        double pitch = evidence.resolution().outputRasterPitchMeters();
+        double sourcePitch = maximumSourcePitch(evidence, anchors, sourceOriginGroundMeters) / pitch;
+        double width = searchHalfWidthMeters / pitch;
+        double step = lateralStepMeters / pitch;
+        if (!Double.isFinite(sourcePitch) || sourcePitch <= 0 || sourcePitch > Integer.MAX_VALUE / 4.0
+                || !Double.isFinite(width) || width <= 0 || !Double.isFinite(step) || step <= 0) {
+            throw samplingLimit(Reason.ARITHMETIC_OVERFLOW, facts);
+        }
+        int reduction = Math.max(4, (int) Math.ceil(4 * sourcePitch));
         long estimate;
         try {
             long profiles = estimatedMaterializationBytes(source.width(), source.height(), reduction,

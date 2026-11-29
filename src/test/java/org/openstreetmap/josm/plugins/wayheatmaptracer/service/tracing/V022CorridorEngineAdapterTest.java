@@ -68,6 +68,9 @@ class V022CorridorEngineAdapterTest {
         assertEquals(TraceHypothesisSet.Status.AMBIGUOUS, run.result().status(), run.result().explanation());
         assertEquals(4, run.result().hypotheses().size());
         assertEquals(4, run.usage().rawAlternatives());
+        var receipt = run.corridorReceipt().orElseThrow();
+        assertEquals(4, receipt.visitedTracks());
+        assertTrue(receipt.trackDiagnosticsTruncated());
         assertTrue(run.usage().pairVisits() > 0 && run.usage().pairVisits() < run.usage().transitions());
         assertTrue(run.usage().pairVisits() <= TraceBudgets.defaults().maximumPairVisits());
         assertTrue(run.usage().transitions() <= TraceBudgets.defaults().maximumTransitions());
@@ -138,6 +141,10 @@ class V022CorridorEngineAdapterTest {
             assertTrue(refused.result().explanation().contains("DECLARED_TRANSITIONS=37485_count"), refused.result().explanation());
             assertEquals(0, refused.usage().pairVisits());
             assertEquals(0, refused.usage().transitions());
+            var receipt = refused.corridorReceipt().orElseThrow();
+            assertEquals(1, receipt.discoveredTracks().orElseThrow());
+            assertEquals(0, receipt.visitedTracks());
+            assertFalse(receipt.trackDiagnosticsTruncated());
         }
     }
 
@@ -177,6 +184,8 @@ class V022CorridorEngineAdapterTest {
         assertTrue(partial.usage().transitions() > 0 && partial.usage().transitions() < full.usage().transitions());
         var receipt = partial.corridorReceipt().orElseThrow();
         assertEquals(CorridorExecutionReceipt.Phase.TRACKING, receipt.phase());
+        assertEquals(1, receipt.visitedTracks());
+        assertTrue(receipt.trackDiagnosticsTruncated());
         receipt.requireBinding(fixture.request(), fixture.evidence(), fixture.network(), partial.result());
         assertEquals(receipt.totals().attemptedTransitions(), partial.usage().transitions());
     }
