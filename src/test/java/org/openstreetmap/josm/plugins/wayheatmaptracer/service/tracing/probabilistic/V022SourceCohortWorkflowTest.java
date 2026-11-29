@@ -122,6 +122,40 @@ class V022SourceCohortWorkflowTest {
         assertEquals(0L, ledger.currentBytes());
     }
 
+    @Test void preSolverRefusalSurvivesTheEngineBoundaryWithoutInventingAWorkReceipt() {
+        var ledger = AttemptMemoryLedger.production();
+        try (var owner = ledger.rootOwner()) {
+            var fixture = balancedSource(owner);
+            var interval = new ProbabilisticProfileFactory.RasterIntervalEvidence(null, null, null, null);
+            interval.accept(7_999_999L);
+            CancellationProbe stopAtPreparation = () -> {
+                interval.accept(2);
+                return false;
+            };
+            var result = ProbabilisticTraceEngine.current("scalar").traceWithUsage(
+                fixture.request(), fixture.evidence(), fixture.network(), stopAtPreparation, owner);
+            try (var output = result.owner()) {
+                var run = result.value();
+                assertEquals(TraceHypothesisSet.Status.RESOURCE_LIMIT, run.result().status());
+                assertEquals(0L, run.usage().transitions());
+                assertTrue(run.result().workAccounting().isEmpty());
+                var refusal = run.result().preparationRefusal().orElseThrow();
+                assertEquals(ProbabilisticPreparationRefusal.Phase.PROFILE_SAMPLING, refusal.phase());
+                assertEquals(ProbabilisticPreparationRefusal.Resource.BRIDGE_FEATURES, refusal.debit().resource());
+                assertEquals(7_999_999L, refusal.debit().acceptedUnits());
+                assertEquals(2L, refusal.debit().requestedUnits());
+            }
+            CancellationProbe unknownLimit = () -> { throw new LongitudinalModeReliability.ResourceLimitException(); };
+            var generic = ProbabilisticTraceEngine.current("scalar").traceWithUsage(
+                fixture.request(), fixture.evidence(), fixture.network(), unknownLimit, owner);
+            try (var output = generic.owner()) {
+                assertEquals(TraceHypothesisSet.Status.RESOURCE_LIMIT, generic.value().result().status());
+                assertTrue(generic.value().result().preparationRefusal().isEmpty());
+            }
+        }
+        assertEquals(0L, ledger.currentBytes());
+    }
+
     private record BalancedSource(TraceRequest request, EvidenceSnapshot evidence, NetworkSnapshot network) { }
 
     private static BalancedSource balancedSource(AttemptMemoryLedger.Owner owner) {

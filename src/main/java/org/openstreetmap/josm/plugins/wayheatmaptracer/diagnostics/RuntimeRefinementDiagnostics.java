@@ -17,6 +17,82 @@ public final class RuntimeRefinementDiagnostics {
         return "geometry/stage-"+stageIndex+"-choice-"+choiceIndex+".csv";
     }
 
+    private static Format15Artifact candidateQuality(List<Stage> history,RefinementLineageCodec.CandidateKey current,
+            Map<RefinementLineageCodec.CandidateKey,Format15Artifact> geometry,
+            Optional<RefinementLineageCodec.CandidateKey> reviewed,Optional<Applied> applied,Format15Artifact appliedGeometry) {
+        var candidates=jakarta.json.Json.createArrayBuilder();
+        int findingAllowance=1024;
+        for(var stage:history)for(var candidate:stage.candidates()) {
+            var key=new RefinementLineageCodec.CandidateKey(stage.id(),candidate.id());
+            var points=geometry.get(key);
+            var role=switch(stage.kind()) {
+                case ROOT_LEGACY->"ORIGINAL_LEGACY_PREVIEW";
+                case ROOT_NATIVE->"ORIGINAL_NATIVE_PREVIEW";
+                default->"FINAL_REFINEMENT_PREVIEW";
+            };
+            var row=jakarta.json.Json.createObjectBuilder().add("stage",stage.id().value().toString())
+                .add("choice",candidate.id().value()).add("nativeId",candidate.nativeCandidateId()).add("role",role)
+                .add("current",key.equals(current)).add("reviewed",reviewed.filter(key::equals).isPresent())
+                .add("geometryArtifact",points.name()).add("geometrySha256",points.sha256());
+            if(appliedGeometry!=null&&applied.filter(value->key.equals(value.selection())).isPresent()) {
+                row.add("appliedGeometry",jakarta.json.Json.createObjectBuilder().add("role","OBSERVED_APPLIED_FULL_SELECTED_WAY")
+                    .add("artifact",appliedGeometry.name()).add("sha256",appliedGeometry.sha256()));
+            }else row.addNull("appliedGeometry");
+            var nativeReview=candidate.payload().nativeReview().orElse(null);
+            if(nativeReview!=null&&nativeReview.quality()!=null) {
+                var measured=nativeReview.quality();
+                var findings=jakarta.json.Json.createArrayBuilder();
+                int count=Math.min(findingAllowance,Math.min(128,measured.findings().size()));
+                findingAllowance-=count;
+                for(int i=0;i<count;i++) {
+                    var finding=measured.findings().get(i);
+                    var entry=jakarta.json.Json.createObjectBuilder().add("code",finding.code().name())
+                        .add("severity",finding.severity().name()).add("firstVertex",finding.firstVertex())
+                        .add("lastVertex",finding.lastVertex());
+                    finite(entry,"amplitudeMeters",finding.amplitudeMeters());
+                    findings.add(entry);
+                }
+                var values=jakarta.json.Json.createObjectBuilder().add("scope","FINAL_GEOMETRY_EVALUATOR")
+                    .add("disposition",measured.disposition().name()).add("findingCount",measured.findings().size())
+                    .add("findingsTruncated",measured.findings().size()!=count).add("findings",findings);
+                finite(values,"totalLengthMeters",measured.totalLengthMeters());
+                finite(values,"directlySupportedLengthMeters",measured.directlySupportedLengthMeters());
+                finite(values,"worstUnsupportedSpanMeters",measured.worstUnsupportedSpanMeters());
+                finite(values,"meanImageCenterCost",measured.meanImageCenterCost());
+                finite(values,"bendPreservingRoughnessRadians",measured.bendPreservingRoughness());
+                row.add("quality",values);
+            }else if(stage.kind()==StageKind.ROOT_LEGACY) {
+                var legacy=candidate.result().candidates().stream().filter(value->value.id().equals(candidate.nativeCandidateId()))
+                    .findFirst().orElse(null);
+                if(legacy==null)row.addNull("quality");else row.add("quality",legacyQuality(legacy));
+            }else row.addNull("quality");
+            candidates.add(row);
+        }
+        return Format15Artifact.text("refinement-candidate-quality.json",
+            jakarta.json.Json.createObjectBuilder().add("schema",1).add("candidates",candidates).build()+"\n");
+    }
+
+    /** Uses the Legacy candidate's existing assessment contract, without recomputing geometric quality. */
+    public static jakarta.json.JsonObjectBuilder legacyQuality(CenterlineCandidate candidate) {
+        var assessment=org.openstreetmap.josm.plugins.wayheatmaptracer.service.AlignmentService.assessCandidate(candidate);
+        var evidence=candidate.evidence();
+        var reasons=jakarta.json.Json.createArrayBuilder();
+        assessment.reasons().forEach(reason->reasons.add(reason.name()));
+        var quality=jakarta.json.Json.createObjectBuilder().add("scope","LEGACY_CANDIDATE_ASSESSMENT")
+            .add("disposition",assessment.disposition().name()).add("reasons",reasons).add("modernFinalGeometryEvaluation","UNAVAILABLE");
+        if(evidence!=null) {
+            quality.add("totalProfiles",evidence.totalProfiles()).add("supportedProfiles",evidence.supportedProfiles())
+                .add("longestEmptyRunProfiles",evidence.maxConsecutiveEmptyProfiles());
+            finite(quality,"signalToNoiseRatio",evidence.signalToNoise());
+            finite(quality,"ambiguity",evidence.ambiguity());
+        }
+        return quality;
+    }
+
+    private static void finite(jakarta.json.JsonObjectBuilder parent,String key,double value) {
+        if(Double.isFinite(value))parent.add(key,value);else parent.addNull(key);
+    }
+
     public static Format15Bundle capture(RefinementRootAuthority authority,List<Stage> history,Stage current,SessionId session,
             String initialChoice,Optional<RefinementAttemptDiagnostics> latest,Optional<RefinementLineageCodec.CandidateKey> operationResult,
             RefinementAttemptDiagnostics.Availability availability,String state,Optional<RefinementLineageCodec.CandidateKey> reviewed,
@@ -80,6 +156,8 @@ public final class RuntimeRefinementDiagnostics {
         boolean nativeRoot=originalRoot.kind()==StageKind.ROOT_NATIVE;
         rootContext.ifPresent(a->{if(!a.name().equals(nativeRoot?"native-root-diagnostics.zip":"legacy-root-diagnostics.zip"))throw new IllegalArgumentException("Original root context identity differs");artifacts.put(a.name(),a);});
         var currentGeometry=geometry.get(currentKey);
+        var quality=candidateQuality(history,currentKey,geometry,reviewed,applied,artifacts.get("applied-geographic.csv"));
+        artifacts.put(quality.name(),quality);
         String status="{\"state\":"+quote(state)+",\"mode\":"+quote(authority.request().geometryMode().name())
             +",\"rootEngine\":"+quote(originalRoot.engine().name())+",\"rootKind\":"+quote(originalRoot.kind().name())
             +",\"initialRootChoice\":"+quote(initialChoice)+",\"initialRootChoiceScope\":\"initial-admitted-root\""

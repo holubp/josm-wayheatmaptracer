@@ -79,6 +79,13 @@ class RuntimeRefinementDiagnosticsTest {
   assertEquals(purple.id(),doc.binding().currentChoice());assertEquals(2,doc.stages().get(0).candidates().size());
   assertNotEquals(doc.originalOsm().geometry().sha256(),doc.stages().get(0).candidates().get(1).geometry().sha256());
   assertTrue(new String(restored.artifact("review-state.json").bytes(),java.nio.charset.StandardCharsets.UTF_8).contains("blue-native"));
+  var quality=jakarta.json.Json.createReader(new java.io.ByteArrayInputStream(restored.artifact("refinement-candidate-quality.json").bytes())).readObject();
+  var row=quality.getJsonArray("candidates").getJsonObject(1);
+  assertEquals(purple.id().value(),row.getString("choice"));
+  assertEquals("ORIGINAL_LEGACY_PREVIEW",row.getString("role"));
+  assertTrue(row.getBoolean("current"));
+  assertEquals(restored.artifact("geometry/stage-0-choice-1.csv").sha256(),row.getString("geometrySha256"));
+  assertEquals("LEGACY_CANDIDATE_ASSESSMENT",row.getJsonObject("quality").getString("scope"));
   assertFalse(restored.artifactNames().stream().anyMatch(n->n.contains("frozen-input")));
   DiagnosticsRegistry.setLastBundle(null);assertEquals(0,memory.totalBytes());
  }
@@ -133,6 +140,44 @@ class RuntimeRefinementDiagnosticsTest {
   var authority=new RefinementRootAuthority(original.network(),original.request(),original.evidence(),new AlignmentConfig(changed,original.effectiveConfig().cleanup()),original.projectionCode(),original.sourceIdentity());
   assertThrows(IllegalArgumentException.class,()->RuntimeRefinementDiagnostics.frozenSettings(authority),"Unsafe export text stays refused");
   var hash=assertDoesNotThrow(()->RuntimeRefinementDiagnostics.frozenSettingsIdentity(authority),"Optional export admission cannot block native workflow binding");assertTrue(hash.matches("[a-f0-9]{64}"));
+ }
+
+ @Test void bPreparationDebitSurvivesLineageAndKeepsAnOlderAttemptReadable() throws Exception {
+  var authority=root();var candidate=RefinementParentFixtures.parent(authority,"blue");
+  var stage=Stage.root(List.of(candidate),candidate.id());var session=new SessionId(UUID.randomUUID());
+  var ticket=new OperationTicket(session,1,stage.id(),stage.selected(),TrackerMode.PROBABILISTIC,AlignmentMode.PRECISE_SHAPE);
+  var parent=new ParentReferenceBinder().bind(authority,stage.id(),candidate);
+  var debit=new ProbabilisticPreparationRefusal(ProbabilisticPreparationRefusal.Phase.PROFILE_SAMPLING,
+      new ProbabilisticPreparationRefusal.Debit(ProbabilisticPreparationRefusal.Resource.BRIDGE_FEATURES,
+          ProbabilisticPreparationRefusal.RequestKind.DEBIT,7_999_999,2,8_000_000),
+      Optional.of(new ProbabilisticPreparationRefusal.RasterWork(91_578,7_999_999)));
+  var usage=org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.TraceWorkUsage.none();
+  var attempt=new RefinementOperationReceipt.Attempt("blue","blue",RefinementPipeline.AttemptKind.INTERVAL,
+     authority.request().selectedRange(),"native-result",Optional.of(Outcome.RESOURCE_LIMIT),OptionalInt.of(1),
+     Optional.of(usage),Optional.of("a".repeat(64)),Optional.of("b".repeat(64)),Optional.of("unit-sampler"),
+     Optional.of(TraceHypothesisSet.Status.RESOURCE_LIMIT),List.of(),Optional.empty(),Optional.of(debit));
+  var operation=new RefinementOperationReceipt(ticket,parent.canonicalIdentity(),authority.network().canonicalHash(),
+      Outcome.RESOURCE_LIMIT,List.of(attempt),Optional.of(usage),false);
+  var binding=new RefinementAttemptDiagnostics.Binding(ticket,stage.id(),authority.sourceIdentity(),authority.network().canonicalHash(),
+      RuntimeRefinementDiagnostics.frozenSettingsIdentity(authority),authority.frozenGeometryIdentity(),operation.parentIdentity());
+  var diagnostic=new RefinementAttemptDiagnostics(binding,Optional.of(operation),RefinementAttemptDiagnostics.Publication.NO_CHILD,
+      RefinementAttemptDiagnostics.Phase.PIPELINE,RefinementAttemptDiagnostics.Cause.RESOURCE_LIMIT,0);
+  var bundle=RuntimeRefinementDiagnostics.capture(authority,List.of(stage),stage,session,candidate.id().value(),Optional.of(diagnostic),
+      Optional.of(new RefinementLineageCodec.CandidateKey(stage.id(),stage.selected())),RefinementAttemptDiagnostics.Availability.AVAILABLE,
+      "preview-open",Optional.empty(),Optional.empty(),Optional.empty());
+  var path=directory.resolve("b-preparation.zip");Format15BundleWriter.write(bundle,path);
+  var artifact=Format15ArchiveReader.read(path).artifact(RefinementLineageCodec.ARTIFACT).orElseThrow();
+  var decoded=RefinementLineageCodec.read(artifact).latestAttempt().orElseThrow().attempts().get(0);
+  assertEquals(debit,decoded.bPreparationRefusal().orElseThrow());
+  assertEquals(OptionalInt.of(1),decoded.nativeCalls());
+  var object=jakarta.json.Json.createReader(new java.io.ByteArrayInputStream(artifact.bytes())).readObject();
+  var attempts=object.getJsonObject("latestAttempt").getJsonArray("attempts");
+  var previousAttempt=jakarta.json.Json.createObjectBuilder(attempts.getJsonObject(0)).remove("bPreparationRefusal");
+  var oldOperation=jakarta.json.Json.createObjectBuilder(object.getJsonObject("latestAttempt"))
+      .add("attempts",jakarta.json.Json.createArrayBuilder().add(previousAttempt));
+  var old=jakarta.json.Json.createObjectBuilder(object).add("latestAttempt",oldOperation).build();
+  assertTrue(RefinementLineageCodec.read(Format15Artifact.text(RefinementLineageCodec.ARTIFACT,old.toString()))
+      .latestAttempt().orElseThrow().attempts().get(0).bPreparationRefusal().isEmpty());
  }
 
  @Test void actualRefineASamplingRefusalsSurviveTheProductionArchive() throws Exception {

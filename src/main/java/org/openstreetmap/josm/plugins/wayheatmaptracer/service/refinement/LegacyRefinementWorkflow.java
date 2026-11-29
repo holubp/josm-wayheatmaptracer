@@ -134,7 +134,9 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
     private AttemptProgress activeProgress;
     private enum ExportUnavailable { NONE, BUDGET, BINDING, ENCODING }
     private ExportUnavailable exportUnavailable=ExportUnavailable.NONE;
+    private static final long NESTED_CONTEXT_BYTES=2L*1024*1024;
     private String legacyContextAvailability="unavailable-not-retained";
+    private Long nestedContextEncodedBytes;
     private boolean preparingExport,diagnosticSealed;
     record BootstrapConsumerFrame(String className,String methodName,int line) { }
     record BootstrapFailureTrace(List<BootstrapConsumerFrame> consumers,boolean unavailable,boolean truncated) { }
@@ -212,6 +214,26 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
         latestAction.parent(actionChoice(stage,candidate));
     }
 
+    private void requireActionSourceCurrent(Runnable guard) {
+        try {
+            guard.run();
+        } catch(IllegalStateException stale) {
+            if(latestAction!=null)latestAction.sourceExpired();
+            throw stale;
+        }
+    }
+
+    private RefinementActionDiagnostics.WorkerObservation actionWorkerObservation() {
+        var entry=activeEntry;
+        boolean entered=entry!=null&&entry.entered();
+        boolean returned=entry!=null&&entry.workerReturned();
+        var progress=activeProgress;
+        return new RefinementActionDiagnostics.WorkerObservation(returned&&progress!=null?progress.phase.name():null,
+            entered,returned,returned&&progress!=null
+                ?entered?progress.nativeWork.map(RefinementAttemptDiagnostics.NativeWork::nativeCalls).orElse(OptionalInt.empty()):OptionalInt.of(0)
+                :OptionalInt.empty());
+    }
+
     private void failEarlyAction(RuntimeException failure) {
         if(latestAction==null||closed||!ownsPublication()||!DiagnosticsRegistry.ownsRefinement(diagnosticOwner))return;
         latestAction.earlyFailure(failure,review.invalidated()||originalSourceStale,cancellation!=null&&cancellation.isCancelled());
@@ -221,6 +243,7 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
     private void addActionArtifact(Map<String,Format15Artifact> artifacts,boolean terminal) {
         if(latestAction==null)return;
         Format15Artifact geometry=null;
+        CenterlineCandidate legacyParent=null;
         var parent=latestAction.parent();
         if(session!=null&&parent!=null&&parent.stage()!=null&&parent.choice()!=null) {
             var history=session.history();
@@ -229,15 +252,30 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
                 if(!item.id().equals(parent.stage()))continue;
                 for(int choice=0;choice<item.candidates().size();choice++) {
                     if(item.candidates().get(choice).id().value().equals(parent.choice())) {
+                        var candidate=item.candidates().get(choice);
                         geometry=artifacts.get(RuntimeRefinementDiagnostics.geometryName(stage,choice));
+                        if(item.kind()==StageKind.ROOT_LEGACY&&review instanceof LegacyReviewOwner legacy) {
+                            legacyParent=legacy.choices().stream().filter(original->original.id().equals(candidate.id().value())
+                                &&original.candidate().id().equals(candidate.nativeCandidateId()))
+                                .map(LegacyReviewOwner.Choice::candidate).findFirst().orElse(null);
+                        }
                         break;
                     }
                 }
                 break;
             }
         }
-        var action=latestAction.artifact(terminal&&busy,activeEntry!=null&&activeEntry.entered(),geometry);
+        var action=latestAction.artifact(terminal&&busy,actionWorkerObservation(),geometry);
         artifacts.put(action.name(),action);
+        if(review instanceof LegacyReviewOwner legacy) {
+            if(parent==null&&latestAction.displayed()!=null&&latestAction.displayed().stage()==null
+                    &&latestAction.displayed().choice()!=null) {
+                legacyParent=legacy.choices().stream().filter(choice->choice.id().equals(latestAction.displayed().choice()))
+                    .map(LegacyReviewOwner.Choice::candidate).findFirst().orElse(null);
+            }
+            RefinementVisualDiagnostics.add(artifacts,legacy,legacyParent,geometry,legacyContextAvailability,
+                nestedContextEncodedBytes,NESTED_CONTEXT_BYTES);
+        }
     }
 
     private BootstrapDiagnostic bootstrapDiagnostic;
@@ -263,7 +301,8 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
         computationEvidence="bootstrap; failed="+facts.kind().name()+"; phase=PREPARATION";
         if(!facts.firstPluginFrame().isEmpty())computationEvidence+="; boundary="+facts.firstPluginFrame();
         if(bootstrapDiagnostic==null)return;
-        String cause=cancellation!=null&&cancellation.isCancelled()?"CANCELLED":review.invalidated()?"STALE":
+        String cause=latestAction!=null&&"STALE".equals(latestAction.cause())?"STALE":
+            cancellation!=null&&cancellation.isCancelled()?"CANCELLED":review.invalidated()?"STALE":
             failure instanceof java.util.concurrent.RejectedExecutionException?"EXECUTOR_REJECTED":
             facts.resourceLimited()?"RESOURCE_LIMIT":"FAILED";
         var visits=workerReturned&&failedWork!=null?OptionalLong.of(failedWork.visits()):OptionalLong.empty();
@@ -285,7 +324,8 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
         var context=initialVisibleWork;
         var maximum=attempt.maximumVisits().isPresent()?attempt.maximumVisits():context==null?OptionalLong.empty():OptionalLong.of(context.maximumVisits());
         if(bootstrapDiagnosticMemory==null)throw new ExportBudgetRefused();
-        var original=review.originalResult().sourcePolyline();if(original.size()>2048)throw new ExportBudgetRefused();
+        var original=review.originalResult().sourcePolyline();if(original.size()>2048)
+            throw new ExportBudgetRefused("GEOMETRY_VERTEX_LIMIT",(long)original.size(),2048L);
         var projection=Projections.getProjectionByCode(review.projectionCode());
         var csv=new StringBuilder("selectedOccurrence,latitudeDegrees,longitudeDegrees\n");
         for(int i=0;i<original.size();i++){var point=projection.eastNorth2latlon(original.get(i));csv.append(i).append(',').append(point.lat()).append(',').append(point.lon()).append('\n');}
@@ -315,13 +355,25 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
         try{return java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(source.getBytes(java.nio.charset.StandardCharsets.UTF_8)));}
         catch(java.security.NoSuchAlgorithmException unavailable){throw new IllegalStateException("Required SHA-256 unavailable");}
     }
-    private static final class ExportBudgetRefused extends IllegalStateException { }
+    private static final class ExportBudgetRefused extends IllegalStateException {
+        private final String reason;
+        private final Long observed, maximum;
+        private ExportBudgetRefused(){this("EXPORT_COMPONENT_BUDGET",null,null);}
+        private ExportBudgetRefused(String reason,Long observed,Long maximum){
+            this.reason=reason;this.observed=observed;this.maximum=maximum;
+        }
+    }
     private String exportUnavailableMessage(){return switch(exportUnavailable){case NONE->"";case BUDGET->"Refinement diagnostics unavailable: memory budget reached";case BINDING->"Refinement diagnostics unavailable: retained binding could not be verified";case ENCODING->"Refinement diagnostics unavailable: archive encoding failed";};}
     public long workflowOwnedBytes(){return diagnosticMemory.workflowOwnedBytes();}
     public long registryOwnedBytes(){return diagnosticMemory.registryOwnedBytes();}
     @Override public boolean isCurrent(){
-        return !closed&&ownsPublication()&&diagnosticOwner!=null&&!diagnosticSealed
-            &&(latestAction!=null||bootstrapDiagnostic!=null||session!=null&&!nativeCatalogPresented);
+        if(closed||!ownsPublication()||diagnosticSealed||!DiagnosticsRegistry.ownsRefinement(diagnosticOwner))return false;
+        if(session!=null&&!nativeCatalogPresented)return true;
+        if(review instanceof ModernReviewRoot modern&&nativeCatalogPresented) {
+            var initial=latestAction==null?null:latestAction.displayed();
+            if(initial==null||!Objects.equals(initial.choice(),modern.choiceId(modern.selectedCandidate())))return false;
+        }
+        return latestAction!=null||bootstrapDiagnostic!=null;
     }
     private void startDiagnostics() {
         if(closed||!ownsPublication()||legacyContextSupplier==null&&nativeContextSupplier==null)return;
@@ -435,7 +487,8 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
             long points=session.history().stream().flatMap(stage->stage.candidates().stream()).mapToLong(candidate->candidate.payload().finalPreviewGeometry().size()).sum();
             var originalWay=(DetachedWay)root.authority().network().primitives().get(root.authority().request().selectedWayKey());
             // Bounds cover original/candidate CSV construction in addition to codec's separate 2 MiB metadata cap.
-            if(points+originalWay.nodeKeys().size()>2048)throw new ExportBudgetRefused();
+            if(points+originalWay.nodeKeys().size()>2048)
+                throw new ExportBudgetRefused("GEOMETRY_VERTEX_LIMIT",points+originalWay.nodeKeys().size(),2048L);
             Optional<Format15Artifact> context=Optional.empty();
             if(nativeContextSupplier!=null&&nativeDiagnosticContext==null) {
                 var retained=rootMemory.child("native-root-diagnostic-context");
@@ -454,11 +507,13 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
             }
             if(legacyDiagnosticContext!=null) {
                 legacy=java.nio.file.Files.createTempFile("legacy-root-context-",".zip");legacyDiagnosticContext.writeTo(legacy.toFile());
-                if(java.nio.file.Files.size(legacy)<=2L*1024*1024){context=Optional.of(Format15Artifact.binary("legacy-root-diagnostics.zip",java.nio.file.Files.readAllBytes(legacy)));legacyContextAvailability="available-root-only";}else legacyContextAvailability="unavailable-encoded-budget";
+                nestedContextEncodedBytes=java.nio.file.Files.size(legacy);
+                if(nestedContextEncodedBytes<=NESTED_CONTEXT_BYTES){context=Optional.of(Format15Artifact.binary("legacy-root-diagnostics.zip",java.nio.file.Files.readAllBytes(legacy)));legacyContextAvailability="available-root-only";}else legacyContextAvailability="unavailable-encoded-budget";
             }
             if(nativeDiagnosticContext!=null) {
                 legacy=java.nio.file.Files.createTempFile("native-root-context-",".zip");Format15BundleWriter.write(nativeDiagnosticContext,legacy);
-                if(java.nio.file.Files.size(legacy)<=2L*1024*1024)context=Optional.of(Format15Artifact.binary("native-root-diagnostics.zip",java.nio.file.Files.readAllBytes(legacy)));
+                nestedContextEncodedBytes=java.nio.file.Files.size(legacy);
+                if(nestedContextEncodedBytes<=NESTED_CONTEXT_BYTES)context=Optional.of(Format15Artifact.binary("native-root-diagnostics.zip",java.nio.file.Files.readAllBytes(legacy)));
                 else legacyContextAvailability="unavailable-encoded-budget";
             }
             Optional<RuntimeRefinementDiagnostics.Applied> applied=Optional.empty();
@@ -500,6 +555,7 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
             for(var frame:unavailable.getStackTrace())if(frame.getClassName().startsWith("org.openstreetmap.josm.plugins.wayheatmaptracer.")&&!frame.getMethodName().equals("invalid")) {
                 computationEvidence+="; boundary="+frame.getClassName().substring(frame.getClassName().lastIndexOf('.')+1)+"."+frame.getMethodName()+":"+frame.getLineNumber();break;
             }
+            if(isCurrent()&&publishCompactDiagnostics(terminal,unavailable))return;
             if(terminal&&isCurrent())diagnosticSealed=DiagnosticsRegistry.sealRefinementUnavailable(diagnosticOwner,DiagnosticsRegistry.RefinementUnavailable.valueOf(exportUnavailable.name()));
         }
         finally {
@@ -507,6 +563,43 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
             preparingExport=false;
         }
     }
+    private boolean publishCompactDiagnostics(boolean terminal,Exception failure) {
+        if(latestAction==null)return false;
+        java.nio.file.Path file=null;
+        try(var admission=diagnosticMemory.reserveExport(64L*1024)) {
+            var action=latestAction.artifact(terminal&&busy,actionWorkerObservation(),null);
+            var facts=jakarta.json.Json.createObjectBuilder().add("schema",1).add("scope","EXPORT_ONLY")
+                .add("replayInputs","UNAVAILABLE").add("geometry","UNAVAILABLE").add("raster","UNAVAILABLE");
+            if(failure instanceof ExportBudgetRefused limit) {
+                facts.add("reason",limit.reason);
+                if(limit.observed!=null)facts.add("observed",limit.observed);
+                if(limit.maximum!=null)facts.add("limit",limit.maximum);
+            }else if(failure instanceof AttemptMemoryLedger.ResourceLimitException limit) {
+                facts.add("reason","EXPORT_ADMISSION_BUDGET").add("currentBytes",limit.currentBytes())
+                    .add("requestedBytes",limit.requestedBytes()).add("limitBytes",limit.limitBytes());
+            }else facts.add("reason",exportUnavailable.name());
+            var omissions=Format15Artifact.text("refinement-export-omissions.json",facts.build()+"\n");
+            var artifacts=new LinkedHashMap<String,Format15Artifact>();artifacts.put(action.name(),action);artifacts.put(omissions.name(),omissions);
+            var prepared=activeEntry!=null&&activeEntry.workerReturned()&&activeProgress!=null
+                ?activeProgress.sourcePreparation:Optional.ofNullable(latestDiagnostics).flatMap(RefinementAttemptDiagnostics::sourcePreparation);
+            if(prepared.isPresent()) {
+                var work=prepared.orElseThrow();
+                var summary=jakarta.json.Json.createObjectBuilder().add("schema",1).add("cause",work.cause().name())
+                    .add("acceptedAuxiliaryVisits",work.visits());
+                if(work.maximumVisits().isPresent())summary.add("limitAuxiliaryVisits",work.maximumVisits().getAsLong());
+                else summary.addNull("limitAuxiliaryVisits");
+                var evidence=Format15Artifact.text("refinement-source-work-summary.json",summary.build()+"\n");
+                artifacts.put(evidence.name(),evidence);
+            }
+            var bundle=new Format15Bundle("runtime-stepwise-metadata-v1",latestAction.sourceHash(),action.sha256(),artifacts);
+            file=java.nio.file.Files.createTempFile("refinement-summary-",".zip");
+            Format15BundleWriter.write(bundle,file);
+            if(!isCurrent()||!DiagnosticsRegistry.publishRefinement(diagnosticOwner,admission.read(file),terminal))return false;
+            diagnosticSealed=terminal;exportUnavailable=ExportUnavailable.NONE;return true;
+        }catch(Exception compactUnavailable){return false;}
+        finally{if(file!=null)try{java.nio.file.Files.deleteIfExists(file);}catch(java.io.IOException ignored){}}
+    }
+
     public long ownedBytes(){return memory.currentBytes();}
     public boolean ownsPublication(){return workGate.isCurrent(this);}
     public void attachOwnership(PreviewWorkGate shared,Object transferredOwner,Runnable closeWindow) {
@@ -692,7 +785,7 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
         clearDiagnostics();
         if(nativeDiagnosticContextMemory!=null)nativeDiagnosticContextMemory.close();
         nativeDiagnosticContextMemory=null;nativeDiagnosticContext=null;
-        reviewedSelection=null;diagnosticState="preview-open";legacyContextAvailability="unavailable-not-retained";
+        reviewedSelection=null;diagnosticState="preview-open";legacyContextAvailability="unavailable-not-retained";nestedContextEncodedBytes=null;
     }
     private void discardNativeBranch(NativeBranch branch) {
         for(var stage:branch.session().history()) {
@@ -834,7 +927,7 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
     }
     private void operate(TrackerMode engine,RefinementControls.Strength smoothing) {
         if(busy||closed||!ownsPublication())return;
-        cancellation=null;
+        cancellation=null;initialVisibleWork=null;initialVisibleBudget=null;
         beginActionDiagnostics(engine,smoothing);
         continueOperation(engine,smoothing);
     }
@@ -848,7 +941,9 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
                 cancellation=null;
                 beginBootstrapDiagnostics(engine,smoothing);
             }
-            review.requireOriginalAttemptCurrent();confirmation=null;message="";
+            if(needsBootstrap&&review instanceof LegacyReviewOwner legacy)requireActionSourceCurrent(legacy::requireLegacyAuthorityCurrent);
+            else requireActionSourceCurrent(review::requireOriginalAttemptCurrent);
+            confirmation=null;message="";
             if(needsBootstrap) {
                 if(latestAction!=null)latestAction.phase(RefinementActionDiagnostics.Phase.BOOTSTRAP);
                 var work=beginOwnedWork();
@@ -882,7 +977,7 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
                         try {
                             if(closed||!ownsPublication())return;
                             if(failure!=null)throw unwrap(failure);
-                            probe.checkpoint();review.requireOriginalAttemptCurrent();
+                            probe.checkpoint();requireActionSourceCurrent(review::requireOriginalAttemptCurrent);
                             var admittedRoot=completed.root();
                             var admittedSession=new RefinementSession(admittedRoot.stage(),review.originalConfig(),
                                     admittedRoot.authority().sourceIdentity(),admittedRoot.authority(),RefinementLimits.defaults());
@@ -923,7 +1018,7 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
                 showCurrent();startDiagnostics();
             }
             if(latestAction!=null)latestAction.phase(RefinementActionDiagnostics.Phase.SOURCE_VALIDATION);
-            sourceContext.requireCurrent();
+            requireActionSourceCurrent(sourceContext::requireCurrent);
             if(smoothing!=null){startSmoothing(smoothing);return;}
             var selectedParent=selected();
             var parentStage=session.current().id();
@@ -1013,6 +1108,7 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
                             }
                         }
                     }catch(RuntimeException refused){
+                        if(latestAction!=null)latestAction.observedFailure(refused);
                         computationEvidence+="; failed="+refused.getClass().getSimpleName()+"; phase="+progress.phase;
                         for(var frame:refused.getStackTrace())if(frame.getClassName().startsWith("org.openstreetmap.josm.plugins.wayheatmaptracer.")) {
                             computationEvidence+="; boundary="+frame.getClassName().substring(frame.getClassName().lastIndexOf('.')+1)+"."+frame.getMethodName()+":"+frame.getLineNumber();break;
@@ -1021,7 +1117,7 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
                         boolean cancelled=entry.cancellationRequested&&!stale;
                         boolean presentationFailed=refused instanceof PresentationFailed;
                         if(progress.presentationAttempted&&!hasCurrentPresentation())presentationFailed|=!restoreCurrentPresentation();
-                        boolean limited=refused instanceof AttemptMemoryLedger.ResourceLimitException||refused instanceof RefinementSession.Refused||refused instanceof org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.GeometryWorkContext.LimitReached;
+                        boolean limited=RefinementAttemptDiagnostics.FailureFacts.capture(refused).resourceLimited();
                         var outcome=cancelled?Outcome.CANCELLED:stale?Outcome.STALE:limited?Outcome.RESOURCE_LIMIT:Outcome.FAILED;
                         if(!closed)session.fail(ticket,outcome);
                         publicationOutcome=cancelled?RefinementAttemptDiagnostics.Publication.CANCELLED:stale?RefinementAttemptDiagnostics.Publication.STALE:RefinementAttemptDiagnostics.Publication.FAILED;
@@ -1041,6 +1137,7 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
             else {
                 failEarlyAction(refused);
             }
+            initialVisibleWork=null;initialVisibleBudget=null;
             if(session!=null&&!needsNativeRootPreparation()&&preparing==null){
                 computationEvidence="preparation; failed="+refused.getClass().getSimpleName()+"; phase=PREPARATION";
                 for(var frame:refused.getStackTrace())if(frame.getClassName().startsWith("org.openstreetmap.josm.plugins.wayheatmaptracer.")){computationEvidence+="; boundary="+frame.getClassName().substring(frame.getClassName().lastIndexOf('.')+1)+"."+frame.getMethodName()+":"+frame.getLineNumber();break;}
@@ -1131,13 +1228,14 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
                     } else {outcome=RefinementAttemptDiagnostics.Publication.REFUSED;cause=RefinementAttemptDiagnostics.Cause.PUBLICATION_REFUSED;restoreCurrentPresentation();}
                 }
             } catch(RuntimeException failed) {
+                if(latestAction!=null)latestAction.observedFailure(failed);
                 computationEvidence+="; failed="+failed.getClass().getSimpleName()+"; phase="+progress.phase;
                 for(var frame:failed.getStackTrace())if(frame.getClassName().startsWith("org.openstreetmap.josm.plugins.wayheatmaptracer.")) {
                     computationEvidence+="; boundary="+frame.getClassName().substring(frame.getClassName().lastIndexOf('.')+1)+"."+frame.getMethodName()+":"+frame.getLineNumber();break;
                 }
                 boolean stale=review.invalidated()||!originalSourceCurrent();
                 boolean cancelled=entry.cancellationRequested&&!stale;
-                boolean limited=failed instanceof org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.GeometryWorkContext.LimitReached||failed instanceof AttemptMemoryLedger.ResourceLimitException||failed instanceof RefinementSession.Refused;
+                boolean limited=RefinementAttemptDiagnostics.FailureFacts.capture(failed).resourceLimited();
                 if(!closed)session.fail(ticket,stale?Outcome.STALE:cancelled?Outcome.CANCELLED:limited?Outcome.RESOURCE_LIMIT:Outcome.FAILED);
                 if(progress.presentationAttempted)restoreCurrentPresentation();
                 outcome=stale?RefinementAttemptDiagnostics.Publication.STALE:cancelled?RefinementAttemptDiagnostics.Publication.CANCELLED:RefinementAttemptDiagnostics.Publication.FAILED;

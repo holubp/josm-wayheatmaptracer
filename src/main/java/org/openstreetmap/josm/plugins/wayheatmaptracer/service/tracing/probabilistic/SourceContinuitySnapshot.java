@@ -2,6 +2,7 @@ package org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.probabil
 
 import java.util.*;
 import java.util.function.Supplier;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.model.ProbabilisticPreparationRefusal.*;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.*;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.*;
 
@@ -184,16 +185,19 @@ public final class SourceContinuitySnapshot {
         void charge(long amount) {
             cancellation.checkpoint();
             if (amount < 0) throw new IllegalArgumentException("Negative source preparation admission");
-            if (amount > MAX_UNITS - counter.units) throw new PreparationLimit(counter.units);
+            if (amount > MAX_UNITS - counter.units) throw new PreparationLimit(counter.units, amount, MAX_UNITS);
             counter.units += amount;
         }
         <T>T own(long bytes,Supplier<T> allocation){step();return ProbabilisticInference.allocated(owner,bytes,"source continuity receipt",allocation);}
     }
     static final class PreparationLimit extends IllegalStateException {
         private static final long serialVersionUID = 1L;
-        PreparationLimit(long acceptedUnits) {
+        private final Debit debit;
+        PreparationLimit(long acceptedUnits, long requestedUnits, long limitUnits) {
             super("Source preparation limit after " + acceptedUnits + " accepted units");
+            debit = new Debit(Resource.SOURCE_COHORT_UNITS, RequestKind.DEBIT, acceptedUnits, requestedUnits, limitUnits);
         }
+        Debit debit() { return debit; }
     }
     static class Collector implements LongitudinalModeReliability.Observer {
         final Budget budget;

@@ -204,6 +204,14 @@ public final class CorridorExecutionArtifacts {
         csv.row("receipt",scope,"visited_tracks",receipt.visitedTracks());
         csv.row("receipt",scope,"track_diagnostics_truncated",receipt.trackDiagnosticsTruncated());
         csv.row("receipt",scope,"retained_heap_peak",receipt.retainedHeapPeakAvailability());
+        receipt.admissionRefusal().ifPresent(refusal -> {
+            csv.row("admission",scope,"resource_stage",refusal.stage());
+            csv.row("admission",scope,"resource_reason",refusal.reason());
+            for (var metric : org.openstreetmap.josm.plugins.wayheatmaptracer.service.CorridorResourceLimitException.Metric.values()) {
+                var value=refusal.facts().get(metric);
+                if (value!=null) csv.row("admission",scope,metric.name().toLowerCase(java.util.Locale.ROOT),value);
+            }
+        });
         csv.row("sampling",scope,"availability",receipt.samplingAvailability());
         var policy = receipt.executionPolicy();
         boolean retainedRows = policy == CorridorTraceInput.ExecutionPolicy.R8_OWNED_MEASURED_CORE_RETAINED_ROWS_V1;

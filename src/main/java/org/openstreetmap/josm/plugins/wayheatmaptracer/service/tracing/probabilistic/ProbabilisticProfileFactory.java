@@ -1,5 +1,6 @@
 package org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.probabilistic;
 
+import org.openstreetmap.josm.plugins.wayheatmaptracer.model.ProbabilisticPreparationRefusal.*;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.MetricRegion;
 
 import java.util.ArrayList;
@@ -1531,6 +1532,20 @@ public final class ProbabilisticProfileFactory {
      * frame; original profile confidence remains independently represented in mode reliability.
      * A bridge losing its shoulders or agreed center approaches zero continuation continuously.</p>
      */
+    static final class RasterPreparationLimit extends RuntimeException {
+        private final Debit debit;
+        private final RasterWork work;
+
+        RasterPreparationLimit(Debit debit, RasterWork work) {
+            super("weak-signal association work limit");
+            this.debit = debit;
+            this.work = work;
+        }
+
+        Debit debit() { return debit; }
+        RasterWork work() { return work; }
+    }
+
     static class RasterIntervalEvidence
             implements LongitudinalModeReliability.DirectIntervalEvidence, LongConsumer {
         // Preserve the pre-existing scalar/crossed-cell admission cap. Feature work is separate.
@@ -1626,10 +1641,10 @@ public final class ProbabilisticProfileFactory {
                                 features = Math.addExact(features, query.featureUpper);
                             }
                         }
-                        if (sampling > MAXIMUM_SAMPLING_UNITS - base.samplingUnits
-                                || features > MAXIMUM_FEATURE_UNITS - base.featureUnits) {
-                            throw new LongitudinalModeReliability.ResourceLimitException();
-                        }
+                        base.requireDebit(Resource.INTERVAL_SAMPLING, RequestKind.QUERY_UPPER_BOUND,
+                            base.samplingUnits, sampling, MAXIMUM_SAMPLING_UNITS);
+                        base.requireDebit(Resource.BRIDGE_FEATURES, RequestKind.QUERY_UPPER_BOUND,
+                            base.featureUnits, features, MAXIMUM_FEATURE_UNITS);
                         budget.step();
                         var frozen = Collections.unmodifiableSet(unique);
                         var receipts = new HashMap<SourceEndpointScope.Query, SourceMeasurement>();
@@ -1805,7 +1820,10 @@ public final class ProbabilisticProfileFactory {
             double rasterSpan = evidence.transform().maximumRasterAxisSpan(lx, ly, rx, ry);
             if (!Double.isFinite(rasterSpan)) return false;
             long intervals = Math.max(1L, (long) StrictMath.ceil(2*rasterSpan));
-            if (intervals >= MAXIMUM_SAMPLING_UNITS) chargeSampling(MAXIMUM_SAMPLING_UNITS+1L);
+            if (intervals >= MAXIMUM_SAMPLING_UNITS) {
+                requireDebit(Resource.INTERVAL_SAMPLING, RequestKind.CAP_EXCEEDANCE_SENTINEL,
+                    samplingUnits, MAXIMUM_SAMPLING_UNITS + 1L, MAXIMUM_SAMPLING_UNITS);
+            }
             chargeSampling(intervals+1L); // Admit the complete scalar loop before scratch allocation.
             var queryOwner = owner == null ? null : owner.child("censored-band-scalar-link");
             try (AttemptMemoryLedger.Reservation pointScratch = queryOwner == null ? null
@@ -2408,17 +2426,23 @@ public final class ProbabilisticProfileFactory {
         record DetailedCoreOwnership(LocalScalarProfileExtractor.Mode mode, boolean rmsSuppressed) { }
 
         private void chargeSampling(long requested) {
-            if (requested < 0L || requested > MAXIMUM_SAMPLING_UNITS - samplingUnits) {
-                throw new LongitudinalModeReliability.ResourceLimitException();
-            }
+            requireDebit(Resource.INTERVAL_SAMPLING, RequestKind.DEBIT,
+                samplingUnits, requested, MAXIMUM_SAMPLING_UNITS);
             samplingUnits += requested;
         }
 
         private void chargeFeatures(long requested) {
-            if (requested < 0L || requested > MAXIMUM_FEATURE_UNITS - featureUnits) {
-                throw new LongitudinalModeReliability.ResourceLimitException();
-            }
+            requireDebit(Resource.BRIDGE_FEATURES, RequestKind.DEBIT,
+                featureUnits, requested, MAXIMUM_FEATURE_UNITS);
             featureUnits += requested;
+        }
+
+        private void requireDebit(Resource resource, RequestKind requestKind, long accepted, long requested, long limit) {
+            if (requested < 0) throw new LongitudinalModeReliability.ResourceLimitException();
+            if (requested > limit - accepted) {
+                throw new RasterPreparationLimit(new Debit(resource, requestKind, accepted, requested, limit),
+                    new RasterWork(samplingUnits, featureUnits));
+            }
         }
 
         private static MetricPoint modeCenter(ProbabilisticProfile profile,

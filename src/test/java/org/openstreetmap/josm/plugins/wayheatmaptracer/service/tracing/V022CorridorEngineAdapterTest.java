@@ -2,6 +2,7 @@ package org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -246,7 +247,7 @@ class V022CorridorEngineAdapterTest {
     }
 
     @Test
-    void ownedPreAdmissionRefusalExplainsTypedResourceCauseBeforeSolverStarts() {
+    void ownedPreAdmissionRefusalExplainsTypedResourceCauseBeforeSolverStarts() throws Exception {
         var f = fixture(true);
         var input = f.request().corridorInput().orElseThrow().withPolicy(
             CorridorTraceInput.ExecutionPolicy.R3_OWNED_BOUNDED_BRIDGE_V1, Set.of());
@@ -258,6 +259,19 @@ class V022CorridorEngineAdapterTest {
         assertTrue(run.result().explanation().contains("LIMIT_STATES=1_count"), run.result().explanation());
         assertTrue(run.result().explanation().contains("DECLARED_TRANSITIONS="), run.result().explanation());
         assertEquals(0, run.corridorReceipt().orElseThrow().totals().solverStarts());
+        var append = org.openstreetmap.josm.plugins.wayheatmaptracer.actions.AlignWayAction.class.getDeclaredMethod(
+            "appendOriginalRunWork", StringBuilder.class, TraceRequest.class, ModernTracePipeline.Result.class,
+            Optional.class, Optional.class);
+        append.setAccessible(true);
+        var export = new StringBuilder();
+        append.invoke(null, export, request, new ModernTracePipeline.Result(run.result(), List.of()),
+            Optional.empty(), run.corridorReceipt());
+        var json = jakarta.json.Json.createReader(new java.io.StringReader("{" + export + "}")).readObject();
+        var refusal = json.getJsonObject("corridorWork").getJsonObject("admissionRefusal");
+        assertNotNull(refusal);
+        assertEquals("TRACKER_ADMISSION", refusal.getString("stage"));
+        assertEquals("DECLARED_WORK_CAP", refusal.getString("reason"));
+        assertEquals(1L, refusal.getJsonObject("facts").getJsonNumber("LIMIT_STATES").longValueExact());
     }
 
     @Test

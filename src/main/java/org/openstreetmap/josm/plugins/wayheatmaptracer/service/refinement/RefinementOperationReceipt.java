@@ -15,7 +15,16 @@ public record RefinementOperationReceipt(OperationTicket ticket,String parentIde
             String reason,Optional<Outcome> outcome,OptionalInt nativeCalls,Optional<TraceWorkUsage> actualWork,
             Optional<String> evidenceHash,Optional<String> parameterHash,Optional<String> samplerId,
             Optional<TraceHypothesisSet.Status> nativeStatus,List<String> nativeCandidateIds,
-            Optional<SamplingRefusal> samplingRefusal) {
+            Optional<SamplingRefusal> samplingRefusal,
+            Optional<ProbabilisticPreparationRefusal> bPreparationRefusal) {
+        public Attempt(String palette,String mapping,RefinementPipeline.AttemptKind kind,OccurrenceRange range,
+                String reason,Optional<Outcome> outcome,OptionalInt nativeCalls,Optional<TraceWorkUsage> actualWork,
+                Optional<String> evidenceHash,Optional<String> parameterHash,Optional<String> samplerId,
+                Optional<TraceHypothesisSet.Status> nativeStatus,List<String> nativeCandidateIds,
+                Optional<SamplingRefusal> samplingRefusal) {
+            this(palette,mapping,kind,range,reason,outcome,nativeCalls,actualWork,evidenceHash,parameterHash,samplerId,
+                nativeStatus,nativeCandidateIds,samplingRefusal,Optional.empty());
+        }
         public Attempt(String palette,String mapping,RefinementPipeline.AttemptKind kind,OccurrenceRange range,
                 String reason,Optional<Outcome> outcome,OptionalInt nativeCalls,Optional<TraceWorkUsage> actualWork,
                 Optional<String> evidenceHash,Optional<String> parameterHash,Optional<String> samplerId,
@@ -26,6 +35,7 @@ public record RefinementOperationReceipt(OperationTicket ticket,String parentIde
         public Attempt {
             nativeCandidateIds=List.copyOf(nativeCandidateIds);
             Objects.requireNonNull(samplingRefusal);
+            Objects.requireNonNull(bPreparationRefusal);
         }
     }
     public RefinementOperationReceipt {attempts=List.copyOf(attempts);}
@@ -38,7 +48,8 @@ public record RefinementOperationReceipt(OperationTicket ticket,String parentIde
                 a.run().flatMap(RefinementEngineAdapter.Run::actualWorkAvailability),request.map(TraceRequest::evidenceContentHash),
                 request.map(TraceRequest::parameterHash),request.map(TraceRequest::samplerId),
                 nativeRun.map(r->r.result().status()),nativeRun.map(r->r.result().hypotheses().stream().map(TraceHypothesis::id).toList()).orElse(List.of()),
-                nativeRun.flatMap(TraceEngineRun::corridorReceipt).flatMap(CorridorExecutionReceipt::samplingRefusal));
+                nativeRun.flatMap(TraceEngineRun::corridorReceipt).flatMap(CorridorExecutionReceipt::samplingRefusal),
+                nativeRun.flatMap(run->run.result().preparationRefusal()));
         }).toList();
         return new RefinementOperationReceipt(ticket,parent.canonicalIdentity(),parent.root().network().canonicalHash(),result.outcome(),attempts,result.actualWork(),result.truncated());
     }

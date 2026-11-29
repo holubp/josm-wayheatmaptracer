@@ -30,7 +30,7 @@ final class RefinementActionDiagnostics {
         }
 
         private static String boundedId(String value) {
-            return value.length() <= 160 && value.matches("[A-Za-z0-9_.-]+") ? value : null;
+            return value.length() <= 160 && value.matches("[A-Za-z0-9][A-Za-z0-9_.-]{0,139}(?:/ridge-[0-9]{1,12})?") ? value : null;
         }
 
         JsonObjectBuilder json() {
@@ -60,6 +60,9 @@ final class RefinementActionDiagnostics {
     private OptionalInt calls = OptionalInt.of(0);
     private boolean engineEntered;
     private boolean sentToWorker;
+    private boolean staleSource;
+    private String binderRefusal;
+    record WorkerObservation(String phase, boolean entered, boolean returned, OptionalInt calls) { }
     private ParentTraceReference.EnvelopeRefusal envelopeRefusal;
     private RefinementAttemptDiagnostics.FailureFacts failure;
 
@@ -75,6 +78,7 @@ final class RefinementActionDiagnostics {
 
     UUID id() { return id; }
     String sourceHash() { return sourceHash; }
+    String cause() { return cause; }
     Choice parent() { return parent; }
     Choice displayed() { return displayed; }
     void phase(Phase next) { phase = next.name(); }
@@ -88,11 +92,19 @@ final class RefinementActionDiagnostics {
         sentToWorker = true;
     }
 
+    void sourceExpired() { staleSource = true; }
+
+    void observedFailure(RuntimeException error) {
+        failure = RefinementAttemptDiagnostics.FailureFacts.capture(error);
+        if (error instanceof ParentReferenceBinder.Refused refused) binderRefusal = refused.reason().name();
+        if (error instanceof SmoothingParentBinder.Unavailable refused) binderRefusal = refused.reason().name();
+        if (error instanceof ParentTraceReference.OutsideEditEnvelope outside) envelopeRefusal = outside.refusal();
+    }
+
     void earlyFailure(RuntimeException error, boolean stale, boolean cancelled) {
         if (finished != null) return;
-        failure = RefinementAttemptDiagnostics.FailureFacts.capture(error);
-        if (error instanceof ParentTraceReference.OutsideEditEnvelope outside) envelopeRefusal = outside.refusal();
-        cause = stale ? "STALE" : cancelled || failure.kind() == RefinementAttemptDiagnostics.FailureKind.CANCELLED
+        observedFailure(error);
+        cause = stale || staleSource ? "STALE" : cancelled || failure.kind() == RefinementAttemptDiagnostics.FailureKind.CANCELLED
             ? "CANCELLED" : envelopeRefusal != null ? "PARENT_OUTSIDE_EDIT_ENVELOPE"
             : failure.resourceLimited() ? "RESOURCE_LIMIT" : failure.refusalReason().isPresent()
             ? "SESSION_REFUSAL" : failure.kind() == RefinementAttemptDiagnostics.FailureKind.EXECUTOR_REJECTED
@@ -105,32 +117,42 @@ final class RefinementActionDiagnostics {
         if (finished != null) return;
         phase = completedPhase.name();
         publication = completedPublication.name();
-        cause = completedCause.name();
+        cause = completedCause == RefinementAttemptDiagnostics.Cause.FAILED && failure != null
+                && failure.kind() == RefinementAttemptDiagnostics.FailureKind.EXECUTOR_REJECTED
+            ? "EXECUTOR_REJECTED" : completedCause.name();
         engineEntered = entered;
         calls = entered ? nativeCalls : OptionalInt.of(0);
         finished = System.nanoTime();
     }
 
-    Format15Artifact artifact(boolean cancelling, boolean entered, Format15Artifact parentGeometry) {
-        var terminalCause = cancelling && finished == null ? "CANCELLED" : cause;
+    Format15Artifact artifact(boolean cancelling, WorkerObservation observation, Format15Artifact parentGeometry) {
+        boolean running = finished == null;
+        var terminalCause = cancelling && running ? "CANCELLED" : cause;
+        var observedPhase = running && sentToWorker
+            ? observation.returned() ? observation.phase() : observation.entered() ? "NATIVE_ENGINE_ENTRY_OBSERVED" : "WORKER_PHASE_UNAVAILABLE"
+            : phase;
+        var observedCalls = running && sentToWorker
+            ? observation.returned() ? observation.calls() : OptionalInt.empty()
+            : calls;
         var value = Json.createObjectBuilder().add("schema", 1).add("attempt", id.toString())
             .add("operation", strength == null ? "REFINE" : "SMOOTH")
             .add("geometryMode", mode.name()).add("sourceKind", sourceKind)
-            .add("phase", phase).add("cause", terminalCause)
+            .add("phase", observedPhase).add("cause", terminalCause)
             .add("elapsedWallNanoseconds", Math.max(0, (finished == null ? System.nanoTime() : finished) - started));
         nullable(value, "requestedEngine", engine == null ? null : engine.name());
         nullable(value, "strength", strength == null ? null : strength.name());
         nullable(value, "sourceHash", sourceHash);
         nullable(value, "publication", publication);
+        nullable(value, "bindingRefusalReason", binderRefusal);
         if (sequence == null) value.addNull("operationSequence"); else value.add("operationSequence", sequence);
         if (displayed == null) value.addNull("displayed"); else value.add("displayed", displayed.json());
         if (parent == null) value.addNull("parent"); else value.add("parent", parent.json());
         if (parentGeometry == null) value.addNull("parentGeometry");
         else value.add("parentGeometry", Json.createObjectBuilder().add("artifact", parentGeometry.name()).add("sha256", parentGeometry.sha256()));
-        if (finished == null && sentToWorker || calls.isEmpty()) value.addNull("nativeCalls");
-        else value.add("nativeCalls", calls.getAsInt());
-        if (finished == null && sentToWorker && !entered) value.addNull("nativeEngineEntered");
-        else value.add("nativeEngineEntered", entered || engineEntered);
+        if (observedCalls.isEmpty()) value.addNull("nativeCalls");
+        else value.add("nativeCalls", observedCalls.getAsInt());
+        if (running && sentToWorker && !observation.entered() && !observation.returned()) value.addNull("nativeEngineEntered");
+        else value.add("nativeEngineEntered", observation.entered() || engineEntered);
         if (envelopeRefusal == null) value.addNull("parentEnvelopeRefusal");
         else value.add("parentEnvelopeRefusal", Json.createObjectBuilder()
             .add("firstOffendingEdgeIndex", envelopeRefusal.firstOffendingEdgeIndex())

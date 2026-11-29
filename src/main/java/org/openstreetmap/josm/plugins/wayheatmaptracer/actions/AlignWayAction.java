@@ -2541,8 +2541,8 @@ public class AlignWayAction extends JosmAction {
         json.append("}\n");
         Map<String, Format15Artifact> artifacts = new LinkedHashMap<>(bundle.artifacts());
         artifacts.put("source-choices.json", Format15Artifact.text("source-choices.json", json.toString()));
-        return new Format15Bundle(bundle.buildIdentity(), bundle.sourceIdentityHash(),
-                bundle.parameterHash(), artifacts);
+        return org.openstreetmap.josm.plugins.wayheatmaptracer.diagnostics.replay.format15.BPreparationRefusalArtifacts.attach(
+                new Format15Bundle(bundle.buildIdentity(), bundle.sourceIdentityHash(), bundle.parameterHash(), artifacts),root);
     }
     private static Format15Artifact originalNativeWork(LiveBPreviewService.Computed root) {
         var json=new StringBuilder("{\"schema\":1,\"scope\":\"original-production-attempt\",\"sources\":[");
@@ -2585,6 +2585,8 @@ public class AlignWayAction extends JosmAction {
                 json.append("{\"executionPolicy\":\"").append(safeChoiceToken(stage.executionPolicy())).append("\",\"forwardBackwardScores\":").append(stage.forwardBackwardScores()).append(",\"kBestScores\":").append(stage.kBestScores()).append(",\"logicalKBestExtensions\":").append(stage.logicalKBestExtensions()).append(",\"refusedScoreAttempts\":").append(stage.refusedScoreAttempts()).append('}');}
             json.append("]}");
         }
+        inference.preparationRefusal().ifPresent(refusal -> json.append(",\"bPreparationRefusal\":")
+            .append(org.openstreetmap.josm.plugins.wayheatmaptracer.diagnostics.replay.format15.BPreparationRefusalArtifacts.json(refusal)));
         json.append(",\"corridorWork\":");
         if(corridor.isEmpty())json.append("null");else {
             var receipt=corridor.orElseThrow();var work=receipt.totals();
@@ -2592,21 +2594,25 @@ public class AlignWayAction extends JosmAction {
                 .append(",\"admissionContacts\":").append(work.admissionContacts()).append(",\"admissionPairs\":").append(work.admissionPairs()).append(",\"adjacentObjectiveEntries\":").append(work.adjacentObjectiveEntries()).append(",\"solverStarts\":").append(work.solverStarts())
                 .append(",\"attemptedTransitions\":").append(work.attemptedTransitions()).append(",\"testedTriples\":").append(work.testedTriples()).append(",\"rejectedTriples\":").append(work.rejectedTriples()).append(",\"scoredTransitions\":").append(work.scoredTransitions())
                 .append(",\"gapAdmissionUnits\":").append(work.gapAdmissionUnits().isPresent()?Long.toString(work.gapAdmissionUnits().getAsLong()):"null").append(",\"observedAdmissionUnits\":").append(work.observedAdmissionUnits().isPresent()?Long.toString(work.observedAdmissionUnits().getAsLong()):"null");
-            receipt.samplingRefusal().ifPresent(refusal -> {
-                json.append(",\"samplingRefusal\":{\"stage\":\"SAMPLING\",\"reason\":\"")
-                    .append(refusal.reason().name()).append("\",\"facts\":{");
-                boolean first = true;
-                for (var metric : org.openstreetmap.josm.plugins.wayheatmaptracer.service.CorridorResourceLimitException.Metric.values()) {
-                    Long fact = refusal.facts().get(metric);
-                    if (fact == null) continue;
-                    if (!first) json.append(',');
-                    first = false;
-                    json.append('"').append(metric.name()).append("\":").append(fact);
-                }
-                json.append("}}");
-            });
+            receipt.samplingRefusal().ifPresent(refusal ->
+                appendAResourceRefusal(json,"samplingRefusal","SAMPLING",refusal.reason(),refusal.facts()));
+            receipt.admissionRefusal().ifPresent(refusal ->
+                appendAResourceRefusal(json,"admissionRefusal",refusal.stage().name(),refusal.reason(),refusal.facts()));
             json.append('}');
         }
+    }
+
+    private static void appendAResourceRefusal(StringBuilder json,String property,String stage,
+            org.openstreetmap.josm.plugins.wayheatmaptracer.service.CorridorResourceLimitException.Reason reason,
+            Map<org.openstreetmap.josm.plugins.wayheatmaptracer.service.CorridorResourceLimitException.Metric,Long> facts) {
+        var values=jakarta.json.Json.createObjectBuilder();
+        for(var metric:org.openstreetmap.josm.plugins.wayheatmaptracer.service.CorridorResourceLimitException.Metric.values()) {
+            Long fact=facts.get(metric);
+            if(fact!=null)values.add(metric.name(),fact);
+        }
+        json.append(',').append('"').append(property).append('"').append(':')
+            .append(jakarta.json.Json.createObjectBuilder().add("stage",stage).add("reason",reason.name())
+                .add("facts",values).build());
     }
 
     private static String safeChoiceToken(String value) {
@@ -3205,7 +3211,17 @@ public class AlignWayAction extends JosmAction {
                 + (boundary == null ? "" : ",\"boundary\":\"" + boundary + "\"")
                 + ("DIAGNOSTIC_EXPORT".equals(phase) ? ",\"impact\":\"EXPORT_ONLY\"" : "")
                 + (failure == null ? "" : failure.jsonMembers()) + "}\n"));
-        return new Format15Bundle(base.buildIdentity(), base.sourceIdentityHash(), base.parameterHash(), artifacts);
+        if(computed!=null&&"DIAGNOSTIC_EXPORT".equals(phase)&&computed.productionRuns().stream().anyMatch(owner->
+                owner.partitioned()?owner.intervalBatch().runs().stream().anyMatch(run->run.corridorReceipt().flatMap(
+                    org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.CorridorExecutionReceipt::admissionRefusal).isPresent())
+                    :owner.corridorReceipt().flatMap(org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.CorridorExecutionReceipt::admissionRefusal).isPresent())) {
+            try {
+                var original=originalNativeWork(computed);
+                artifacts.put(original.name(),original);
+            }catch(RuntimeException bounded){ /* Preserve the smaller failure summary when source work cannot be encoded. */ }
+        }
+        return org.openstreetmap.josm.plugins.wayheatmaptracer.diagnostics.replay.format15.BPreparationRefusalArtifacts.attach(
+                new Format15Bundle(base.buildIdentity(), base.sourceIdentityHash(), base.parameterHash(), artifacts),computed);
     }
 
     static ManualJunctionEligibility.Reason manualCaptureReason(String failure) {
@@ -3391,8 +3407,9 @@ public class AlignWayAction extends JosmAction {
                     LastSlideDebugBundle.buildIdentity(), terminal, computed.captured().managedRaster() == null
                             ? "visible-layer" : "managed-tiles", attemptIdentity);
             LiveBPreviewService.Computed selected = state.selectedRun() == null ? computed : state.selectedRun();
-            DiagnosticsRegistry.setLastModernBundle(withFailureSummary(fallback, "DIAGNOSTIC_EXPORT",
-                    code, selected, facts, "INTERVAL_DIAGNOSTIC_BUNDLE"));
+            DiagnosticsRegistry.setLastModernBundle(withFailureSummary(
+                    org.openstreetmap.josm.plugins.wayheatmaptracer.diagnostics.replay.format15.BPreparationRefusalArtifacts.attach(fallback,computed),
+                    "DIAGNOSTIC_EXPORT",code, selected, facts, "INTERVAL_DIAGNOSTIC_BUNDLE"));
             PluginLog.verbose("Format15 interval export unavailable status=%s cause=%s",
                     terminal, code);
         }
@@ -3509,8 +3526,9 @@ public class AlignWayAction extends JosmAction {
             Format15Bundle fallback = Format15ProductionBundleFactory.createUnavailableLive(
                     LastSlideDebugBundle.buildIdentity(), diagnosticStatus, sourceLineage, attemptIdentity,
                     assessedManualReason);
-            DiagnosticsRegistry.setLastModernBundle(withFailureSummary(fallback, "DIAGNOSTIC_EXPORT",
-                    code, computed, facts, "FULL_ROUTE_DIAGNOSTIC_BUNDLE"));
+            DiagnosticsRegistry.setLastModernBundle(withFailureSummary(
+                    org.openstreetmap.josm.plugins.wayheatmaptracer.diagnostics.replay.format15.BPreparationRefusalArtifacts.attach(fallback,root),
+                    "DIAGNOSTIC_EXPORT",code, computed, facts, "FULL_ROUTE_DIAGNOSTIC_BUNDLE"));
             PluginLog.verbose("Format15 support export unavailable status=%s cause=%s",
                     diagnosticStatus, code);
         }

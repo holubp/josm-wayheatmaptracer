@@ -6,6 +6,7 @@ digests keep this guard usable in shallow public CI checkouts. G010 changes
 only the lifetime of B's temporary binding-workspace reservation.
 RC19 adds the source-bound B V2 kernel and canonical closed-way handling.
 The Corridor A retained-row overlay adds an explicit detached-only secant stride.
+The diagnostics overlay retains B preparation refusals without changing its debits.
 """
 import hashlib
 import pathlib
@@ -51,6 +52,11 @@ RC19_REVIEWED_B_V2_SHA256 = {
     f"{B_DIR}/SourceCoarsenedObservationHistory.java": "2d589137449e9a168ebea614148824f8ae835c7a9886c54e376ced04b3589493",
     f"{B_DIR}/SourceContinuitySnapshot.java": "79af83db6cb3794b63161c1fa021a5dd3adc2043bcabaf3e7e2e781444d1d0a9",
     f"{B_DIR}/TransitionAdmissionMemo.java": "af27a23749287b998a7dd5d090844de238cf2d33281ed00e697b09f20bb12a8f",
+}
+RC19_DIAGNOSTIC_B_SHA256 = {
+    f"{B_DIR}/ProbabilisticProfileFactory.java": "ab769a93c3a22bb55eb8d71ddb231abf4272d4067cbc0bd319b5bdf345a98dda",
+    f"{B_DIR}/ProbabilisticTraceEngine.java": "0668334372b87c857b81fefceab9ab1f9c29e9b0e67fee24a66d8970dfd91af7",
+    f"{B_DIR}/SourceContinuitySnapshot.java": "8542d8ed7d5fe7c451e6612739495ace2339c47d3d58b849bfd13122a08f19ec",
 }
 RC19_REVIEWED_CLOSED_WAY_SHA256 = {
     "src/main/java/org/openstreetmap/josm/plugins/wayheatmaptracer/service/AlignmentService.java":
@@ -257,7 +263,7 @@ LEGACY_SHA256 = {
 def expected_b_sources():
     return {
         **B_SHA256, **G004_REVIEWED_SOURCE_SHA256, **G010_REVIEWED_B_OWNERSHIP_SHA256,
-        **RC19_REVIEWED_B_V2_SHA256,
+        **RC19_REVIEWED_B_V2_SHA256, **RC19_DIAGNOSTIC_B_SHA256,
     }
 
 
@@ -287,6 +293,11 @@ class ReleasedSourceFreezeTest(unittest.TestCase):
 
     def test_guard_rejects_changed_rc19_admission(self):
         self.assert_guard_rejects_mutation("PackedFinalAdmission.java")
+
+    def test_guard_rejects_mutated_b_diagnostics_overlay(self):
+        for relative_path in RC19_DIAGNOSTIC_B_SHA256:
+            with self.subTest(path=relative_path):
+                self.assert_guard_rejects_mutation(pathlib.Path(relative_path).name)
 
     def assert_guard_rejects_mutation(self, filename):
         with tempfile.TemporaryDirectory() as directory:

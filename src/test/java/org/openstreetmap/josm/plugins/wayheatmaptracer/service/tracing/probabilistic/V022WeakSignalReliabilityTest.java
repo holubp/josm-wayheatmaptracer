@@ -488,6 +488,41 @@ class V022WeakSignalReliabilityTest {
     }
 
     @Test
+    void featureDebitReportsARefusalBelowItsCapAndLeavesBothCountersIntact() throws Exception {
+        var interval = new ProbabilisticProfileFactory.RasterIntervalEvidence(null, null, null, null);
+        interval.accept(7_999_999L);
+        Throwable failure = assertThrows(RuntimeException.class, () -> interval.accept(2));
+        assertDebit(failure, "BRIDGE_FEATURES", 7_999_999L, 2L, 8_000_000L);
+        assertEquals(7_999_999L, interval.currentQueryWork().featureUnits());
+        assertEquals(0L, interval.currentQueryWork().samplingUnits());
+    }
+
+    @Test
+    void samplingDebitReportsItsDistinctCapAndLeavesFeatureWorkIntact() throws Exception {
+        var interval = new ProbabilisticProfileFactory.RasterIntervalEvidence(null, null, null, null);
+        var sampling = interval.getClass().getDeclaredMethod("chargeSampling", long.class);
+        sampling.setAccessible(true);
+        interval.accept(91L);
+        sampling.invoke(interval, 1_999_997L);
+        var failure = assertThrows(java.lang.reflect.InvocationTargetException.class,
+                () -> sampling.invoke(interval, 4L));
+        assertDebit(failure.getCause(), "INTERVAL_SAMPLING", 1_999_997L, 4L, 2_000_000L);
+        assertEquals(1_999_997L, interval.currentQueryWork().samplingUnits());
+        assertEquals(91L, interval.currentQueryWork().featureUnits());
+    }
+
+    private static void assertDebit(Throwable failure, String resource, long used, long requested, long limit)
+            throws Exception {
+        var observation = failure.getClass().getDeclaredMethod("debit");
+        observation.setAccessible(true);
+        Object debit = observation.invoke(failure);
+        assertEquals(resource, debit.getClass().getMethod("resource").invoke(debit).toString());
+        assertEquals(used, debit.getClass().getMethod("acceptedUnits").invoke(debit));
+        assertEquals(requested, debit.getClass().getMethod("requestedUnits").invoke(debit));
+        assertEquals(limit, debit.getClass().getMethod("limitUnits").invoke(debit));
+    }
+
+    @Test
     void rasterTraversalChecksCancellationWhileGeneratingGridEvents() {
         ScalarEvidenceField field = fieldWithUnsupportedCell(0, 2);
         RasterMetricTransform transform = identityTransform();

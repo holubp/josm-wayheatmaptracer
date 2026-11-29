@@ -160,6 +160,7 @@ public final class CorridorEngineAdapter implements BudgetReportingTraceEngine {
         private CorridorExecutionReceipt.Phase phase=CorridorExecutionReceipt.Phase.SAMPLING;
         private java.util.Optional<DetachedScalarProfileSampler.RadiusThreeWork> sampling=java.util.Optional.empty();
         private java.util.Optional<CorridorExecutionReceipt.SamplingRefusal> samplingRefusal=java.util.Optional.empty();
+        private java.util.Optional<CorridorExecutionReceipt.AdmissionRefusal> admissionRefusal=java.util.Optional.empty();
         private CorridorSourceProtection.Certificate certificate;
         private CorridorAwareTracker tracker;
         private CorridorAwareTracker.TrackingResult tracked;
@@ -233,10 +234,14 @@ public final class CorridorEngineAdapter implements BudgetReportingTraceEngine {
             }catch(AttemptMemoryLedger.ResourceLimitException limited){
                 return finish(TraceHypothesisSet.Status.RESOURCE_LIMIT,List.of(),true,"family=ATTEMPT_MEMORY_LIMIT");
             }catch(CorridorResourceLimitException|CorridorCenterlineOptimizer.HardGeometryResourceLimitException limited){
-                if (limited instanceof CorridorResourceLimitException resource
-                        && resource.stage() == CorridorResourceLimitException.Stage.SAMPLING) {
-                    samplingRefusal = java.util.Optional.of(
-                        new CorridorExecutionReceipt.SamplingRefusal(resource.reason(), resource.metrics()));
+                if (limited instanceof CorridorResourceLimitException resource) {
+                    if (resource.stage() == CorridorResourceLimitException.Stage.SAMPLING) {
+                        samplingRefusal = java.util.Optional.of(
+                            new CorridorExecutionReceipt.SamplingRefusal(resource.reason(), resource.metrics()));
+                    } else {
+                        admissionRefusal = java.util.Optional.of(new CorridorExecutionReceipt.AdmissionRefusal(
+                            resource.stage(), resource.reason(), resource.metrics()));
+                    }
                 }
                 return finish(TraceHypothesisSet.Status.RESOURCE_LIMIT,List.of(),true,resourceExplanation(limited));
             }
@@ -293,7 +298,7 @@ public final class CorridorEngineAdapter implements BudgetReportingTraceEngine {
             var totals=CorridorExecutionReceipt.totals(tracker);
             var result=new TraceHypothesisSet(TrackerMode.CORRIDOR_AWARE,hypotheses,status,truncated,
                 totals.unaryEvaluations(),totals.attemptedTransitions(),reason);
-            var receipt=CorridorExecutionReceipt.freeze(request,evidence,network,result,phase,sampling,samplingRefusal,certificate,tracker,tracked);
+            var receipt=CorridorExecutionReceipt.freeze(request,evidence,network,result,phase,sampling,samplingRefusal,admissionRefusal,certificate,tracker,tracked);
             int raw=tracker==null?0:tracker.correspondenceDiscoveredTracks().orElse(0);
             return new TraceEngineRun(result,new TraceWorkUsage(totals.pairVisits(),totals.attemptedTransitions(),raw,hypotheses.size()),
                 memoryOwner==null?0L:memoryOwner.peakBytes(),java.util.Optional.of(receipt));

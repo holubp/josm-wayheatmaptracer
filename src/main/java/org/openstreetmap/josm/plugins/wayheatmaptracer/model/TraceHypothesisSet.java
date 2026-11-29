@@ -7,7 +7,14 @@ import java.util.Set;
 /** Ordered distinct alternatives and truthful completion status from one engine. */
 public record TraceHypothesisSet(TrackerMode engine, List<TraceHypothesis> hypotheses,
     Status status, boolean alternativesTruncated, long evaluatedStates, long evaluatedTransitions,
-    String explanation, java.util.Optional<ExecutionWorkReceipt> workAccounting) {
+    String explanation, java.util.Optional<ExecutionWorkReceipt> workAccounting,
+    java.util.Optional<ProbabilisticPreparationRefusal> preparationRefusal) {
+    public TraceHypothesisSet(TrackerMode engine, List<TraceHypothesis> hypotheses,
+            Status status, boolean alternativesTruncated, long evaluatedStates,
+            long evaluatedTransitions, String explanation, java.util.Optional<ExecutionWorkReceipt> workAccounting) {
+        this(engine, hypotheses, status, alternativesTruncated, evaluatedStates,
+                evaluatedTransitions, explanation, workAccounting, java.util.Optional.empty());
+    }
     /** Historic results have no attestation of the solver policy they executed. */
     public TraceHypothesisSet(TrackerMode engine, List<TraceHypothesis> hypotheses,
             Status status, boolean alternativesTruncated, long evaluatedStates,
@@ -22,7 +29,7 @@ public record TraceHypothesisSet(TrackerMode engine, List<TraceHypothesis> hypot
     public TraceHypothesisSet {
         if (engine == null || hypotheses == null || status == null || evaluatedStates < 0
             || evaluatedTransitions < 0 || explanation == null || explanation.isBlank()
-            || workAccounting == null) {
+            || workAccounting == null || preparationRefusal == null) {
             throw new IllegalArgumentException("Trace hypothesis result is incomplete");
         }
         hypotheses = List.copyOf(hypotheses);
@@ -40,6 +47,10 @@ public record TraceHypothesisSet(TrackerMode engine, List<TraceHypothesis> hypot
             throw new IllegalArgumentException("Execution receipt contradicts computed work");
         }
         boolean hasRoutes = !hypotheses.isEmpty();
+        if (preparationRefusal.isPresent() && (engine != TrackerMode.PROBABILISTIC || status != Status.RESOURCE_LIMIT
+                || hasRoutes || evaluatedTransitions != 0 || workAccounting.isPresent())) {
+            throw new IllegalArgumentException("Only a pre-solver B resource refusal can carry preparation work");
+        }
         if ((status == Status.COMPLETE || status == Status.AMBIGUOUS) && !hasRoutes
             || (status == Status.NO_ROUTE || status == Status.CANCELLED) && hasRoutes) {
             throw new IllegalArgumentException("Trace hypothesis status contradicts retained computation");

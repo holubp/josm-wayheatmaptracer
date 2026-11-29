@@ -62,7 +62,7 @@ class ModernRefinementBootstrapTest {
             var secondArchive=org.openstreetmap.josm.plugins.wayheatmaptracer.diagnostics.replay.format15.Format15ArchiveReader.read(secondPath);
             var second=jakarta.json.Json.createReader(new java.io.ByteArrayInputStream(secondArchive.artifact("latest-operation.json").orElseThrow().bytes())).readObject();
             assertNotEquals(first.getString("attempt"),second.getString("attempt"));
-            assertEquals("FAILED",second.getString("cause"));
+            assertEquals("STALE",second.getString("cause"));
             assertTrue(second.isNull("auxiliaryMaximumVisits"),"A new attempt that never created work cannot report the prior attempt's ceiling");
             assertTrue(second.isNull("auxiliaryWorkVisits"));
         } finally {SwingUtilities.invokeAndWait(()->{workflow[0].close();review[0].close();});org.openstreetmap.josm.plugins.wayheatmaptracer.diagnostics.DiagnosticsRegistry.setLastBundle(null);}
@@ -193,6 +193,8 @@ class ModernRefinementBootstrapTest {
                     assertEquals(calls,workflow[0].actualNativeCalls());
                     String selectedId=workflow[0].selectedChoiceIdentity();
                     assertFalse(workflow[0].nativeSelected());
+                    assertFalse(workflow[0].handlesRuntimeDiagnostics(),
+                        "The ordinary interval catalog must export the currently displayed composition after navigation");
                     assertEquals(alternativeChoices,root[0].retainedIntervalSelection(selectedId).routeChoices());
                     var redo=(javax.swing.JButton)VisibleRefinementWorkflowTest.find(workflow[0].controls(),"redo");assertTrue(redo.isEnabled());redo.doClick();
                     String originalParent=workflow[0].currentStage().parentChoice().orElseThrow().value();

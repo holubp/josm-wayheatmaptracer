@@ -7,6 +7,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalDouble;
 
+import org.openstreetmap.josm.plugins.wayheatmaptracer.model.ProbabilisticPreparationRefusal;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.DetachedNode;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.DetachedPrimitive;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.DetachedWay;
@@ -204,7 +205,14 @@ public final class ProbabilisticTraceEngine implements BudgetReportingTraceEngin
                 closeIfOpen(engineOwner, failure);
                 throw failure;
             }
+        } catch (ProbabilisticProfileFactory.RasterPreparationLimit exception) {
+            work.preparationRefusal = new ProbabilisticPreparationRefusal(work.preparationPhase,
+                exception.debit(), Optional.of(exception.work()));
+            return resourceFailure(request, exception.getMessage(), "sampled profiles",
+                    null, work, engineOwner, candidateOwner, workingOwner);
         } catch (SourceContinuitySnapshot.PreparationLimit exception) {
+            work.preparationRefusal = new ProbabilisticPreparationRefusal(work.preparationPhase,
+                exception.debit(), Optional.empty());
             return resourceFailure(request, exception.getMessage(), "source cohort preparation",
                     null, work, engineOwner, candidateOwner, workingOwner);
         } catch (ProbabilisticStateBuilder.OriginalDomainUnavailableException exception) {
@@ -347,6 +355,7 @@ public final class ProbabilisticTraceEngine implements BudgetReportingTraceEngin
             return accountedRun(limited, 0, 0, candidateOwner);
         }
         long stateObservationStarted = System.nanoTime();
+        work.preparationPhase = ProbabilisticPreparationRefusal.Phase.SOURCE_COHORT_PREPARATION;
         var cohortOwner = produced == null ? null : workingOwner.child("source-cohort-selection");
         var cohortBudget = cohortOwner == null ? null : preparation.scoped(cohortOwner);
         SourceBalancedB.Prepared prepared;
@@ -851,9 +860,10 @@ public final class ProbabilisticTraceEngine implements BudgetReportingTraceEngin
             TraceHypothesisSet.Status status, String explanation, EngineWork work,
             AttemptMemoryLedger.Owner owner) {
         TraceHypothesisSet result = ProbabilisticInference.allocated(owner,
-                AttemptMemoryLedger.objectBytes(72),
+                AttemptMemoryLedger.objectBytes(72) + (work.preparationRefusal == null ? 0L : 256L),
                 "engine failure result", () -> new TraceHypothesisSet(request.engine(), List.of(),
-                    status, false, work.stateCount, work.transitions, explanation));
+                    status, false, work.stateCount, work.transitions, explanation, Optional.empty(),
+                    Optional.ofNullable(work.preparationRefusal)));
         return ProbabilisticInference.allocated(owner,
                 AttemptMemoryLedger.objectBytes(24) + AttemptMemoryLedger.objectBytes(32),
                 "engine failure result", () -> {
@@ -865,6 +875,8 @@ public final class ProbabilisticTraceEngine implements BudgetReportingTraceEngin
 
     private static final class EngineWork {
         private long stateCount;
+        private ProbabilisticPreparationRefusal preparationRefusal;
+        private ProbabilisticPreparationRefusal.Phase preparationPhase = ProbabilisticPreparationRefusal.Phase.PROFILE_SAMPLING;
         private long hardPairVisits;
         private long nativePairVisits;
         private long transitions;
