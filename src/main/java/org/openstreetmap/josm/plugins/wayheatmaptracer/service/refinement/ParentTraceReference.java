@@ -19,6 +19,20 @@ public final class ParentTraceReference {
         public UnavailableException(Unavailable reason) { super(reason.name()); this.reason=reason; }
         public Unavailable reason() { return reason; }
     }
+    /** The first edge rejected by the exact original edit envelope, after anchor canonicalization. */
+    record EnvelopeRefusal(int firstOffendingEdgeIndex, int pointCount, MetricPoint first, MetricPoint last) { }
+
+    static final class OutsideEditEnvelope extends IllegalArgumentException {
+        private final EnvelopeRefusal refusal;
+
+        OutsideEditEnvelope(int edge, int points, MetricPoint first, MetricPoint last) {
+            super("Parent exceeds original edit envelope");
+            refusal = new EnvelopeRefusal(edge, points, first, last);
+        }
+
+        EnvelopeRefusal refusal() { return refusal; }
+    }
+
     private final RefinementRootAuthority root;
     private final StageId stage;
     private final CandidateId choice;
@@ -76,7 +90,7 @@ public final class ParentTraceReference {
             if(!(length>1e-9))zeroEdge=true;
             chainage[i]=chainage[i-1]+length;
             if(!root.network().closure().editRegion().containsSegment(points.get(i-1),points.get(i)))
-                throw new IllegalArgumentException("Parent exceeds original edit envelope");
+                throw new OutsideEditEnvelope(i - 1, points.size(), points.get(i - 1), points.get(i));
         }
         var mapped=new TreeMap<Integer,ParentArc>();var fixed=new TreeMap<Integer,MetricPoint>();var absent=new ArrayList<Integer>();
         for(var arc:arcs) {

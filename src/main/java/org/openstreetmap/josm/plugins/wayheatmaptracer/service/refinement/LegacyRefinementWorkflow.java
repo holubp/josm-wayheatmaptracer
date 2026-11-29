@@ -174,12 +174,78 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
     private record BootstrapDiagnostic(UUID attempt,String sourceHash,TrackerMode requestedEngine,String operation,String strength,String cause,OptionalLong workVisits,OptionalLong maximumVisits,
             List<BootstrapConsumerFrame> consumers,boolean consumerFramesUnavailable,boolean consumerFramesTruncated,
             boolean limitStackObserved,Optional<RefinementAttemptDiagnostics.FailureFacts> failure) { }
+    private RefinementActionDiagnostics latestAction;
+    private AttemptMemoryLedger.Owner actionDiagnosticMemory;
+
+    private void beginActionDiagnostics(TrackerMode engine, RefinementControls.Strength strength) {
+        if(initialDiagnosticChoice==null)return;
+        clearActionDiagnostics();
+        clearDiagnostics();
+        var owner=rootMemory.child("latest-refinement-action");
+        try(var reservation=owner.reserve(RefinementActionDiagnostics.RETAINED_BYTES)) {
+            var displayed=session!=null&&!needsNativeRootPreparation()
+                ?actionChoice(session.current().id(),selected())
+                :RefinementActionDiagnostics.Choice.original(review.choiceId(review.selectedCandidate()),review.selectedCandidate().id());
+            String sourceKind=review instanceof LegacyReviewOwner legacy
+                ?legacy.managedReceipt()!=null?"MANAGED_LEGACY":legacy.originalVisibleSource()!=null?"VISIBLE_LEGACY":"UNAVAILABLE"
+                :"NATIVE_REVIEW";
+            latestAction=new RefinementActionDiagnostics(engine,strength,review.originalConfig().heatmap().alignmentMode(),
+                sourceKind,bootstrapSourceHash(review.sourceIdentity()),displayed);
+            reservation.adopt(latestAction);actionDiagnosticMemory=owner;
+        }catch(AttemptMemoryLedger.ResourceLimitException unavailable){owner.close();}
+        if(diagnosticOwner!=null)DiagnosticsRegistry.invalidateRefinement(diagnosticOwner);
+    }
+
+    private void clearActionDiagnostics() {
+        latestAction=null;
+        if(actionDiagnosticMemory!=null)actionDiagnosticMemory.close();
+        actionDiagnosticMemory=null;
+    }
+
+    private static RefinementActionDiagnostics.Choice actionChoice(StageId stage,Candidate candidate) {
+        return RefinementActionDiagnostics.Choice.from(stage,candidate,bootstrapSourceHash(candidate.immutableIdentity()));
+    }
+
+    private void bindActionParent(StageId stage,Candidate candidate) {
+        if(latestAction==null)return;
+        latestAction.phase(RefinementActionDiagnostics.Phase.PARENT_BINDING);
+        latestAction.parent(actionChoice(stage,candidate));
+    }
+
+    private void failEarlyAction(RuntimeException failure) {
+        if(latestAction==null||closed||!ownsPublication()||!DiagnosticsRegistry.ownsRefinement(diagnosticOwner))return;
+        latestAction.earlyFailure(failure,review.invalidated()||originalSourceStale,cancellation!=null&&cancellation.isCancelled());
+        DiagnosticsRegistry.invalidateRefinement(diagnosticOwner);
+    }
+
+    private void addActionArtifact(Map<String,Format15Artifact> artifacts,boolean terminal) {
+        if(latestAction==null)return;
+        Format15Artifact geometry=null;
+        var parent=latestAction.parent();
+        if(session!=null&&parent!=null&&parent.stage()!=null&&parent.choice()!=null) {
+            var history=session.history();
+            for(int stage=0;stage<history.size();stage++) {
+                var item=history.get(stage);
+                if(!item.id().equals(parent.stage()))continue;
+                for(int choice=0;choice<item.candidates().size();choice++) {
+                    if(item.candidates().get(choice).id().value().equals(parent.choice())) {
+                        geometry=artifacts.get(RuntimeRefinementDiagnostics.geometryName(stage,choice));
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+        var action=latestAction.artifact(terminal&&busy,activeEntry!=null&&activeEntry.entered(),geometry);
+        artifacts.put(action.name(),action);
+    }
+
     private BootstrapDiagnostic bootstrapDiagnostic;
     private AttemptMemoryLedger.Owner bootstrapDiagnosticMemory;
     private void beginBootstrapDiagnostics(TrackerMode engine,RefinementControls.Strength strength) {
         if(legacyContextSupplier==null&&nativeContextSupplier==null)return;
         if(bootstrapDiagnosticMemory!=null)bootstrapDiagnosticMemory.close();
-        bootstrapDiagnostic=new BootstrapDiagnostic(UUID.randomUUID(),bootstrapSourceHash(review.sourceIdentity()),engine,strength==null?"REFINE":"SMOOTH",strength==null?"unavailable":strength.name(),"RUNNING",OptionalLong.empty(),OptionalLong.empty(),List.of(),true,false,false,Optional.empty());
+        bootstrapDiagnostic=new BootstrapDiagnostic(latestAction==null?UUID.randomUUID():latestAction.id(),bootstrapSourceHash(review.sourceIdentity()),engine,strength==null?"REFINE":"SMOOTH",strength==null?"unavailable":strength.name(),"RUNNING",OptionalLong.empty(),OptionalLong.empty(),List.of(),true,false,false,Optional.empty());
         bootstrapDiagnosticMemory=rootMemory.child("bootstrap-diagnostic-slot");
         try{bootstrapDiagnosticMemory.reserve(BOOTSTRAP_DIAGNOSTIC_BYTES).adopt(bootstrapDiagnostic);}catch(AttemptMemoryLedger.ResourceLimitException limited){bootstrapDiagnosticMemory.close();bootstrapDiagnosticMemory=null;}
         if(!DiagnosticsRegistry.ownsRefinement(diagnosticOwner))diagnosticOwner=DiagnosticsRegistry.claimRefinement(this);
@@ -189,6 +255,7 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
         var failedWork=initialVisibleWork;
         initialVisibleWork=null;initialVisibleBudget=null;
         if(closed||!ownsPublication())return;
+        failEarlyAction(failure);
         boolean firstLimit=failure instanceof org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.GeometryWorkContext.LimitReached
             &&(bootstrapDiagnostic==null||!bootstrapDiagnostic.limitStackObserved());
         var trace=bootstrapFailureTrace(failure.getStackTrace(),firstLimit);
@@ -241,6 +308,7 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
         // This fallback deliberately has no authority receipt, generated geometry or lineage.
         var artifacts=new LinkedHashMap<String,Format15Artifact>();artifacts.put(geometry.name(),geometry);artifacts.put(settings.name(),settings);artifacts.put(status.name(),status);
         if(originalWork!=null)artifacts.put(originalWork.name(),originalWork);
+        addActionArtifact(artifacts,terminal);
         return new Format15Bundle("runtime-stepwise-preparation-v2",attempt.sourceHash(),settings.sha256(),artifacts);
     }
     private static String bootstrapSourceHash(String source) {
@@ -253,7 +321,7 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
     public long registryOwnedBytes(){return diagnosticMemory.registryOwnedBytes();}
     @Override public boolean isCurrent(){
         return !closed&&ownsPublication()&&diagnosticOwner!=null&&!diagnosticSealed
-            &&(bootstrapDiagnostic!=null||session!=null&&!nativeCatalogPresented);
+            &&(latestAction!=null||bootstrapDiagnostic!=null||session!=null&&!nativeCatalogPresented);
     }
     private void startDiagnostics() {
         if(closed||!ownsPublication()||legacyContextSupplier==null&&nativeContextSupplier==null)return;
@@ -408,6 +476,7 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
             var bundle=RuntimeRefinementDiagnostics.capture(root.authority(),session.history(),session.current(),session.id(),admittedRootChoice,
                 latest,result,availability,diagnosticState,reviewed,applied,context);
             var artifacts=new LinkedHashMap<>(bundle.artifacts());
+            addActionArtifact(artifacts,terminal);
             if(nativeOriginalWorkSupplier!=null)try {
                 var originalWork=nativeOriginalWorkSupplier.get();if(originalWork!=null&&originalWork.name().equals("original-native-work.json")&&originalWork.bytes().length<=65536)artifacts.put(originalWork.name(),originalWork);
             }catch(RuntimeException unavailable){PluginLog.verbose("Original retained native work unavailable: %s",unavailable.getClass().getSimpleName());}
@@ -489,6 +558,11 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
     }
     private void publishDiagnostics(OperationTicket ticket,AttemptProgress progress,RefinementAttemptDiagnostics.Publication publication,RefinementAttemptDiagnostics.Cause cause){
         if(closed||!ownsPublication()||!Objects.equals(active,ticket))return;
+        if(latestAction!=null&&DiagnosticsRegistry.ownsRefinement(diagnosticOwner)) {
+            latestAction.settle(progress.phase,publication,cause,activeEntry!=null&&activeEntry.entered(),
+                progress.nativeWork.map(RefinementAttemptDiagnostics.NativeWork::nativeCalls).orElse(OptionalInt.empty()));
+            DiagnosticsRegistry.invalidateRefinement(diagnosticOwner);
+        }
         if(progress.slot==null){diagnosticsAvailability=RefinementAttemptDiagnostics.Availability.UNAVAILABLE_BUDGET;return;}
         try {
             var snapshot=progress.snapshot(publication,cause);
@@ -760,6 +834,13 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
     }
     private void operate(TrackerMode engine,RefinementControls.Strength smoothing) {
         if(busy||closed||!ownsPublication())return;
+        cancellation=null;
+        beginActionDiagnostics(engine,smoothing);
+        continueOperation(engine,smoothing);
+    }
+
+    private void continueOperation(TrackerMode engine,RefinementControls.Strength smoothing) {
+        if(busy||closed||!ownsPublication())return;
         AttemptProgress preparing=null;
         try {
             boolean needsBootstrap=session==null||needsNativeRootPreparation();
@@ -769,6 +850,7 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
             }
             review.requireOriginalAttemptCurrent();confirmation=null;message="";
             if(needsBootstrap) {
+                if(latestAction!=null)latestAction.phase(RefinementActionDiagnostics.Phase.BOOTSTRAP);
                 var work=beginOwnedWork();
                 var bootstrapMemory=rootMemory.child("lazy-original-root");
                 try {
@@ -832,7 +914,7 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
                         finally {
                             busy=false;if(closed)releaseClosed();
                             settleWork(work);
-                            if(!closed){if(continueRefinement){operate(engine,smoothing);if(!busy)completeLifecycle(work,false);}else{try{present();}finally{completeLifecycle(work,false);}}}
+                            if(!closed){if(continueRefinement){continueOperation(engine,smoothing);if(!busy)completeLifecycle(work,false);}else{try{present();}finally{completeLifecycle(work,false);}}}
                         }
                     }));
                 return;
@@ -840,10 +922,16 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
             if(review instanceof ModernReviewRoot&&atRoot()&&!nativeSelected()) {
                 showCurrent();startDiagnostics();
             }
+            if(latestAction!=null)latestAction.phase(RefinementActionDiagnostics.Phase.SOURCE_VALIDATION);
             sourceContext.requireCurrent();
             if(smoothing!=null){startSmoothing(smoothing);return;}
-            var parent=new ParentReferenceBinder().bind(session.authority(),session.current().id(),selected());
+            var selectedParent=selected();
+            var parentStage=session.current().id();
+            bindActionParent(parentStage,selectedParent);
+            var parent=new ParentReferenceBinder().bind(session.authority(),parentStage,selectedParent);
+            if(latestAction!=null)latestAction.phase(RefinementActionDiagnostics.Phase.PREPARATION);
             var ticket=session.begin(engine);active=ticket;
+            if(latestAction!=null)latestAction.ticket(ticket);
             clearDiagnostics();
             long available=session.availablePayloadBytes();
             diagnosticsSlot=RefinementAttemptDiagnostics.Slot.open(rootMemory,available).orElse(null);
@@ -875,6 +963,7 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
             try{present();work=beginOwnedWork();if(lifecycle!=null)lifecycle.attachTicket(work,ticket);}
             catch(RuntimeException failed){busy=false;operation.close();publication.close();baseline.clear();throw failed;}
             CompletableFuture<Computed> computation;
+            if(latestAction!=null)latestAction.sentToWorker();
             try {computation=CompletableFuture.supplyAsync(()->compute(ticket,parent,plan,credentials,operation,publication,sourcePayload,original,allowance,probe,entry,progress,baseline,publishedParent,inheritedWork,inheritedBudget),executor);}
             catch(RuntimeException rejected){computation=CompletableFuture.failedFuture(rejected);}
             computation.whenComplete((completed,failure)->{baseline.clear();entry.workerReturned=true;dispatchCompletion(()->{
@@ -949,27 +1038,34 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
                 });});
         }catch(RuntimeException refused){
             if(session==null||needsNativeRootPreparation())bootstrapFailed(refused,true);
-            else if(preparing==null){
+            else {
+                failEarlyAction(refused);
+            }
+            if(session!=null&&!needsNativeRootPreparation()&&preparing==null){
                 computationEvidence="preparation; failed="+refused.getClass().getSimpleName()+"; phase=PREPARATION";
                 for(var frame:refused.getStackTrace())if(frame.getClassName().startsWith("org.openstreetmap.josm.plugins.wayheatmaptracer.")){computationEvidence+="; boundary="+frame.getClassName().substring(frame.getClassName().lastIndexOf('.')+1)+"."+frame.getMethodName()+":"+frame.getLineNumber();break;}
                 if(refused instanceof RefinementSession.Refused typed)computationEvidence+="; refusal="+typed.reason().name();
                 if(refused instanceof SmoothingParentBinder.Unavailable typed)computationEvidence+="; smoothing-binding="+typed.reason().name();
             }
             if(active!=null&&!busy){
+                var facts=RefinementAttemptDiagnostics.FailureFacts.capture(refused);
                 if(preparing!=null)publishDiagnostics(active,preparing,RefinementAttemptDiagnostics.Publication.REFUSED,
-                    refused instanceof AttemptMemoryLedger.ResourceLimitException||refused instanceof RefinementSession.Refused?RefinementAttemptDiagnostics.Cause.RESOURCE_LIMIT:RefinementAttemptDiagnostics.Cause.FAILED);
-                else {clearDiagnostics();diagnosticsAvailability=RefinementAttemptDiagnostics.Availability.UNAVAILABLE_BUDGET;}
-                session.fail(active,Outcome.FAILED);session.workerSettled(active);active=null;
+                    facts.resourceLimited()?RefinementAttemptDiagnostics.Cause.RESOURCE_LIMIT:RefinementAttemptDiagnostics.Cause.FAILED);
+                else clearDiagnostics();
+                session.fail(active,facts.resourceLimited()?Outcome.RESOURCE_LIMIT:Outcome.FAILED);session.workerSettled(active);active=null;activeProgress=null;
             }
             message=session==null||needsNativeRootPreparation()?bootstrapFailureMessage(refused):refused.getMessage();busy=false;present();
         }
     }
     private void startSmoothing(RefinementControls.Strength strength) {
         var ticket=session.beginSmoothing(strength==RefinementControls.Strength.STRONG?"Strong":"Medium");active=ticket;confirmation=null;
+        if(latestAction!=null)latestAction.ticket(ticket);
         var input=ticket.smoothingInput().orElseThrow();
         var parentStage=session.history().stream().filter(s->s.id().equals(input.unsmoothedParent())).findFirst().orElseThrow();
         var parent=parentStage.candidates().stream().filter(c->c.id().equals(input.unsmoothedChoice())).findFirst().orElseThrow();
+        bindActionParent(parentStage.id(),parent);
         var reference=new ParentReferenceBinder().bind(root.authority(),parentStage.id(),parent);
+        if(latestAction!=null)latestAction.phase(RefinementActionDiagnostics.Phase.PREPARATION);
         var source=parent.payload().nativeSourceBindings().get(reference.selectedSource());
         if(source==null&&root.originalConversion()!=null&&root.originalConversion().source().equals(reference.selectedSource()))
             source=root.originalConversion();
@@ -997,6 +1093,7 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
         try{present();work=beginOwnedWork();if(lifecycle!=null)lifecycle.attachTicket(work,ticket);}
         catch(RuntimeException failed){operation.close();publication.close();baseline.clear();busy=false;throw failed;}
         CompletableFuture<Computed> computation;
+        if(latestAction!=null)latestAction.sentToWorker();
         try{computation=CompletableFuture.supplyAsync(()->{
             var actual=retainedSource;
             if(actual==null){
@@ -1350,6 +1447,6 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
             &&metadata.paintedFrame().filter(LegacyVisibleSource.PaintedFrame::commonResolution).isPresent()
             &&review.originalResult().capturedHeatmap()!=null&&(intensity==null||intensity.usesColorMapping())&&!review.originalConfig().heatmap().aggregateAllColorSchemes();
     }
-    private void releaseClosed(){forwardNativeBranch=null;nativeDiagnosticContextMemory=null;bootstrapDiagnostic=null;if(bootstrapDiagnosticMemory!=null)bootstrapDiagnosticMemory.close();bootstrapDiagnosticMemory=null;latestDiagnostics=null;latestSmoothingReceipt=Optional.empty();latestSmoothingProtocol=Optional.empty();diagnosticsSlot=null;diagnosticsAvailability=RefinementAttemptDiagnostics.Availability.NONE;rootCompositionOwners.values().forEach(AttemptMemoryLedger.Owner::close);rootCompositionOwners.clear();diagnosticMemory.closeWorkflow();legacyDiagnosticContext=null;legacyContextSupplier=null;nativeDiagnosticContext=null;nativeContextSupplier=null;nativeContextFallback=null;nativeOriginalWorkSupplier=null;originalNativeContextChoice=null;ratingSupplier=null;pendingLegacyReview=null;pendingLegacyReviewMemory=null;retainedStages.clear();seed=null;root=null;preparedRoot=null;sourceContext=null;preparingSourceCurrent=()->{};session=null;confirmation=null;}
+    private void releaseClosed(){clearActionDiagnostics();forwardNativeBranch=null;nativeDiagnosticContextMemory=null;bootstrapDiagnostic=null;if(bootstrapDiagnosticMemory!=null)bootstrapDiagnosticMemory.close();bootstrapDiagnosticMemory=null;latestDiagnostics=null;latestSmoothingReceipt=Optional.empty();latestSmoothingProtocol=Optional.empty();diagnosticsSlot=null;diagnosticsAvailability=RefinementAttemptDiagnostics.Availability.NONE;rootCompositionOwners.values().forEach(AttemptMemoryLedger.Owner::close);rootCompositionOwners.clear();diagnosticMemory.closeWorkflow();legacyDiagnosticContext=null;legacyContextSupplier=null;nativeDiagnosticContext=null;nativeContextSupplier=null;nativeContextFallback=null;nativeOriginalWorkSupplier=null;originalNativeContextChoice=null;ratingSupplier=null;pendingLegacyReview=null;pendingLegacyReviewMemory=null;retainedStages.clear();seed=null;root=null;preparedRoot=null;sourceContext=null;preparingSourceCurrent=()->{};session=null;confirmation=null;}
     @Override public void close(){if(closed)return;if(isCurrent()&&!diagnosticSealed){if(!diagnosticState.equals("apply-failed"))diagnosticsChanged("cancelled");freezeDiagnostics(true,false);}closed=true;if(lifecycle!=null)lifecycle.close();workGate.release(this);if(cancellation!=null)cancellation.cancel();if(session!=null)session.close();if(forwardNativeBranch!=null)forwardNativeBranch.session().close();if(!busy)releaseClosed();}
 }

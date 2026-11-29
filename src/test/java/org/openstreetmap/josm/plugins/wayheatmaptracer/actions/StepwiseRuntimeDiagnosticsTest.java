@@ -69,6 +69,52 @@ class StepwiseRuntimeDiagnosticsTest {
    }finally{SwingUtilities.invokeAndWait(()->{if(workflow[0]!=null)workflow[0].close();if(review[0]!=null)review[0].close();owners.closeAll();});}
   }
  }
+ @org.junit.jupiter.params.ParameterizedTest
+ @org.junit.jupiter.params.provider.CsvSource({"refineA,CORRIDOR_AWARE,REFINE", "refineB,PROBABILISTIC,REFINE", "smooth,,SMOOTH"})
+ void reportsTheRequestedButtonWhenTheParentEdgeExitsTheOriginalEnvelope(String button,String engine,String operation) throws Exception {
+  var decoder=new TileDecoderClassifier();
+  try(var coordinator=new TileFetchCoordinator((request,credentials)->new TransportResponse(TileFetchStatus.SUCCESS_NETWORK,200,"image/png",paletteRidge(request.address()),null,Duration.ZERO,""),new ManagedTileCache(directory,decoder),decoder,TileReliabilityPolicy.defaults());
+      var owners=new PreviewSessionController<LiveBPreviewService.Computed>(SwingUtilities::invokeLater)) {
+   var work=new LinkedBlockingQueue<Runnable>();var publications=new LinkedBlockingQueue<Runnable>();var holder=new PaletteFixture[1];
+   try {
+    SwingUtilities.invokeAndWait(()->{
+     var f=paletteFixture(coordinator,owners,work,publications,false,true);holder[0]=f;
+     f.workflow().enableRuntimeDiagnostics(()->null);
+     click(f.workflow(),button);
+    });
+    settle(work,publications);
+    var f=holder[0];
+    assertTrue(work.isEmpty(),f.workflow()::computationEvidence);
+    SwingUtilities.invokeAndWait(()->{
+     assertFalse(f.workflow().busy());
+     assertFalse(f.workflow().nativeSelected());
+     assertEquals(0,f.workflow().actualNativeCalls());
+     assertEquals(f.review().originalResult().sourcePolyline().get(0),f.workflow().selectedGeometry().get(0));
+     assertEquals(2,f.workflow().selectedGeometry().size());
+     assertFalse(f.review().dataSet().isModified());
+    });
+    var root=new RefinementModels.Stage[1];
+    SwingUtilities.invokeAndWait(()->root[0]=f.workflow().currentStage());
+    var bundle=export(button);
+    assertTrue(bundle.artifactNames().contains("latest-refinement-action.json"),
+        ()->"The action could not bind its parent: "+f.workflow().computationEvidence());
+    var attempt=bundle.artifact("latest-refinement-action.json");
+    var json=jakarta.json.Json.createReader(new java.io.ByteArrayInputStream(attempt.bytes())).readObject();
+    assertEquals(operation,json.getString("operation"));
+    if(engine==null)assertTrue(json.isNull("requestedEngine"));else assertEquals(engine,json.getString("requestedEngine"));
+    assertEquals("PARENT_OUTSIDE_EDIT_ENVELOPE",json.getString("cause"));
+    assertEquals(0,json.getInt("nativeCalls"));
+    assertEquals(0,json.getJsonObject("parentEnvelopeRefusal").getInt("firstOffendingEdgeIndex"));
+    assertEquals(2,json.getJsonObject("parentEnvelopeRefusal").getInt("pointCount"));
+    SwingUtilities.invokeAndWait(()->click(f.workflow(),"refineB"));
+    assertTrue(work.isEmpty());
+    var latest=jakarta.json.Json.createReader(new java.io.ByteArrayInputStream(export(button+"-next").artifact("latest-refinement-action.json").bytes())).readObject();
+    assertEquals("PROBABILISTIC",latest.getString("requestedEngine"));
+    assertNotEquals(json.getString("attempt"),latest.getString("attempt"),"A new failed action supersedes the previous export");
+    SwingUtilities.invokeAndWait(()->assertSame(root[0],f.workflow().currentStage()));
+   } finally {SwingUtilities.invokeAndWait(()->{if(holder[0]!=null){holder[0].workflow().close();holder[0].review().close();}owners.closeAll();});}
+  }
+ }
  @Test void closingDuringOriginalContextPreparationCannotEraseTheNextOwnersExport() throws Exception {
   var decoder=new TileDecoderClassifier();
   try(var coordinator=new TileFetchCoordinator((request,credentials)->new TransportResponse(TileFetchStatus.SUCCESS_NETWORK,200,"image/png",ridge(request.address()),null,Duration.ZERO,""),new ManagedTileCache(directory,decoder),decoder,TileReliabilityPolicy.defaults());
@@ -254,14 +300,27 @@ class StepwiseRuntimeDiagnosticsTest {
   return paletteFixture(coordinator,owners,work,publications,false);
  }
  private static PaletteFixture paletteFixture(TileFetchCoordinator coordinator,PreviewSessionController<LiveBPreviewService.Computed> owners,LinkedBlockingQueue<Runnable> work,LinkedBlockingQueue<Runnable> publications,boolean requireReview) {
+  return paletteFixture(coordinator,owners,work,publications,requireReview,false);
+ }
+ private static PaletteFixture paletteFixture(TileFetchCoordinator coordinator,PreviewSessionController<LiveBPreviewService.Computed> owners,LinkedBlockingQueue<Runnable> work,LinkedBlockingQueue<Runnable> publications,boolean requireReview,boolean cornerCut) {
   var data=new org.openstreetmap.josm.data.osm.DataSet();var nodes=new ArrayList<org.openstreetmap.josm.data.osm.Node>();
-  for(int i=0;i<5;i++){var n=new org.openstreetmap.josm.data.osm.Node(new org.openstreetmap.josm.data.coor.LatLon(50.000018,14+(i-2)*.00028));data.addPrimitive(n);nodes.add(n);}
+  for(int i=0;i<5;i++){
+   double lat=cornerCut?50+Math.max(0,i-2)*.00018:50.000018;
+   double lon=14+(cornerCut?Math.min(i-2,0):i-2)*.00028;
+   var n=new org.openstreetmap.josm.data.osm.Node(new org.openstreetmap.josm.data.coor.LatLon(lat,lon));data.addPrimitive(n);nodes.add(n);
+  }
   var way=new org.openstreetmap.josm.data.osm.Way();way.put("highway","path");way.setNodes(nodes);data.addPrimitive(way);data.allPrimitives().forEach(p->p.setModified(false));data.setSelected(way);
   var selected=new org.openstreetmap.josm.plugins.wayheatmaptracer.model.SelectionContext(way,0,4,nodes,Set.of(nodes.get(0),nodes.get(4)));
   var config=org.openstreetmap.josm.plugins.wayheatmaptracer.model.AlignmentConfig.withoutCleanup(new org.openstreetmap.josm.plugins.wayheatmaptracer.model.ManagedHeatmapConfig("key","policy","signature","session","all","hot","",".*",org.openstreetmap.josm.plugins.wayheatmaptracer.model.AlignmentMode.PRECISE_SHAPE,
    org.openstreetmap.josm.plugins.wayheatmaptracer.model.TrackerMode.LEGACY_V02,false,false,false,true,false,false,false,true,false,false,7,4,3,org.openstreetmap.josm.plugins.wayheatmaptracer.model.InferenceMode.RAW_HIGH_RESOLUTION,15,15,7.01,1.56,org.openstreetmap.josm.plugins.wayheatmaptracer.model.IntensitySamplingMode.COLOR_MAPPING,7));
   var review=LegacyReviewOwner.begin(data,selected,config);var receipt=new TileHeatmapSampler.AcquisitionReceipt[1];
   var result=new AlignmentService(new TileHeatmapSampler(coordinator)).alignLegacyReviewed(selected,null,null,config,new AlignmentService.LegacyCaptureObserver(){public void managed(TileHeatmapSampler.AcquisitionReceipt actual){receipt[0]=actual;}});
+  if(cornerCut) {
+   // Two original endpoints belong to the corridor, but their diagonal cuts across the inside of the bend.
+   var diagonal=List.of(result.sourcePolyline().get(0),result.sourcePolyline().get(4));
+   var choice=result.candidates().get(0).withFinalPreviewGeometry(diagonal,Map.of());
+   result=new org.openstreetmap.josm.plugins.wayheatmaptracer.model.AlignmentResult(result.selection(),result.capturedHeatmap(),List.of(choice),result.sourcePolyline(),diagonal,result.nodeMoves(),result.diagnostics(),result.tileMosaics(),result.detectorAttempts(),List.of(choice));
+  }
   if(requireReview){
    // Synthetic review-required presentation metadata over factual acquired pixels and unchanged Legacy geometry.
    var choices=result.candidates().stream().map(c->c.withEvidence(c.evidence().withCorridorCoverage(new org.openstreetmap.josm.plugins.wayheatmaptracer.model.CorridorCoverage(true,false,4,4,1,0,3,0,0,0,0,0,false,"incomplete-longitudinal-corridor")))).toList();

@@ -13,6 +13,10 @@ public final class RuntimeRefinementDiagnostics {
     public record Applied(RefinementLineageCodec.CandidateKey selection,String identity,List<GeographicPoint> geometry) {
         public Applied {Objects.requireNonNull(selection);Objects.requireNonNull(identity);geometry=List.copyOf(geometry);if(geometry.size()<2)throw new IllegalArgumentException("Observed applied geometry unavailable");}
     }
+    public static String geometryName(int stageIndex,int choiceIndex) {
+        return "geometry/stage-"+stageIndex+"-choice-"+choiceIndex+".csv";
+    }
+
     public static Format15Bundle capture(RefinementRootAuthority authority,List<Stage> history,Stage current,SessionId session,
             String initialChoice,Optional<RefinementAttemptDiagnostics> latest,Optional<RefinementLineageCodec.CandidateKey> operationResult,
             RefinementAttemptDiagnostics.Availability availability,String state,Optional<RefinementLineageCodec.CandidateKey> reviewed,
@@ -27,7 +31,7 @@ public final class RuntimeRefinementDiagnostics {
             var stage=history.get(s);
             for(int c=0;c<stage.candidates().size();c++) {
                 var candidate=stage.candidates().get(c);
-                var artifact=Format15Artifact.text("geometry/stage-"+s+"-choice-"+c+".csv",candidate.payload().rootNoChangeReview().map(noChange->geographicGeometry(noChange.finalSelection().selectedGeometry())).orElseGet(()->projectedGeometry(authority.projectionCode(),candidate.payload().finalPreviewGeometry())));
+                var artifact=Format15Artifact.text(geometryName(s,c),candidate.payload().rootNoChangeReview().map(noChange->geographicGeometry(noChange.finalSelection().selectedGeometry())).orElseGet(()->projectedGeometry(authority.projectionCode(),candidate.payload().finalPreviewGeometry())));
                 geometry.put(new RefinementLineageCodec.CandidateKey(stage.id(),candidate.id()),artifact);artifacts.put(artifact.name(),artifact);
                 var rootState=candidate.payload().rootReviewState();
                 if(rootState.isPresent()) {
