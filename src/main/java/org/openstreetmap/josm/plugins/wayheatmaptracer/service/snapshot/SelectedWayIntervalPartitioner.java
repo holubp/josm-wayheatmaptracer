@@ -20,6 +20,7 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.model.NonTransportSemanti
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.OccurrenceRange;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.PrimitiveKey;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.SnapshotRole;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.PostprocessingValidationWork;
 
 /** Proves immutable manual-junction islands and partitions one selected way into owned ranges. */
 public final class SelectedWayIntervalPartitioner {
@@ -956,6 +957,7 @@ public final class SelectedWayIntervalPartitioner {
         }
 
         void add(PrimitiveKey key) {
+            PostprocessingValidationWork.visit();
             DetachedPrimitive primitive = snapshot.primitives().get(key);
             if (primitive != null) primitives.put(key, primitive);
             Set<PrimitiveKey> watched = snapshot.incomingReferrerWatches().get(key);
@@ -1005,6 +1007,7 @@ public final class SelectedWayIntervalPartitioner {
                 resourceExceeded = true;
                 return false;
             }
+            PostprocessingValidationWork.charge(amount);
             work += amount;
             return true;
         }

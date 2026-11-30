@@ -1,12 +1,14 @@
 package org.openstreetmap.josm.plugins.wayheatmaptracer.service.snapshot;
 
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.LongSupplier;
 
 import javax.swing.SwingUtilities;
 
 import org.openstreetmap.josm.data.osm.DataSet;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.AlignmentEditPlan;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.model.AlignmentMode;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.ClosureDescriptor;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.NetworkSnapshot;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.util.LockedApplyValidator;
@@ -32,6 +34,28 @@ public final class LiveNetworkSnapshotValidator implements LockedApplyValidator 
         this.liveSourceGeneration = Objects.requireNonNull(
             liveSourceGeneration, "liveSourceGeneration");
         requireExactAssociation(captured, expectedPlan);
+        if (captured.restrictsShapeInsertion()) {
+            var replacements = Set.copyOf(expectedPlan.disconnectedOccurrenceReplacements().values());
+            if ((!replacements.isEmpty() && expectedPlan.disconnectionGeometryMode() != AlignmentMode.MOVE_EXISTING_NODES)
+                    || expectedPlan.after().primitives().keySet().stream()
+                    .anyMatch(key -> !expectedPlan.before().primitives().containsKey(key) && !replacements.contains(key))) {
+                throw new IllegalArgumentException("Live Move authority forbids inserting shape nodes");
+            }
+        }
+        if (expectedPlan.moveChordFacts() != null
+                && (!captured.isOriginalLegacyMoveCapture() || captured.snapshot() != expectedPlan.before()
+                    || expectedPlan.moveChordPermit() == null || !expectedPlan.moveChordPermit().hasPublication())) {
+            throw new IllegalArgumentException("Move chord Apply requires its producer permission and original capture");
+        }
+    }
+
+    /** Verifies that the command uses this exact plan's authentic Move collision recapture. */
+    public void requireMoveChordCommand(DataSet dataset, AlignmentEditPlan plan) {
+        if (plan != expectedPlan || !captured.belongsTo(dataset)
+                || !captured.isOriginalLegacyMoveCapture() || plan.moveChordPermit() == null
+                || !plan.moveChordPermit().hasPublication()) {
+            throw new IllegalArgumentException("Move chord command is not bound to its original live capture");
+        }
     }
 
     /** Returns the exact captured dataset identity. */
@@ -59,12 +83,14 @@ public final class LiveNetworkSnapshotValidator implements LockedApplyValidator 
             throw new IllegalStateException("Live closure validation must execute on the EDT");
         }
         NetworkSnapshot expectedBefore = captured.snapshot();
-        if (!captured.belongsTo(dataSet) || !expectedPlan.equals(plan)
+        if (plan.moveChordFacts() != null) requireMoveChordCommand(dataSet, plan);
+        if (!captured.belongsTo(dataSet) || !matchesExpectedPlan(plan)
                 || requireSourceGeneration
                     && liveSourceGeneration.getAsLong() != expectedBefore.sourceGeneration()) {
             throw new IllegalStateException(
                 "Alignment plan, dataset, or source generation is stale");
         }
+        captured.requirePairedOriginalCurrent(dataSet);
         NetworkSnapshot current = captured.recapture(dataSet);
         if (!current.canonicalHash().equals(expectedBefore.canonicalHash())
                 || !org.openstreetmap.josm.plugins.wayheatmaptracer.model.NonTransportSemanticWitness
@@ -75,7 +101,7 @@ public final class LiveNetworkSnapshotValidator implements LockedApplyValidator 
 
     /** Rechecks only immutable OSM semantics; the command checks its exact applied primitives. */
     @Override public void validateUndoLocked(DataSet dataSet, AlignmentEditPlan plan) {
-        if (!SwingUtilities.isEventDispatchThread() || !captured.belongsTo(dataSet) || !expectedPlan.equals(plan)) {
+        if (!SwingUtilities.isEventDispatchThread() || !captured.belongsTo(dataSet) || !matchesExpectedPlan(plan)) {
             throw new IllegalStateException("Alignment Undo plan or dataset is stale");
         }
         if (plan.before().semanticWitness() != null) {
@@ -83,12 +109,16 @@ public final class LiveNetworkSnapshotValidator implements LockedApplyValidator 
         }
     }
 
+    private boolean matchesExpectedPlan(AlignmentEditPlan plan) {
+        return captured.requiresExactPlan() ? expectedPlan == plan : expectedPlan.equals(plan);
+    }
+
     private static void requireExactAssociation(
             NetworkSnapshotCapture.CapturedSnapshot captured, AlignmentEditPlan plan) {
         NetworkSnapshotCapture.Specification specification = captured.specification();
         NetworkSnapshot before = captured.snapshot();
         ClosureDescriptor closure = plan.before().closure();
-        if (!before.equals(plan.before())
+        if ((captured.requiresExactPlan() ? before != plan.before() : !before.equals(plan.before()))
                 || !specification.snapshotId().equals(before.snapshotId())
                 || !specification.datasetIdentity().equals(before.datasetIdentity())
                 || specification.sourceGeneration() != before.sourceGeneration()

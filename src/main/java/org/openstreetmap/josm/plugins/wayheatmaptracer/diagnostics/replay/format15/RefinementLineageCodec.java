@@ -8,6 +8,7 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.model.*;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.CorridorResourceLimitException.Metric;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.CorridorResourceLimitException.Reason;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.CorridorResourceLimitException;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.GeometryWorkContext.Kind;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.*;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementAttemptDiagnostics.FailureFacts;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementAttemptDiagnostics.FailureKind;
@@ -20,12 +21,13 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.CorridorE
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.TraceWorkUsage;
 
 /**
- * Coordinate-free, additive schema-1 history. Structural consistency and artifact hashes
+ * Coordinate-free history with versioned authority evidence. Structural consistency and artifact hashes
  * do not establish physical authority, frozen native input availability, or chain replay.
  * Invocation owners of replacement smoothing stages may no longer be retained.
  */
 public final class RefinementLineageCodec {
     public static final String ARTIFACT = "refinement-lineage.json";
+    public static final String FROZEN_ROOT_SETTINGS_ARTIFACT = "frozen-root-settings.json";
     public static final int MAX_BYTES = 2 * 1024 * 1024;
     private static final int MAX_ATTEMPTS = 512, MAX_STRING = 1024;
     private RefinementLineageCodec() { }
@@ -59,9 +61,19 @@ public final class RefinementLineageCodec {
         }
     }
     /** Successful factual operation summaries are copied only from candidate-owned payloads. */
-    public record SmoothingPublication(OperationTicket ticket,GeometryRef receipt,String parentIdentity) {
-        public SmoothingPublication {Objects.requireNonNull(ticket);Objects.requireNonNull(receipt);identity(parentIdentity);
-            if(ticket.kind()!=StageKind.SMOOTH||ticket.smoothingInput().isEmpty())throw invalid();}
+    public record SmoothingPublication(OperationTicket ticket, GeometryRef receipt, String parentIdentity,
+            Optional<InvocationOwner> invocationOwner) {
+        public SmoothingPublication(OperationTicket ticket, GeometryRef receipt, String parentIdentity) {
+            this(ticket,receipt,parentIdentity,Optional.empty());
+        }
+        public SmoothingPublication {
+            Objects.requireNonNull(ticket);Objects.requireNonNull(receipt);identity(parentIdentity);Objects.requireNonNull(invocationOwner);
+            if (ticket.kind()!=StageKind.SMOOTH || ticket.smoothingInput().isEmpty()) throw invalid();
+            invocationOwner.ifPresent(owner -> {
+                identity(owner.previewIdentity());
+                if (!owner.stage().equals(ticket.parent()) || !owner.choice().equals(ticket.choice())) throw invalid();
+            });
+        }
     }
     public record CandidateEntry(CandidateId id, String immutableIdentity, String nativeCandidateId,
             String sourcePalette, GeometryRef geometry, Optional<RefinementOperationReceipt> operation,Optional<SmoothingPublication> smoothingPublication) {
@@ -104,13 +116,39 @@ public final class RefinementLineageCodec {
     /** An independent latest unsuccessful attempt need not have produced a child or native work. */
     public record LatestPublication(RefinementAttemptDiagnostics diagnostic,CandidateKey resultingSelection) {
         public LatestPublication {Objects.requireNonNull(diagnostic);Objects.requireNonNull(resultingSelection);}
+        public boolean parentReferenceBound() {
+            return diagnostic.pipeline().isPresent() || diagnostic.publication()==RefinementAttemptDiagnostics.Publication.PUBLISHED
+                && diagnostic.binding().ticket().kind()==StageKind.SMOOTH;
+        }
     }
-    public record Document(Binding binding, OriginalOsm originalOsm, List<StageEntry> stages, Optional<RefinementOperationReceipt> latestAttempt,
-            Optional<LatestPublication> latestPublication) {
-        public Document(Binding binding,OriginalOsm originalOsm,List<StageEntry> stages,Optional<RefinementOperationReceipt> latestAttempt){this(binding,originalOsm,stages,latestAttempt,Optional.empty());}
+    /** Schema-2 observations. These descriptions cannot construct live edit authority. */
+    public record MixedHistory(AuthorityIdentity original, Map<StageId, AuthorityIdentity> stages,
+            Map<StageId, Invocation> invocations) {
+        public MixedHistory {
+            Objects.requireNonNull(original);
+            stages = Collections.unmodifiableMap(new LinkedHashMap<>(stages));
+            invocations = Collections.unmodifiableMap(new LinkedHashMap<>(invocations));
+        }
+    }
+
+    public record Document(Binding binding, OriginalOsm originalOsm, List<StageEntry> stages,
+            Optional<RefinementOperationReceipt> latestAttempt, Optional<LatestPublication> latestPublication,
+            Optional<MixedHistory> mixedHistory) {
+        public Document(Binding binding, OriginalOsm originalOsm, List<StageEntry> stages, Optional<RefinementOperationReceipt> latestAttempt) {
+            this(binding,originalOsm,stages,latestAttempt,Optional.empty());
+        }
+        public Document(Binding binding, OriginalOsm originalOsm, List<StageEntry> stages,
+                Optional<RefinementOperationReceipt> latestAttempt, Optional<LatestPublication> latestPublication) {
+            this(binding,originalOsm,stages,latestAttempt,latestPublication,Optional.empty());
+        }
         public Document {
-            Objects.requireNonNull(binding); Objects.requireNonNull(originalOsm); stages=List.copyOf(stages); Objects.requireNonNull(latestAttempt);Objects.requireNonNull(latestPublication);
-            validate(binding,originalOsm,stages,latestAttempt,latestPublication);
+            Objects.requireNonNull(binding); Objects.requireNonNull(originalOsm); stages=List.copyOf(stages);
+            Objects.requireNonNull(latestAttempt);Objects.requireNonNull(latestPublication);Objects.requireNonNull(mixedHistory);
+            validate(binding,originalOsm,stages,latestAttempt,latestPublication,mixedHistory);
+        }
+        public AlignmentMode effectiveMode(StageId stage) {
+            if (stages.stream().noneMatch(entry -> entry.id().equals(stage))) throw invalid();
+            return mixedHistory.map(history -> history.stages().get(stage).mode()).orElse(binding.mode());
         }
     }
 
@@ -131,6 +169,14 @@ public final class RefinementLineageCodec {
             SessionId session,String originalOsmIdentity,Format15Artifact originalGeometry,List<Stage> history,StageId current,
             Optional<RefinementOperationReceipt> latest,Map<CandidateKey,Format15Artifact> geometry,Optional<LatestPublication> publication,
             Map<CandidateKey,SmoothingPublication> smoothingPublications) {
+        return capture(build,sourceHash,settingsHash,mode,session,originalOsmIdentity,originalGeometry,history,current,
+            latest,geometry,publication,smoothingPublications,Optional.empty());
+    }
+
+    public static Document capture(String build,String sourceHash,String settingsHash,AlignmentMode mode,
+            SessionId session,String originalOsmIdentity,Format15Artifact originalGeometry,List<Stage> history,StageId current,
+            Optional<RefinementOperationReceipt> latest,Map<CandidateKey,Format15Artifact> geometry,Optional<LatestPublication> publication,
+            Map<CandidateKey,SmoothingPublication> smoothingPublications,Optional<MixedHistory> mixedHistory) {
         if(history==null || history.isEmpty() || history.size()>8 || geometry==null || originalGeometry==null) throw invalid();
         var originalOsm=new OriginalOsm(originalOsmIdentity,new GeometryRef(originalGeometry.name(),originalGeometry.sha256()));
         var entries=new ArrayList<StageEntry>(); var expected=new HashSet<CandidateKey>();
@@ -148,7 +194,7 @@ public final class RefinementLineageCodec {
         }
         if(!expected.equals(geometry.keySet())) throw invalid();
         var selected=history.stream().filter(s->s.id().equals(current)).findFirst().orElseThrow(RefinementLineageCodec::invalid).selected();
-        return new Document(new Binding(build,sourceHash,settingsHash,mode,session,history.get(0).id(),current,selected),originalOsm,entries,latest,publication);
+        return new Document(new Binding(build,sourceHash,settingsHash,mode,session,history.get(0).id(),current,selected),originalOsm,entries,latest,publication,mixedHistory);
     }
 
     /** Encodes a deterministic JSON artifact with an explicit schema and bounded content. */
@@ -166,10 +212,13 @@ public final class RefinementLineageCodec {
                 .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(artifact.bytes())).toString();
             checkNesting(content);
             Object parsed=new Format15ArchiveReader.JsonParser(content).parse();
-            var root=parsed instanceof Map<?,?> values&&values.containsKey("latestPublication")
-                ?fields(parsed,"schema","binding","originalOsm","stages","latestAttempt","latestPublication")
-                :fields(parsed,"schema","binding","originalOsm","stages","latestAttempt");
-            if(number(root.get("schema"))!=1) throw invalid();
+            if (!(parsed instanceof Map<?,?> topLevel)) throw invalid();
+            long schema = number(topLevel.get("schema"));
+            if (schema != 1 && schema != 2) throw invalid();
+            var keys = new ArrayList<>(List.of("schema","binding","originalOsm","stages","latestAttempt"));
+            if (topLevel.containsKey("latestPublication")) keys.add("latestPublication");
+            if (schema == 2) keys.add("mixedHistory");
+            var root = fields(parsed,keys.toArray(String[]::new));
             var b=fields(root.get("binding"),"build","source","settings","mode","session","root","current","currentChoice");
             var binding=new Binding(string(b.get("build")),string(b.get("source")),string(b.get("settings")),
                 enumeration(AlignmentMode.class,b.get("mode")),session(b.get("session")),stage(b.get("root")),
@@ -196,7 +245,8 @@ public final class RefinementLineageCodec {
                     candidate(s.get("selected")),smoothing(s.get("smoothingInput")),cs));
             }
             var latest=optionalReceipt(root.get("latestAttempt"));
-            return new Document(binding,originalOsm,entries,latest,readPublication(root.get("latestPublication"),latest));
+            return new Document(binding,originalOsm,entries,latest,readPublication(root.get("latestPublication"),latest),
+                schema == 2 ? Optional.of(readMixedHistory(root.get("mixedHistory"))) : Optional.empty());
         } catch (java.nio.charset.CharacterCodingException | RuntimeException error) {
             throw new IllegalArgumentException("Invalid refinement lineage",error);
         }
@@ -220,12 +270,28 @@ public final class RefinementLineageCodec {
         if(!b.buildIdentity().equals(bundle.buildIdentity()) || !b.sourceIdentityHash().equals(bundle.sourceIdentityHash())
                 || !b.parameterHash().equals(bundle.parameterHash()) || !b.current().equals(current)
                 || !b.currentChoice().equals(choice)) throw invalid();
+        document.mixedHistory().ifPresent(history -> validateFrozenRootSettings(history.original(),bundle));
         validateGeometry(document.originalOsm().geometry(),bundle);
         for(var s:document.stages()) for(var c:s.candidates()) {
             validateGeometry(c.geometry(),bundle);
             c.smoothingPublication().ifPresent(publication->validateSmoothingArtifact(s,c,publication,bundle));
         }
     }
+    private static void validateFrozenRootSettings(AuthorityIdentity original, Format15Bundle bundle) {
+        var artifact = bundle.artifacts().get(FROZEN_ROOT_SETTINGS_ARTIFACT);
+        if (artifact == null || artifact.sizeBytes() > MAX_BYTES || !artifact.sha256().equals(bundle.parameterHash())) throw invalid();
+        try {
+            var json = StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(artifact.bytes())).toString();
+            checkNesting(json);
+            if (!(new Format15ArchiveReader.JsonParser(json).parse() instanceof Map<?,?> properties)
+                    || number(properties.get("schema")) != 1 || !original.mode().name().equals(properties.get("effectiveGeometryMode"))
+                    || !original.settingsHash().equals(properties.get("originalSettingsIdentity"))) throw invalid();
+        } catch (java.nio.charset.CharacterCodingException malformed) {
+            throw invalid();
+        }
+    }
+
     private static void validateGeometry(GeometryRef reference,Format15Bundle bundle) {
         var actual=bundle.artifacts().get(reference.artifact());
         if(actual==null || !actual.sha256().equals(reference.sha256())) throw invalid();
@@ -240,6 +306,7 @@ public final class RefinementLineageCodec {
             Object decoded=new Format15ArchiveReader.JsonParser(text).parse();
             if(!(decoded instanceof Map<?,?> receipt))throw invalid();
             var ticket=publication.ticket();var preset=ticket.smoothingInput().orElseThrow().preset();
+            if (!publication.invocationOwner().equals(readInvocationOwner(receipt.get("invocationOwner")))) throw invalid();
             if(number(receipt.get("schema"))!=1||!stage.id().equals(stage(receipt.get("stage")))||!candidate.id().equals(candidate(receipt.get("choice")))
                     ||!candidate.geometry().artifact().equals(string(receipt.get("geometryArtifact")))||!candidate.geometry().sha256().equals(string(receipt.get("geometrySha256")))
                     ||!ticket.equals(readTicket(receipt.get("operationTicket")))||!publication.parentIdentity().equals(string(receipt.get("parentReferenceIdentity")))
@@ -261,15 +328,43 @@ public final class RefinementLineageCodec {
     }
     public static String operationTicketJson(OperationTicket ticket){return json(ticketMap(ticket));}
     private static Map<String,Object> smoothingPublicationMap(SmoothingPublication publication){
-        return map("ticket",ticketMap(publication.ticket()),"receipt",map("artifact",publication.receipt().artifact(),"sha256",publication.receipt().sha256()),"parentIdentity",publication.parentIdentity());
+        var data = map("ticket",ticketMap(publication.ticket()),"receipt",map("artifact",publication.receipt().artifact(),"sha256",publication.receipt().sha256()),"parentIdentity",publication.parentIdentity());
+        publication.invocationOwner().ifPresent(owner -> data.put("invocationOwner",invocationOwnerMap(owner)));
+        return data;
     }
     private static Optional<SmoothingPublication> readSmoothingPublication(Object value){
-        if(value==null)return Optional.empty();var publication=fields(value,"ticket","receipt","parentIdentity");var receipt=fields(publication.get("receipt"),"artifact","sha256");
-        return Optional.of(new SmoothingPublication(readTicket(publication.get("ticket")),new GeometryRef(string(receipt.get("artifact")),string(receipt.get("sha256"))),string(publication.get("parentIdentity"))));
+        if (value == null) return Optional.empty();
+        var publication = value instanceof Map<?,?> values && values.containsKey("invocationOwner")
+            ? fields(value,"ticket","receipt","parentIdentity","invocationOwner") : fields(value,"ticket","receipt","parentIdentity");
+        var receipt=fields(publication.get("receipt"),"artifact","sha256");
+        return Optional.of(new SmoothingPublication(readTicket(publication.get("ticket")),
+            new GeometryRef(string(receipt.get("artifact")),string(receipt.get("sha256"))),string(publication.get("parentIdentity")),
+            readInvocationOwner(publication.get("invocationOwner"))));
     }
 
-    private static void validate(Binding b,OriginalOsm original,List<StageEntry> stages,Optional<RefinementOperationReceipt> latest,Optional<LatestPublication> publication) {
+    public static String invocationOwnerJson(InvocationOwner owner) { return json(invocationOwnerMap(owner)); }
+
+    private static Map<String, Object> invocationOwnerMap(InvocationOwner owner) {
+        return map("stage",owner.stage().value().toString(),"choice",owner.choice().value(),"previewIdentity",owner.previewIdentity());
+    }
+
+    private static Optional<InvocationOwner> readInvocationOwner(Object value) {
+        if (value == null) return Optional.empty();
+        var owner = fields(value,"stage","choice","previewIdentity");
+        return Optional.of(new InvocationOwner(stage(owner.get("stage")),candidate(owner.get("choice")),string(owner.get("previewIdentity"))));
+    }
+
+    private static void validate(Binding b,OriginalOsm original,List<StageEntry> stages,Optional<RefinementOperationReceipt> latest,
+            Optional<LatestPublication> publication,Optional<MixedHistory> mixed) {
         if(stages.isEmpty() || stages.size()>8 || !stages.get(0).id().equals(b.root())) throw invalid();
+        if (mixed.isPresent()) {
+            var facts = mixed.orElseThrow();
+            validateAuthority(facts.original());
+            if (facts.original().mode() != b.mode() || !facts.original().networkHash().equals(original.immutableIdentity())
+                    || !facts.stages().keySet().equals(stages.stream().map(StageEntry::id).collect(java.util.stream.Collectors.toSet()))
+                    || !facts.original().equals(facts.stages().get(b.root()))
+                    || facts.invocations().size() != stages.size() - 1 || facts.invocations().containsKey(b.root())) throw invalid();
+        }
         var retained=new LinkedHashMap<StageId,StageEntry>();
         var allIds=new HashSet<StageId>(); for(var s:stages) allIds.add(s.id());
         var sequences=new HashMap<Long,RefinementOperationReceipt>(); long lastSequence=0; int totalAttemptCopies=0;
@@ -288,17 +383,39 @@ public final class RefinementLineageCodec {
                 }
             }
             long stageSequence=0;
+            var invocation = mixed.map(facts -> facts.invocations().get(s.id())).orElse(null);
+            var expectedMode = mixed.map(facts -> facts.stages().get(s.id()).mode()).orElse(b.mode());
+            if (mixed.isPresent() && index > 0) {
+                if (invocation == null) throw invalid();
+                var t = invocation.ticket();
+                validateInvocation(b, mixed.orElseThrow(), retained, invocation);
+                if (!invocation.target().equals(Optional.of(mixed.orElseThrow().stages().get(s.id())))
+                        || t.kind() != s.kind() || t.engine() != s.engine() || !t.smoothingInput().equals(s.smoothingInput())
+                        || !s.parent().orElseThrow().equals(t.smoothingInput().map(SmoothingInput::unsmoothedParent).orElse(t.parent()))
+                        || !s.parentChoice().orElseThrow().equals(t.smoothingInput().map(SmoothingInput::unsmoothedChoice).orElse(t.choice())))
+                    throw invalid();
+                stageSequence = t.sequence();
+            }
+            if (mixed.isPresent() && s.kind()==StageKind.SMOOTH
+                    && s.candidates().stream().anyMatch(c -> c.smoothingPublication().isEmpty())) throw invalid();
             for(var c:s.candidates())if(c.smoothingPublication().isPresent()) {
                 if(index==0||s.kind()!=StageKind.SMOOTH)throw invalid();
-                var t=c.smoothingPublication().orElseThrow().ticket();var input=t.smoothingInput().orElseThrow();
-                if(!t.session().equals(b.session())||t.mode()!=b.mode()||t.engine()!=s.engine()||!s.smoothingInput().equals(t.smoothingInput())
+                var smoothing = c.smoothingPublication().orElseThrow();
+                var t=smoothing.ticket();var input=t.smoothingInput().orElseThrow();
+                if (smoothing.invocationOwner().isPresent() != mixed.isPresent()
+                        || invocation != null && smoothing.invocationOwner().filter(owner ->
+                            owner.previewIdentity().equals(invocation.parentPreviewIdentity())).isEmpty()) throw invalid();
+                if(!t.session().equals(b.session())||t.mode()!=expectedMode||t.preciseTransition()||t.engine()!=s.engine()
+                        ||invocation!=null&&(!t.equals(invocation.ticket())
+                            ||!c.smoothingPublication().orElseThrow().parentIdentity().equals(invocation.parentReferenceIdentity()))||!s.smoothingInput().equals(t.smoothingInput())
                         ||!s.parent().orElseThrow().equals(input.unsmoothedParent())||!s.parentChoice().orElseThrow().equals(input.unsmoothedChoice())
                         ||stageSequence!=0&&stageSequence!=t.sequence())throw invalid();
                 stageSequence=t.sequence();
             }
             for(var c:s.candidates()) if(c.operation().isPresent()) {
                 if(index==0) throw invalid();
-                var r=c.operation().get(); validateReceipt(r,b,retained);
+                var r=c.operation().get(); validateReceipt(r,b,retained,expectedMode,Optional.ofNullable(invocation));
+                if (mixed.isPresent() && !r.originalNetworkHash().equals(original.immutableIdentity())) throw invalid();
                 totalAttemptCopies+=r.attempts().size(); if(totalAttemptCopies>4096) throw invalid();
                 var t=r.ticket();
                 var input=t.smoothingInput().map(SmoothingInput::unsmoothedParent).orElse(t.parent());
@@ -319,18 +436,66 @@ public final class RefinementLineageCodec {
         requireChoice(retained,b.current(),b.currentChoice());
         if(!retained.get(b.current()).selected().equals(b.currentChoice())) throw invalid();
         if(publication.isPresent()) {
-            validatePublication(b,original,retained,sequences,lastSequence,latest,publication.get());
+            validatePublication(b,original,retained,sequences,lastSequence,latest,publication.get(),mixed);
         } else if(latest.isPresent()) {
-            var r=latest.get(); validateReceipt(r,b,retained);
+            var r=latest.get();
+            if (mixed.isPresent()) throw invalid();
+            validateReceipt(r,b,retained,b.mode(),Optional.empty());
             requireChoice(retained,r.ticket().parent(),r.ticket().choice());
             if(r.outcome()==Outcome.COMPLETE || r.outcome()==Outcome.PARTIAL
                     || sequences.containsKey(r.ticket().sequence()) || r.ticket().sequence()<=lastSequence) throw invalid();
         }
     }
+    private static void validateAuthority(AuthorityIdentity authority) {
+        Format15Safety.requiredHash(authority.networkHash(),"network hash");
+        Format15Safety.requiredHash(authority.settingsHash(),"settings hash");
+        identity(authority.partitionIdentity());
+    }
+
+    private static void validateInvocation(Binding header, MixedHistory facts, Map<StageId, StageEntry> retained,
+            Invocation invocation) {
+        var ticket = invocation.ticket();
+        if (!ticket.session().equals(header.session())) throw invalid();
+        validateAuthority(invocation.source());
+        identity(invocation.parentPreviewIdentity());identity(invocation.parentReferenceIdentity());
+        var actualOwner = retained.get(ticket.parent());
+        StageId authorityOwner = ticket.parent();
+        if (actualOwner == null && ticket.smoothingInput().isPresent()) {
+            // Replacement discards the prior smoothing stage. The retained unsmoothed parent
+            // still owns its exact mode and authority.
+            authorityOwner = ticket.smoothingInput().orElseThrow().unsmoothedParent();
+        } else {
+            requireChoice(retained,ticket.parent(),ticket.choice());
+            if (actualOwner.candidates().stream().noneMatch(choice -> choice.id().equals(ticket.choice())
+                    && choice.immutableIdentity().equals(invocation.parentPreviewIdentity()))) throw invalid();
+        }
+        if (!invocation.source().equals(facts.stages().get(authorityOwner))) throw invalid();
+        if (ticket.preciseTransition()) {
+            if (invocation.source().mode() != AlignmentMode.MOVE_EXISTING_NODES
+                    || ticket.mode() != AlignmentMode.PRECISE_SHAPE || ticket.kind() == StageKind.SMOOTH) throw invalid();
+            invocation.target().ifPresent(target -> {
+                // Native Move can have the same detached graph as Precise. The live
+                // insertion restriction is receipt-owned, while settings bind the mode.
+                if (target.mode() != ticket.mode() || target.settingsHash().equals(invocation.source().settingsHash())) throw invalid();
+            });
+        } else if (ticket.mode() != invocation.source().mode()
+                || !invocation.target().equals(Optional.of(invocation.source()))) throw invalid();
+        invocation.target().ifPresent(RefinementLineageCodec::validateAuthority);
+    }
+
     private static void validatePublication(Binding b,OriginalOsm original,Map<StageId,StageEntry> retained,
-            Map<Long,RefinementOperationReceipt> sequences,long lastSequence,Optional<RefinementOperationReceipt> latest,LatestPublication state) {
+            Map<Long,RefinementOperationReceipt> sequences,long lastSequence,Optional<RefinementOperationReceipt> latest,LatestPublication state,
+            Optional<MixedHistory> mixed) {
         var diagnostic=state.diagnostic();var binding=diagnostic.binding();var ticket=binding.ticket();
-        if(!ticket.session().equals(b.session())||ticket.mode()!=b.mode()||!binding.rootStage().equals(b.root())
+        var invocation = binding.invocation();
+        if (mixed.isPresent() != invocation.isPresent() || mixed.isEmpty() && ticket.preciseTransition()) throw invalid();
+        invocation.ifPresent(value -> {
+            var facts = mixed.orElseThrow();
+            validateInvocation(b,facts,retained,value);
+            if (!facts.original().partitionIdentity().equals(binding.frozenGeometryIdentity())) throw invalid();
+        });
+        var expectedMode = invocation.map(value -> value.ticket().mode()).orElse(b.mode());
+        if(!ticket.session().equals(b.session())||ticket.mode()!=expectedMode||!binding.rootStage().equals(b.root())
                 ||!Format15Safety.sha256(binding.rootSourceIdentity()).equals(b.sourceIdentityHash())
                 ||!binding.rootParameterHash().equals(b.parameterHash())||!binding.originalNetworkHash().equals(original.immutableIdentity())
                 ||!diagnostic.pipeline().equals(latest))throw invalid();
@@ -343,12 +508,14 @@ public final class RefinementLineageCodec {
         } else requireChoice(retained,ticket.parent(),ticket.choice());
         requireChoice(retained,state.resultingSelection().stage(),state.resultingSelection().candidate());
         for(var receipt:sequences.values())if(!receipt.originalNetworkHash().equals(binding.originalNetworkHash()))throw invalid();
-        latest.ifPresent(receipt->{validateReceipt(receipt,b,retained);if(!receipt.ticket().equals(ticket)||!receipt.parentIdentity().equals(binding.parentIdentity())
+        latest.ifPresent(receipt->{validateReceipt(receipt,b,retained,expectedMode,invocation);if(!receipt.ticket().equals(ticket)||!receipt.parentIdentity().equals(binding.parentIdentity())
             ||!receipt.originalNetworkHash().equals(binding.originalNetworkHash()))throw invalid();});
         var disposition=diagnostic.publication();var cause=diagnostic.cause();
         if(disposition==RefinementAttemptDiagnostics.Publication.PUBLISHED) {
             StageId newest=null;for(var retainedStage:retained.keySet())newest=retainedStage;
             var publishedStage=retained.get(state.resultingSelection().stage());
+            if (mixed.isPresent() && !invocation.equals(Optional.ofNullable(
+                    mixed.orElseThrow().invocations().get(publishedStage.id())))) throw invalid();
             boolean gaussianPublication=ticket.kind()==StageKind.SMOOTH&&publishedStage.candidates().stream()
                 .filter(c->c.id().equals(state.resultingSelection().candidate())).anyMatch(c->c.smoothingPublication().isPresent());
             // Historical generic operation metadata stays readable; absence never supplies a
@@ -363,8 +530,10 @@ public final class RefinementLineageCodec {
                 if(!actual.ticket().equals(ticket)||!actual.parentIdentity().equals(binding.parentIdentity()))throw invalid();
                 return;
             }
-            if(!diagnostic.materializationComplete()||latest.isEmpty()||cause!=RefinementAttemptDiagnostics.Cause.NONE||diagnostic.phase()!=RefinementAttemptDiagnostics.Phase.PUBLICATION
-                    ||ticket.sequence()!=lastSequence||!state.resultingSelection().stage().equals(newest)||!latest.get().equals(sequences.get(ticket.sequence())))throw invalid();
+            if (!diagnostic.materializationComplete() || cause!=RefinementAttemptDiagnostics.Cause.NONE
+                    || diagnostic.phase()!=RefinementAttemptDiagnostics.Phase.PUBLICATION || ticket.sequence()!=lastSequence
+                    || !state.resultingSelection().stage().equals(newest) || latest.isEmpty() && mixed.isEmpty()
+                    || !latest.equals(Optional.ofNullable(sequences.get(ticket.sequence())))) throw invalid();
             var stage=retained.get(state.resultingSelection().stage());
             if(stage.kind()!=ticket.kind()||stage.engine()!=ticket.engine()||!stage.parent().equals(Optional.of(ticket.smoothingInput().map(SmoothingInput::unsmoothedParent).orElse(ticket.parent())))
                     ||!stage.parentChoice().equals(Optional.of(ticket.smoothingInput().map(SmoothingInput::unsmoothedChoice).orElse(ticket.choice())))
@@ -380,9 +549,18 @@ public final class RefinementLineageCodec {
         var stage=retained.get(id);
         if(stage==null || stage.candidates().stream().noneMatch(c->c.id().equals(choice))) throw invalid();
     }
-    private static void validateReceipt(RefinementOperationReceipt r,Binding b,Map<StageId,StageEntry> retained) {
+    private static void validateReceipt(RefinementOperationReceipt r,Binding b,Map<StageId,StageEntry> retained,
+            AlignmentMode mode,Optional<Invocation> facts) {
         var t=r.ticket();
-        if(!t.session().equals(b.session()) || t.mode()!=b.mode() || r.attempts().size()>MAX_ATTEMPTS) throw invalid();
+        if(!t.session().equals(b.session()) || t.mode()!=mode || r.attempts().size()>MAX_ATTEMPTS) throw invalid();
+        if (facts.isEmpty() && (t.preciseTransition() || r.targetNetworkHash().isPresent())) throw invalid();
+        facts.ifPresent(invocation -> {
+            if (!t.equals(invocation.ticket()) || !r.parentIdentity().equals(invocation.parentReferenceIdentity())) throw invalid();
+            if (t.preciseTransition() || invocation.source().mode() != b.mode()) {
+                if (r.targetNetworkHash().isEmpty()
+                        || !r.targetNetworkHash().equals(invocation.target().map(AuthorityIdentity::networkHash))) throw invalid();
+            } else if (r.targetNetworkHash().isPresent()) throw invalid();
+        });
         text(t.choice().value()); identity(r.parentIdentity()); Format15Safety.requiredHash(r.originalNetworkHash(),"original network hash");
         Objects.requireNonNull(r.outcome()); Objects.requireNonNull(r.actualWork());
         if(t.smoothingInput().isPresent()) {
@@ -447,28 +625,82 @@ public final class RefinementLineageCodec {
                 "parentChoice",s.parentChoice().map(CandidateId::value).orElse(null),"kind",s.kind().name(),"engine",s.engine().name(),
                 "selected",s.selected().value(),"smoothingInput",smoothingMap(s.smoothingInput()),"candidates",cs));
         }
-        var result=map("schema",1,"originalOsm",map("identity",d.originalOsm().immutableIdentity(),
+        var result=map("schema",d.mixedHistory().isPresent()?2:1,"originalOsm",map("identity",d.originalOsm().immutableIdentity(),
             "geometry",map("artifact",d.originalOsm().geometry().artifact(),"sha256",d.originalOsm().geometry().sha256())),"binding",map("build",b.buildIdentity(),"source",b.sourceIdentityHash(),"settings",b.parameterHash(),
             "mode",b.mode().name(),"session",b.session().value().toString(),"root",b.root().value().toString(),
             "current",b.current().value().toString(),"currentChoice",b.currentChoice().value()),"stages",stages,
             "latestAttempt",d.latestAttempt().map(RefinementLineageCodec::receiptMap).orElse(null));
+        d.mixedHistory().ifPresent(mixed -> result.put("mixedHistory",mixedHistoryMap(d.stages(),mixed)));
         d.latestPublication().ifPresent(state->result.put("latestPublication",publicationMap(state)));return result;
     }
+    private static Map<String, Object> mixedHistoryMap(List<StageEntry> stages, MixedHistory mixed) {
+        var entries = stages.stream().map(stage -> map("stage",stage.id().value().toString(),
+            "authority",authorityMap(mixed.stages().get(stage.id())),
+            "invocation",Optional.ofNullable(mixed.invocations().get(stage.id())).map(RefinementLineageCodec::invocationMap).orElse(null))).toList();
+        return map("original",authorityMap(mixed.original()),"stages",entries);
+    }
+
+    private static MixedHistory readMixedHistory(Object value) {
+        var mixed = fields(value,"original","stages");
+        var authorities = new LinkedHashMap<StageId,AuthorityIdentity>();
+        var invocations = new LinkedHashMap<StageId,Invocation>();
+        for (var item : array(mixed.get("stages"),8)) {
+            var entry = fields(item,"stage","authority","invocation");
+            var id = stage(entry.get("stage"));
+            if (authorities.put(id,readAuthority(entry.get("authority"))) != null) throw invalid();
+            readInvocation(entry.get("invocation")).ifPresent(invocation -> invocations.put(id,invocation));
+        }
+        return new MixedHistory(readAuthority(mixed.get("original")),authorities,invocations);
+    }
+
+    private static Map<String, Object> authorityMap(AuthorityIdentity authority) {
+        return map("mode",authority.mode().name(),"networkHash",authority.networkHash(),
+            "settingsHash",authority.settingsHash(),"partitionIdentity",authority.partitionIdentity());
+    }
+
+    private static AuthorityIdentity readAuthority(Object value) {
+        var a = fields(value,"mode","networkHash","settingsHash","partitionIdentity");
+        return new AuthorityIdentity(enumeration(AlignmentMode.class,a.get("mode")),string(a.get("networkHash")),
+            string(a.get("settingsHash")),string(a.get("partitionIdentity")));
+    }
+
+    private static Map<String, Object> invocationMap(Invocation invocation) {
+        return map("ticket",ticketMap(invocation.ticket()),"sourceAuthority",authorityMap(invocation.source()),
+            "targetAuthority",invocation.target().map(RefinementLineageCodec::authorityMap).orElse(null),
+            "parentPreviewIdentity",invocation.parentPreviewIdentity(),"parentReferenceIdentity",invocation.parentReferenceIdentity());
+    }
+
+    private static Optional<Invocation> readInvocation(Object value) {
+        if (value == null) return Optional.empty();
+        var invocation = fields(value,"ticket","sourceAuthority","targetAuthority","parentPreviewIdentity","parentReferenceIdentity");
+        return Optional.of(new Invocation(readTicket(invocation.get("ticket")),readAuthority(invocation.get("sourceAuthority")),
+            Optional.ofNullable(invocation.get("targetAuthority")).map(RefinementLineageCodec::readAuthority),
+            string(invocation.get("parentPreviewIdentity")),string(invocation.get("parentReferenceIdentity"))));
+    }
+
     private static Map<String,Object> publicationMap(LatestPublication state) {
         var d=state.diagnostic();var b=d.binding();
         var result=map("ticket",ticketMap(b.ticket()),"root",b.rootStage().value().toString(),"sourceIdentity",b.rootSourceIdentity(),
             "originalNetworkHash",b.originalNetworkHash(),"rootParameters",b.rootParameterHash(),"frozenGeometry",b.frozenGeometryIdentity(),"parentIdentity",b.parentIdentity(),
             "publication",d.publication().name(),"phase",d.phase().name(),"cause",d.cause().name(),"refusals",d.materializationRefusals(),"refusalsComplete",d.materializationComplete(),
             "resultStage",state.resultingSelection().stage().value().toString(),"resultChoice",state.resultingSelection().candidate().value());
+        b.invocation().ifPresent(invocation -> {
+            result.put("invocation",invocationMap(invocation));
+            result.put("parentReferenceBound",state.parentReferenceBound());
+        });
         d.sourcePreparation().ifPresent(work->result.put("sourcePreparation",sourcePreparationMap(work)));return result;
     }
     private static Map<String,Object> sourcePreparationMap(RefinementAttemptDiagnostics.SourcePreparationWork work) {
-        var counters=new LinkedHashMap<String,Object>();for(var kind:org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.GeometryWorkContext.Kind.values())counters.put(kind.name(),work.counters().get(kind));
+        var counters=new LinkedHashMap<String,Object>();
+        for (var kind : Kind.values()) {
+            if (work.counters().containsKey(kind)) counters.put(kind.name(),work.counters().get(kind));
+        }
         Object source=work.failedSource().map(s->map("palette",s.palette(),"mapping",s.mapping(),"aggregate",s.aggregate(),"unavailable",s.unavailableReason())).orElse(null);
         Object nativeWork=work.nativeWork().map(n->map("outcome",n.outcome().name(),"work",workMap(n.actualWork()),"calls",n.nativeCalls().isPresent()?n.nativeCalls().getAsInt():null)).orElse(null);
         var result=map("phase","SOURCE_PREPARATION","cause",work.cause().name(),"visits",work.visits(),"counters",counters,"failedSource",source,"nativeWork",nativeWork);
         result.put("failure",work.failure().map(RefinementLineageCodec::sourceFailureMap).orElse(null));
         if(work.maximumVisits().isPresent())result.put("maximumVisits",work.maximumVisits().getAsLong());
+        if(work.confirmedResourceRetry()) result.put("confirmedResourceRetry",true);
         work.sourceFacts().ifPresent(f->result.put("sourceFacts",map("ticket",ticketMap(f.ticket()),"sourceIdentityHash",f.sourceIdentityHash(),"sourceKind",f.sourceKind().name(),"coverage",f.coverage().name(),
             "planHash",f.planHash(),"frameHash",f.frameHash(),"inputHash",f.inputHash(),"frameRole",f.frameRole().name(),"frameWidth",f.frameWidth(),"frameHeight",f.frameHeight(),
             "outputGridWidth",f.outputGridWidth(),"outputGridHeight",f.outputGridHeight(),"sourceRevision",f.sourceRevision(),"captureAuxiliaryVisits",f.captureAuxiliaryVisits().isPresent()?f.captureAuxiliaryVisits().getAsLong():null)));
@@ -476,13 +708,19 @@ public final class RefinementLineageCodec {
     }
     private static Optional<RefinementAttemptDiagnostics.SourcePreparationWork> readSourcePreparation(Object value) {
         if(value==null)return Optional.empty();
-        var keys=new ArrayList<>(List.of("phase","cause","visits","counters","failedSource","nativeWork"));if(value instanceof Map<?,?> m){if(m.containsKey("sourceFacts"))keys.add("sourceFacts");if(m.containsKey("maximumVisits"))keys.add("maximumVisits");if(m.containsKey("failure"))keys.add("failure");}
+        var keys=new ArrayList<>(List.of("phase","cause","visits","counters","failedSource","nativeWork"));if(value instanceof Map<?,?> m){if(m.containsKey("sourceFacts"))keys.add("sourceFacts");if(m.containsKey("maximumVisits"))keys.add("maximumVisits");if(m.containsKey("failure"))keys.add("failure");if(m.containsKey("confirmedResourceRetry"))keys.add("confirmedResourceRetry");}
         var p=fields(value,keys.toArray(String[]::new));if(!"SOURCE_PREPARATION".equals(p.get("phase")))throw invalid();
-        var kinds=org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.GeometryWorkContext.Kind.values();var names=Arrays.stream(kinds).map(Enum::name).toArray(String[]::new);var raw=fields(p.get("counters"),names);
-        var counters=new EnumMap<org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.GeometryWorkContext.Kind,Long>(org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.GeometryWorkContext.Kind.class);for(var kind:kinds)counters.put(kind,number(raw.get(kind.name())));
+        // Preserve the original inventory. Historical archives cannot measure placement work.
+        var kinds=new ArrayList<>(List.of(Kind.COPY,Kind.MAP,Kind.HASH,Kind.BIND,Kind.RESERVATION));
+        if (p.get("counters") instanceof Map<?,?> saved && saved.containsKey(Kind.MOVE_FIT.name()))
+            kinds.add(Kind.MOVE_FIT);
+        var raw=fields(p.get("counters"),kinds.stream().map(Enum::name).toArray(String[]::new));
+        var counters=new EnumMap<Kind,Long>(Kind.class);
+        for (var kind : kinds) counters.put(kind,number(raw.get(kind.name())));
         Optional<RefinementSourcePlanner.SourceRequest> source=Optional.empty();if(p.get("failedSource")!=null){var v=fields(p.get("failedSource"),"palette","mapping","aggregate","unavailable");if(!(v.get("aggregate") instanceof Boolean))throw invalid();source=Optional.of(new RefinementSourcePlanner.SourceRequest(string(v.get("palette")),string(v.get("mapping")),(Boolean)v.get("aggregate"),string(v.get("unavailable"))));}
         Optional<RefinementAttemptDiagnostics.NativeWork> nativeWork=Optional.empty();if(p.get("nativeWork")!=null){var v=fields(p.get("nativeWork"),"outcome","work","calls");nativeWork=Optional.of(new RefinementAttemptDiagnostics.NativeWork(enumeration(Outcome.class,v.get("outcome")),work(v.get("work")),v.get("calls")==null?OptionalInt.empty():OptionalInt.of(integer(v.get("calls")))));}
-        return Optional.of(new RefinementAttemptDiagnostics.SourcePreparationWork(enumeration(RefinementAttemptDiagnostics.Cause.class,p.get("cause")),number(p.get("visits")),counters,source,nativeWork,readSourceFacts(p.get("sourceFacts")),p.get("maximumVisits")==null?OptionalLong.empty():OptionalLong.of(number(p.get("maximumVisits"))),readSourceFailure(p.get("failure"))));
+        if(p.containsKey("confirmedResourceRetry")&&!Boolean.TRUE.equals(p.get("confirmedResourceRetry")))throw invalid();
+        return Optional.of(new RefinementAttemptDiagnostics.SourcePreparationWork(enumeration(RefinementAttemptDiagnostics.Cause.class,p.get("cause")),number(p.get("visits")),counters,source,nativeWork,readSourceFacts(p.get("sourceFacts")),p.get("maximumVisits")==null?OptionalLong.empty():OptionalLong.of(number(p.get("maximumVisits"))),readSourceFailure(p.get("failure")),p.containsKey("confirmedResourceRetry")));
     }
     private static Map<String,Object> sourceFailureMap(SourceFailure failure) {
         var facts=failure.facts();
@@ -521,13 +759,18 @@ public final class RefinementLineageCodec {
         var keys=new ArrayList<>(List.of("ticket","root","sourceIdentity","originalNetworkHash","rootParameters","frozenGeometry","parentIdentity","publication","phase","cause","refusals","resultStage","resultChoice"));
         if(hasCompleteness)keys.add("refusalsComplete");
         if(value instanceof Map<?,?> values&&values.containsKey("sourcePreparation"))keys.add("sourcePreparation");
+        if (value instanceof Map<?,?> values && values.containsKey("invocation")) {
+            keys.add("invocation");keys.add("parentReferenceBound");
+        }
         var p=fields(value,keys.toArray(String[]::new));
         if(hasCompleteness && !(p.get("refusalsComplete") instanceof Boolean))throw invalid();
         var binding=new RefinementAttemptDiagnostics.Binding(readTicket(p.get("ticket")),stage(p.get("root")),string(p.get("sourceIdentity")),string(p.get("originalNetworkHash")),
-            string(p.get("rootParameters")),string(p.get("frozenGeometry")),string(p.get("parentIdentity")));
+            string(p.get("rootParameters")),string(p.get("frozenGeometry")),string(p.get("parentIdentity")),readInvocation(p.get("invocation")));
         var diagnostic=new RefinementAttemptDiagnostics(binding,receipt,enumeration(RefinementAttemptDiagnostics.Publication.class,p.get("publication")),
             enumeration(RefinementAttemptDiagnostics.Phase.class,p.get("phase")),enumeration(RefinementAttemptDiagnostics.Cause.class,p.get("cause")),integer(p.get("refusals")),!hasCompleteness || (Boolean)p.get("refusalsComplete"),readSourcePreparation(p.get("sourcePreparation")));
-        return Optional.of(new LatestPublication(diagnostic,new CandidateKey(stage(p.get("resultStage")),candidate(p.get("resultChoice")))));
+        var result = new LatestPublication(diagnostic,new CandidateKey(stage(p.get("resultStage")),candidate(p.get("resultChoice"))));
+        if (binding.invocation().isPresent() && !Boolean.valueOf(result.parentReferenceBound()).equals(p.get("parentReferenceBound"))) throw invalid();
+        return Optional.of(result);
     }
     private static Object smoothingMap(Optional<SmoothingInput> input) {
         return input.map(s->map("owner",s.owner().value().toString(),"choice",s.choice().value(),"unsmoothedParent",s.unsmoothedParent().value().toString(),
@@ -546,8 +789,10 @@ public final class RefinementLineageCodec {
             a.aAdmissionRefusal().ifPresent(refusal -> item.put("admissionRefusal", admissionRefusalMap(refusal)));
             attempts.add(item);
         }
-        return map("ticket",ticketMap(t),"parentIdentity",r.parentIdentity(),"originalNetworkHash",r.originalNetworkHash(),
+        var result = map("ticket",ticketMap(t),"parentIdentity",r.parentIdentity(),"originalNetworkHash",r.originalNetworkHash(),
             "outcome",r.outcome().name(),"attempts",attempts,"work",workMap(r.actualWork()),"truncated",r.truncated());
+        r.targetNetworkHash().ifPresent(hash -> result.put("targetNetworkHash",hash));
+        return result;
     }
     private static Map<String,Object> samplingRefusalMap(SamplingRefusal refusal) {
         return resourceRefusalMap("SAMPLING",refusal.reason(),refusal.facts());
@@ -635,20 +880,27 @@ public final class RefinementLineageCodec {
     }
 
     private static Map<String,Object> ticketMap(OperationTicket t) {
-        return map("session",t.session().value().toString(),"sequence",t.sequence(),"parent",t.parent().value().toString(),"choice",t.choice().value(),
+        var values = map("session",t.session().value().toString(),"sequence",t.sequence(),"parent",t.parent().value().toString(),"choice",t.choice().value(),
             "engine",t.engine().name(),"mode",t.mode().name(),"kind",t.kind().name(),"smoothingInput",smoothingMap(t.smoothingInput()));
+        if (t.preciseTransition()) values.put("preciseTransition",true);
+        return values;
     }
     private static OperationTicket readTicket(Object value) {
-        var t=fields(value,"session","sequence","parent","choice","engine","mode","kind","smoothingInput");
+        boolean transition = value instanceof Map<?,?> fields && fields.containsKey("preciseTransition");
+        var t=transition ? fields(value,"session","sequence","parent","choice","engine","mode","kind","smoothingInput","preciseTransition")
+            : fields(value,"session","sequence","parent","choice","engine","mode","kind","smoothingInput");
+        if (transition && !Boolean.TRUE.equals(t.get("preciseTransition"))) throw invalid();
         return new OperationTicket(session(t.get("session")),number(t.get("sequence")),stage(t.get("parent")),candidate(t.get("choice")),
-            enumeration(TrackerMode.class,t.get("engine")),enumeration(AlignmentMode.class,t.get("mode")),enumeration(StageKind.class,t.get("kind")),smoothing(t.get("smoothingInput")));
+            enumeration(TrackerMode.class,t.get("engine")),enumeration(AlignmentMode.class,t.get("mode")),enumeration(StageKind.class,t.get("kind")),smoothing(t.get("smoothingInput")),transition);
     }
     private static Object workMap(Optional<TraceWorkUsage> work) {
         return work.map(w->List.of(w.pairVisits(),w.transitions(),(long)w.rawAlternatives(),(long)w.distinctAlternatives())).orElse(null);
     }
     private static Optional<RefinementOperationReceipt> optionalReceipt(Object value) {
         if(value==null) return Optional.empty();
-        var r=fields(value,"ticket","parentIdentity","originalNetworkHash","outcome","attempts","work","truncated");
+        var r=value instanceof Map<?,?> encoded && encoded.containsKey("targetNetworkHash")
+            ? fields(value,"ticket","parentIdentity","originalNetworkHash","outcome","attempts","work","truncated","targetNetworkHash")
+            : fields(value,"ticket","parentIdentity","originalNetworkHash","outcome","attempts","work","truncated");
         var ticket=readTicket(r.get("ticket"));
         var attempts=new ArrayList<RefinementOperationReceipt.Attempt>();
         for(var item:array(r.get("attempts"),MAX_ATTEMPTS)) {
@@ -673,7 +925,7 @@ public final class RefinementLineageCodec {
         }
         if(!(r.get("truncated") instanceof Boolean truncated)) throw invalid();
         return Optional.of(new RefinementOperationReceipt(ticket,string(r.get("parentIdentity")),string(r.get("originalNetworkHash")),
-            enumeration(Outcome.class,r.get("outcome")),attempts,work(r.get("work")),truncated));
+            enumeration(Outcome.class,r.get("outcome")),attempts,work(r.get("work")),truncated,r.containsKey("targetNetworkHash") ? Optional.of(string(r.get("targetNetworkHash"))) : Optional.empty()));
     }
     private static Optional<SmoothingInput> smoothing(Object value) {
         if(value==null) return Optional.empty();

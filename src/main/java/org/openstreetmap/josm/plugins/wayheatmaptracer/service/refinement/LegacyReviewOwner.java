@@ -48,6 +48,7 @@ public final class LegacyReviewOwner implements RefinementReviewRoot {
     private List<Choice> choices = List.of();
     private AlignmentResult result;
     private CenterlineCandidate selected;
+    private long selectionRevision;
     private LegacyVisibleSource source;
     private org.openstreetmap.josm.plugins.wayheatmaptracer.service.TileHeatmapSampler.AcquisitionReceipt managedReceipt;
     private final String sourceIdentity = "legacy-original-" + java.util.UUID.randomUUID();
@@ -113,8 +114,12 @@ public final class LegacyReviewOwner implements RefinementReviewRoot {
         if (result == null || result.candidates().stream().noneMatch(value -> value == candidate)) {
             throw new IllegalArgumentException("Candidate is not owned by the original Legacy review");
         }
-        selected = candidate;
+        if (selected != candidate) {
+            selected = candidate;
+            selectionRevision++;
+        }
     }
+    @Override public long selectionRevision() { requireOpen(); return selectionRevision; }
     public List<Choice> choices() { requireOpen(); return choices; }
     public String choiceId(CenterlineCandidate candidate) {
         requireOpen();

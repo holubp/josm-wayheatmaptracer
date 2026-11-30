@@ -8,9 +8,11 @@ import org.openstreetmap.josm.data.projection.*;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.*;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.*;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.GeometryWorkContext;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.snapshot.NetworkSnapshotCapture;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.*;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.imagery.VisibleSourceEpoch;
-import org.openstreetmap.josm.plugins.wayheatmaptracer.diagnostics.replay.format15.FrozenReplayCodec;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.diagnostics.DiagnosticsRegistry;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.diagnostics.replay.format15.*;
 import org.openstreetmap.josm.spi.preferences.*;
 
 class ModernRefinementBootstrapTest {
@@ -537,6 +539,533 @@ class ModernRefinementBootstrapTest {
         }
         return "points="+route.pointIds().size()+",originalIds="+originalIds+",exactOriginal="+exact;
     }
+    @Test void nativeMoveSpecificationCannotMintPrivilegedPreciseReceipt() throws Exception {
+        Config.setPreferencesInstance(new MemoryPreferences());
+        ProjectionRegistry.setProjection(Projections.getProjectionByCode("EPSG:3857"));
+        var fixture = V022LiveBPreviewServiceTest.fiveNodeFixture();
+        var base = V022LiveBPreviewServiceTest.config(TrackerMode.CORRIDOR_AWARE);
+        var config = new AlignmentConfig(base.heatmap().withAlignmentMode(AlignmentMode.MOVE_EXISTING_NODES), base.cleanup());
+        var raster = croppedOriginalRaster(new VisibleSourceEpoch());
+        SwingUtilities.invokeAndWait(() -> {
+            var original = new LiveBPreviewService().capture(fixture.dataSet(), fixture.selection(), raster, config, true)
+                .originalReceipt().orElseThrow();
+            assertTrue(original.specification().mayCreateNodes(), "Historical Move specifications carry broad shape authority");
+            var copy = NetworkSnapshotCapture.captureBound(fixture.dataSet(), original.specification());
+            assertEquals(original.snapshot(), copy.snapshot());
+            assertNotSame(original.snapshot(), copy.snapshot());
+            assertThrows(IllegalArgumentException.class, () ->
+                NetworkSnapshotCapture.sealPreciseRefinement(fixture.dataSet(), original, copy, null));
+        });
+    }
+
+    @Test void nativePartialMovePreparationBindsPreciseInsertionToTheOriginalSelectedRange() throws Exception {
+        Config.setPreferencesInstance(new MemoryPreferences());
+        ProjectionRegistry.setProjection(Projections.getProjectionByCode("EPSG:3857"));
+        var fixture = V022LiveBPreviewServiceTest.fiveNodeFixture();
+        var way = fixture.selection().way();
+        var nodes = way.getNodes();
+        var selection = new SelectionContext(way, 1, 4, nodes.subList(1, 5), Set.of(nodes.get(1), nodes.get(4)));
+        var base = V022LiveBPreviewServiceTest.config(TrackerMode.CORRIDOR_AWARE);
+        var config = new AlignmentConfig(base.heatmap().withAlignmentMode(AlignmentMode.MOVE_EXISTING_NODES), base.cleanup());
+        var raster = croppedOriginalRaster(new VisibleSourceEpoch());
+        var service = new LiveBPreviewService();
+        var capture = new LiveBPreviewService.Captured[1];
+        SwingUtilities.invokeAndWait(() -> capture[0] = service.capture(fixture.dataSet(), selection, raster, config, true));
+        var computed = service.compute(capture[0], CancellationProbe.NONE);
+        var choices = service.adaptChoices(computed, point -> ProjectionRegistry.getProjection().latlon2eastNorth(
+            new org.openstreetmap.josm.data.coor.LatLon(point.latitudeDegrees(), point.longitudeDegrees())));
+        assertFalse(choices.isEmpty());
+        var review = new ModernReviewRoot[1];
+        var target = new java.util.concurrent.atomic.AtomicReference<Accounted<LiveBPreviewService.PreciseRefinementCapture>>();
+        var bootstrap = new ModernRefinementBootstrap();
+        try (var memory = AttemptMemoryLedger.production().rootOwner()) {
+            var work = new GeometryWorkContext(8_000_000, AttemptMemoryLedger.MAX_BYTES, Long.MAX_VALUE, CancellationProbe.NONE, memory);
+            SwingUtilities.invokeAndWait(() -> {
+                review[0] = ModernReviewRoot.fromFullChoices(fixture.dataSet(), selection, config, choices, null, () -> {});
+                target.set(bootstrap.captureForPrecise(review[0], TrackerMode.PROBABILISTIC, work));
+            });
+            try (var owner = target.get().owner();
+                    var prepared = bootstrap.complete(review[0], work, (request, context) -> {
+                        throw new AssertionError("Precise authority capture must preserve original pixels");
+                    }, target.get().value())) {
+                var root = prepared.root();
+                var stage = root.stage();
+                SwingUtilities.invokeAndWait(() -> {
+                    try (var session = liveSession(root)) {
+                        var wrongEngine = session.begin(TrackerMode.CORRIDOR_AWARE, AlignmentMode.PRECISE_SHAPE);
+                        assertThrows(IllegalArgumentException.class, () -> RefinementOperationBinding.switchToPrecise(
+                            session, root.authority(), stage, wrongEngine, target.get().value(), work));
+                        session.fail(wrongEngine, RefinementModels.Outcome.CANCELLED);
+
+                        var ticket = session.begin(TrackerMode.PROBABILISTIC, AlignmentMode.PRECISE_SHAPE);
+                        var ordinary = new RefinementModels.OperationTicket(ticket.session(), ticket.sequence(), ticket.parent(),
+                            ticket.choice(), ticket.engine(), ticket.mode());
+                        assertThrows(IllegalArgumentException.class, () -> RefinementOperationBinding.switchToPrecise(
+                            session, root.authority(), stage, ordinary, target.get().value(), work));
+                        var copy = new RefinementModels.OperationTicket(ticket.session(), ticket.sequence(), ticket.parent(),
+                            ticket.choice(), ticket.engine(), ticket.mode(), ticket.kind(), ticket.smoothingInput(), true);
+                        assertEquals(ticket, copy);
+                        assertThrows(IllegalArgumentException.class, () -> RefinementOperationBinding.switchToPrecise(
+                            session, root.authority(), stage, copy, target.get().value(), work));
+
+                        var binding = RefinementOperationBinding.switchToPrecise(
+                            session, root.authority(), stage, ticket, target.get().value(), work);
+                        assertEquals(new OccurrenceRange(1, 4), binding.targetRequest().selectedRange());
+                        var insertion = LegacyRootAuthorityCaptureTest.insertionPlan(binding.receipt());
+                        var before = (DetachedWay) insertion.before().primitives().get(insertion.selectedWayKey());
+                        var after = (DetachedWay) insertion.after().primitives().get(insertion.selectedWayKey());
+                        assertEquals(before.nodeKeys().get(0), after.nodeKeys().get(0));
+                        assertEquals(before.nodeKeys(), after.nodeKeys().stream()
+                            .filter(key -> insertion.before().primitives().containsKey(key)).toList());
+                        insertion.before().closure().protectedExistingNodeKeys().forEach(key ->
+                            assertEquals(insertion.before().primitives().get(key), insertion.after().primitives().get(key)));
+                        var validator = new org.openstreetmap.josm.plugins.wayheatmaptracer.service.snapshot.LiveNetworkSnapshotValidator(
+                            binding.receipt(), insertion, binding.targetNetwork()::sourceGeneration);
+                        fixture.dataSet().update(() -> validator.validateLocked(fixture.dataSet(), insertion, true));
+
+                        session.fail(ticket, RefinementModels.Outcome.CANCELLED);
+                        assertThrows(IllegalArgumentException.class, () -> RefinementOperationBinding.switchToPrecise(
+                            session, root.authority(), stage, ticket, target.get().value(), work));
+                        var retry = session.begin(TrackerMode.PROBABILISTIC, AlignmentMode.PRECISE_SHAPE);
+                        assertThrows(IllegalArgumentException.class, () -> RefinementOperationBinding.switchToPrecise(
+                            session, root.authority(), stage, retry, target.get().value(), work));
+                    }
+                });
+                assertEquals(nodes, way.getNodes());
+            }
+        } finally {
+            if (review[0] != null) SwingUtilities.invokeAndWait(review[0]::close);
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void nativeCorridorMovePublishesPreciseRefinement(boolean partial) throws Exception {
+        Config.setPreferencesInstance(new MemoryPreferences());
+        ProjectionRegistry.setProjection(Projections.getProjectionByCode("EPSG:3857"));
+        var fixture = V022LiveBPreviewServiceTest.fiveNodeFixture();
+        var way = fixture.selection().way();
+        var nodes = List.copyOf(way.getNodes());
+        var coordinates = nodes.stream().map(node -> node.getCoor()).toList();
+        var selection = partial ? new SelectionContext(way, 1, 4, nodes.subList(1, 5),
+            Set.of(nodes.get(1), nodes.get(4))) : fixture.selection();
+        var base = V022LiveBPreviewServiceTest.config(TrackerMode.CORRIDOR_AWARE);
+        var config = new AlignmentConfig(base.heatmap().withAlignmentMode(AlignmentMode.MOVE_EXISTING_NODES), base.cleanup());
+        var raster = croppedOriginalRaster(new VisibleSourceEpoch());
+        var service = new LiveBPreviewService();
+        var capture = new LiveBPreviewService.Captured[1];
+        SwingUtilities.invokeAndWait(() -> capture[0] = service.capture(fixture.dataSet(), selection, raster, config, true));
+        var computed = service.compute(capture[0], CancellationProbe.NONE);
+        var choices = service.adaptChoices(computed, point -> ProjectionRegistry.getProjection().latlon2eastNorth(
+            new org.openstreetmap.josm.data.coor.LatLon(point.latitudeDegrees(), point.longitudeDegrees())));
+        assertFalse(choices.isEmpty());
+        var workers = new ArrayDeque<Runnable>();
+        var publications = new ArrayDeque<Runnable>();
+        var workflow = new LegacyRefinementWorkflow[1];
+        var stage = new RefinementModels.Stage[1];
+        var review = new ModernReviewRoot[1];
+        SwingUtilities.invokeAndWait(() -> {
+            review[0] = ModernReviewRoot.fromFullChoices(fixture.dataSet(), selection, config, choices, null, () -> {});
+            workflow[0] = new LegacyRefinementWorkflow(review[0], null, review[0]::select, display -> {}, status -> {},
+                workers::add, publications::add, (request, work) -> {
+                    throw new AssertionError("The covered root must reuse its source pixels");
+                });
+            workflow[0].refine(TrackerMode.CORRIDOR_AWARE, AlignmentMode.PRECISE_SHAPE);
+        });
+        try {
+            workers.remove().run();
+            SwingUtilities.invokeAndWait(() -> {
+                publications.remove().run();
+                stage[0] = workflow[0].currentStage();
+                assertEquals(RefinementModels.StageKind.ROOT_NATIVE, stage[0].kind());
+                assertEquals(TrackerMode.CORRIDOR_AWARE, stage[0].engine());
+                assertEquals(AlignmentMode.MOVE_EXISTING_NODES, workflow[0].effectiveMode());
+                assertEquals(0, workflow[0].actualNativeCalls());
+            });
+            workers.remove().run();
+            SwingUtilities.invokeAndWait(() -> {
+                publications.remove().run();
+                var precise = workflow[0].currentStage();
+                assertEquals(RefinementModels.StageKind.REFINE_A, precise.kind(), workflow[0].computationEvidence());
+                assertEquals(AlignmentMode.PRECISE_SHAPE, workflow[0].effectiveMode());
+                assertEquals(1, workflow[0].actualNativeCalls());
+                var invocation = precise.invocation().orElseThrow();
+                assertTrue(invocation.ticket().preciseTransition());
+                assertEquals(stage[0].id(), invocation.ticket().parent());
+                assertEquals(stage[0].selected(), invocation.ticket().choice());
+                var plan = workflow[0].currentNative().orElseThrow().plan();
+                assertSame(precise.targetAuthority().orElseThrow().receipt().snapshot(), plan.before());
+                assertEquals(new OccurrenceRange(selection.startIndex(), selection.endIndex()), plan.selectedRange());
+                assertEquals(nodes, way.getNodes());
+                assertEquals(coordinates, nodes.stream().map(node -> node.getCoor()).toList());
+
+                var history = org.openstreetmap.josm.data.UndoRedoHandler.getInstance();
+                try {
+                    if (!workflow[0].canApplyNative()) workflow[0].confirm();
+                    history.add(workflow[0].command());
+                    var edited = List.copyOf(way.getNodes());
+                    var editedCoordinates = edited.stream().map(node -> node.getCoor()).toList();
+                    assertTrue(edited.size() > nodes.size(), "The published Precise plan inserts shape points");
+                    assertEquals(plan.finalPreviewWays().get(plan.selectedWayKey()), editedCoordinates.stream()
+                        .map(point -> new GeographicPoint(point.lat(), point.lon())).toList());
+                    if (partial) {
+                        assertSame(nodes.get(0), edited.get(0));
+                        assertEquals(coordinates.get(0), editedCoordinates.get(0));
+                        assertSame(nodes.get(1), edited.get(1));
+                        assertEquals(coordinates.get(1), editedCoordinates.get(1));
+                    }
+                    history.undo();
+                    assertEquals(nodes, way.getNodes());
+                    assertEquals(coordinates, nodes.stream().map(node -> node.getCoor()).toList());
+                    history.redo();
+                    assertEquals(edited, way.getNodes());
+                    assertEquals(editedCoordinates, edited.stream().map(node -> node.getCoor()).toList());
+                    history.undo();
+                } finally {
+                    history.clean(fixture.dataSet());
+                }
+            });
+        } finally {
+            SwingUtilities.invokeAndWait(() -> {
+                workflow[0].close();
+                review[0].close();
+            });
+        }
+    }
+
+    private static RefinementSession liveSession(LegacyRefinementBootstrap.Root root) {
+        var authority = root.authority();
+        return new RefinementSession(root.stage(), authority.effectiveConfig(), authority.sourceIdentity(),
+            authority, RefinementLimits.defaults());
+    }
+
+    private static LiveBPreviewService.VisibleRaster croppedOriginalRaster(VisibleSourceEpoch epoch) {
+        var pixels = V022LiveBPreviewServiceTest.raster();
+        // Same source scale and world pixels, cropped around the original sampling window.
+        int size = 320, start = 140;
+        var crop = new int[size * size];
+        var full = pixels.argb();
+        for (int y = 0; y < size; y++) System.arraycopy(full, (y + start) * pixels.width() + start, crop, y * size, size);
+        double pitch = pixels.projectionUnitsPerViewPixel() / 6;
+        return new LiveBPreviewService.VisibleRaster(size, size, crop, pixels.minimumEast() + start * pitch,
+            pixels.maximumNorth() - (start + size) * pitch, pixels.minimumEast() + (start + size) * pitch,
+            pixels.maximumNorth() - start * pitch, pixels.projectionUnitsPerViewPixel(), pixels.groundMetersPerViewPixel(),
+            pixels.nativePitchMeters(), pixels.sourceIdentity(), pixels.projectionCode(), epoch.captureStable());
+    }
+
+    @Test void explicitPreciseWorkflowKeepsItsOriginalMoveUntilPublicationAndThroughBack() throws Exception {
+        Config.setPreferencesInstance(new MemoryPreferences());
+        ProjectionRegistry.setProjection(Projections.getProjectionByCode("EPSG:3857"));
+        var fixture = V022LiveBPreviewServiceTest.fiveNodeFixture();
+        var service = new LiveBPreviewService();
+        var base = V022LiveBPreviewServiceTest.config(TrackerMode.PROBABILISTIC);
+        var config = new AlignmentConfig(base.heatmap().withAlignmentMode(AlignmentMode.MOVE_EXISTING_NODES), base.cleanup());
+        var raster = croppedOriginalRaster(new VisibleSourceEpoch());
+        var capture = new LiveBPreviewService.Captured[1];
+        SwingUtilities.invokeAndWait(() -> capture[0] = service.capture(fixture.dataSet(), fixture.selection(), raster, config, true));
+        var computed = service.compute(capture[0], CancellationProbe.NONE);
+        var choices = service.adaptChoices(computed, point -> ProjectionRegistry.getProjection().latlon2eastNorth(
+            new org.openstreetmap.josm.data.coor.LatLon(point.latitudeDegrees(), point.longitudeDegrees())));
+        var workers = new ArrayDeque<Runnable>();
+        var publications = new java.util.concurrent.ConcurrentLinkedQueue<Runnable>();
+        var workflow = new LegacyRefinementWorkflow[1];
+        var reviewOwner = new ModernReviewRoot[1];
+        var sourceNodes = List.copyOf(fixture.selection().way().getNodes());
+        var sourceCoordinates = sourceNodes.stream().map(node -> node.getCoor()).toList();
+        DiagnosticsRegistry.setLastBundle(null);
+        SwingUtilities.invokeAndWait(() -> {
+            var review = ModernReviewRoot.fromFullChoices(fixture.dataSet(), fixture.selection(), config, choices, null, () -> {});
+            reviewOwner[0] = review;
+            workflow[0] = new LegacyRefinementWorkflow(review, null, review::select, display -> {}, status -> {}, workers::add,
+                publications::add, (request, work) -> { throw new AssertionError("Covered selected source must not be recaptured"); });
+            workflow[0].enableNativeRuntimeDiagnostics(
+                choice -> new Format15Bundle("synthetic", "a".repeat(64), "b".repeat(64),
+                    Map.of("summary.txt", Format15Artifact.text("summary.txt","synthetic original root"))),
+                choice -> new Format15Bundle("synthetic", "a".repeat(64), "b".repeat(64),
+                    Map.of("summary.txt", Format15Artifact.text("summary.txt","synthetic original root"))));
+            workflow[0].refine(TrackerMode.CORRIDOR_AWARE, AlignmentMode.PRECISE_SHAPE);
+        });
+        try {
+            workers.remove().run();
+            SwingUtilities.invokeAndWait(() -> publications.remove().run());
+            var original = new java.util.concurrent.atomic.AtomicReference<RefinementModels.Stage>();
+            SwingUtilities.invokeAndWait(() -> {
+                original.set(workflow[0].currentStage());
+                assertEquals(AlignmentMode.MOVE_EXISTING_NODES, workflow[0].effectiveMode());
+                assertEquals(sourceNodes, fixture.selection().way().getNodes());
+            });
+            workers.remove().run();
+            SwingUtilities.invokeAndWait(() -> publications.remove().run());
+            var result = new java.util.concurrent.atomic.AtomicReference<RefinementModels.Stage>();
+            SwingUtilities.invokeAndWait(() -> {
+                assertEquals(AlignmentMode.PRECISE_SHAPE, workflow[0].effectiveMode(), workflow[0].computationEvidence());
+                var precise = workflow[0].currentStage();
+                result.set(precise);
+                assertEquals(sourceNodes, fixture.selection().way().getNodes());
+                int calls = workflow[0].actualNativeCalls();
+                clickRefinementControl(workflow[0].controls(), "undo");
+                assertEquals(AlignmentMode.MOVE_EXISTING_NODES, workflow[0].effectiveMode());
+                assertSame(original.get(), workflow[0].currentStage());
+                assertEquals(calls, workflow[0].actualNativeCalls());
+            });
+            var archive = diagnosticsDirectory.resolve("back-to-move.zip");
+            DiagnosticsRegistry.writeLatest(archive.toFile());
+            var exported = Format15ArchiveReader.read(archive);
+            var lineage = RefinementLineageCodec.readBound(new Format15Bundle(exported.buildIdentity(),
+                exported.sourceIdentityHash(),exported.parameterHash(),exported.artifacts()),original.get().id(),original.get().selected()).orElseThrow(
+                    () -> new AssertionError(workflow[0].computationEvidence() + " " + exported.artifacts().keySet()));
+            assertEquals(AlignmentMode.MOVE_EXISTING_NODES,lineage.effectiveMode(original.get().id()));
+            assertEquals(AlignmentMode.PRECISE_SHAPE,lineage.effectiveMode(result.get().id()));
+            assertEquals(result.get().id(),lineage.latestPublication().orElseThrow().resultingSelection().stage());
+            SwingUtilities.invokeAndWait(() -> workflow[0].refine(TrackerMode.PROBABILISTIC, AlignmentMode.PRECISE_SHAPE));
+            workers.remove().run();
+            SwingUtilities.invokeAndWait(() -> {
+                workflow[0].cancel();
+                publications.remove().run();
+                assertSame(original.get(),workflow[0].currentStage());
+                assertEquals(AlignmentMode.MOVE_EXISTING_NODES,workflow[0].effectiveMode());
+            });
+            var refusedFile = diagnosticsDirectory.resolve("cancelled-precise-while-move-displayed.zip");
+            DiagnosticsRegistry.writeLatest(refusedFile.toFile());
+            var refused = Format15ArchiveReader.read(refusedFile);
+            var failedLineage = RefinementLineageCodec.read(refused.artifact(RefinementLineageCodec.ARTIFACT).orElseThrow());
+            var last = failedLineage.latestPublication().orElseThrow().diagnostic();
+            assertEquals(RefinementAttemptDiagnostics.Cause.CANCELLED,last.cause());
+            assertEquals(TrackerMode.PROBABILISTIC,last.binding().ticket().engine());
+            assertTrue(last.binding().ticket().preciseTransition());
+            assertEquals(AlignmentMode.PRECISE_SHAPE,last.binding().ticket().mode());
+            assertEquals(result.get().id(),failedLineage.stages().get(1).id());
+            assertEquals(AlignmentMode.MOVE_EXISTING_NODES,failedLineage.effectiveMode(original.get().id()));
+            assertTrue(refused.artifact("applied-geographic.csv").isEmpty());
+            SwingUtilities.invokeAndWait(() -> {
+                int calls = workflow[0].actualNativeCalls();
+                clickRefinementControl(workflow[0].controls(), "redo");
+                assertSame(result.get(),workflow[0].currentStage());
+                assertEquals(calls,workflow[0].actualNativeCalls());
+                workflow[0].refine(TrackerMode.PROBABILISTIC);
+            });
+            workers.remove().run();
+            SwingUtilities.invokeAndWait(publications.remove());
+            var b = new java.util.concurrent.atomic.AtomicReference<RefinementModels.Stage>();
+            SwingUtilities.invokeAndWait(() -> {
+                b.set(workflow[0].currentStage());
+                assertEquals(RefinementModels.StageKind.REFINE_B,b.get().kind(),workflow[0].computationEvidence());
+                assertEquals(AlignmentMode.PRECISE_SHAPE,workflow[0].effectiveMode());
+                assertSame(result.get().targetAuthority().orElseThrow(),b.get().targetAuthority().orElseThrow());
+                assertFalse(b.get().invocation().orElseThrow().ticket().preciseTransition());
+                workflow[0].smooth(org.openstreetmap.josm.plugins.wayheatmaptracer.ui.RefinementControls.Strength.MEDIUM);
+            });
+            int callsBeforeSmoothing = workflow[0].actualNativeCalls();
+            workers.remove().run();
+            SwingUtilities.invokeAndWait(publications.remove());
+            var medium = new java.util.concurrent.atomic.AtomicReference<RefinementModels.Stage>();
+            SwingUtilities.invokeAndWait(() -> {
+                medium.set(workflow[0].currentStage());
+                assertEquals(RefinementModels.StageKind.SMOOTH,medium.get().kind(),workflow[0].computationEvidence());
+                assertSame(b.get().targetAuthority().orElseThrow(),medium.get().targetAuthority().orElseThrow());
+                workflow[0].smooth(org.openstreetmap.josm.plugins.wayheatmaptracer.ui.RefinementControls.Strength.STRONG);
+            });
+            workers.remove().run();
+            SwingUtilities.invokeAndWait(publications.remove());
+            var strongResult = new java.util.concurrent.atomic.AtomicReference<RefinementModels.Stage>();
+            SwingUtilities.invokeAndWait(() -> {
+                var strong = workflow[0].currentStage();
+                strongResult.set(strong);
+                assertEquals(RefinementModels.StageKind.SMOOTH,strong.kind(),workflow[0].computationEvidence());
+                assertEquals(AlignmentMode.PRECISE_SHAPE,workflow[0].effectiveMode());
+                assertEquals(medium.get().id(),strong.invocation().orElseThrow().ticket().parent());
+                assertEquals(Optional.of(b.get().id()),strong.parent());
+                assertEquals(callsBeforeSmoothing,workflow[0].actualNativeCalls());
+                assertEquals(sourceNodes,fixture.selection().way().getNodes());
+            });
+            var smoothFile = diagnosticsDirectory.resolve("smoothing-replacement.zip");
+            DiagnosticsRegistry.writeLatest(smoothFile.toFile());
+            var smoothArchive = Format15ArchiveReader.read(smoothFile);
+            var smoothLineage = RefinementLineageCodec.read(smoothArchive.artifact(RefinementLineageCodec.ARTIFACT).orElseThrow());
+            var observed = smoothLineage.mixedHistory().orElseThrow().invocations().get(strongResult.get().id());
+            assertEquals(medium.get().id(),observed.ticket().parent());
+            assertTrue(smoothLineage.stages().stream().noneMatch(stage -> stage.id().equals(medium.get().id())));
+            assertEquals(AlignmentMode.PRECISE_SHAPE,smoothLineage.effectiveMode(strongResult.get().id()));
+            var untouched = smoothArchive.artifact(RefinementLineageCodec.ARTIFACT).orElseThrow();
+            var smoothBundle = new Format15Bundle(smoothArchive.buildIdentity(),smoothArchive.sourceIdentityHash(),
+                smoothArchive.parameterHash(),smoothArchive.artifacts());
+            assertTrue(RefinementLineageCodec.readBound(smoothBundle,strongResult.get().id(),strongResult.get().selected()).isPresent());
+            var json = new String(untouched.bytes(),java.nio.charset.StandardCharsets.UTF_8);
+            var rootSettings = smoothLineage.mixedHistory().orElseThrow().original().settingsHash();
+            var alterations = List.of(
+                json.replace("\"parentPreviewIdentity\":\"" + observed.parentPreviewIdentity() + "\"",
+                    "\"parentPreviewIdentity\":\"" + "f".repeat(64) + "\""),
+                json.replace(rootSettings,"e".repeat(64)),
+                json.replace(medium.get().id().value().toString(),"52f47c57-170f-4879-b8da-5b201eb200f9")
+            );
+            for (var altered : alterations) {
+                assertNotEquals(json,altered);
+                var artifacts = new LinkedHashMap<>(smoothArchive.artifacts());
+                artifacts.put(RefinementLineageCodec.ARTIFACT,Format15Artifact.text(RefinementLineageCodec.ARTIFACT,altered));
+                var counterfeit = new Format15Bundle(smoothArchive.buildIdentity(),smoothArchive.sourceIdentityHash(),
+                    smoothArchive.parameterHash(),artifacts);
+                assertThrows(IllegalArgumentException.class,() -> RefinementLineageCodec.readBound(
+                    counterfeit,strongResult.get().id(),strongResult.get().selected()));
+            }
+            SwingUtilities.invokeAndWait(() -> {
+                clickRefinementControl(workflow[0].controls(), "undo");
+                assertSame(b.get(),workflow[0].currentStage());
+                clickRefinementControl(workflow[0].controls(), "undo");
+                assertSame(result.get(),workflow[0].currentStage());
+                clickRefinementControl(workflow[0].controls(), "undo");
+            });
+            SwingUtilities.invokeAndWait(() -> {
+                var precise = result.get();
+                int calls = workflow[0].actualNativeCalls();
+                clickRefinementControl(workflow[0].controls(), "redo");
+                assertSame(precise, workflow[0].currentStage());
+                assertEquals(calls, workflow[0].actualNativeCalls());
+                var plan = workflow[0].currentNative().orElseThrow().plan();
+                assertSame(precise.targetAuthority().orElseThrow().receipt().snapshot(),plan.before());
+                assertTrue(plan.before().closure().removableExistingNodeKeys().isEmpty());
+                assertRefusesUnapprovedPreciseShapeEdits(plan);
+                var way = fixture.selection().way();
+                var history = org.openstreetmap.josm.data.UndoRedoHandler.getInstance();
+                try {
+                    if (!workflow[0].canApplyNative()) workflow[0].confirm();
+                    var command = workflow[0].command();
+                    history.add(command);
+                    var editedNodes = List.copyOf(way.getNodes());
+                    var editedCoordinates = editedNodes.stream().map(node -> node.getCoor()).toList();
+                    assertEquals(plan.finalPreviewWays().get(plan.selectedWayKey()),editedCoordinates.stream()
+                        .map(point -> new GeographicPoint(point.lat(),point.lon())).toList());
+                    assertTrue(editedNodes.size() > sourceNodes.size(), "Native Precise output must insert shape points");
+                    assertEquals(sourceNodes,editedNodes.stream().filter(sourceNodes::contains).toList());
+                    assertEquals(sourceCoordinates.get(0),editedCoordinates.get(0));
+                    assertEquals(sourceCoordinates.get(sourceCoordinates.size() - 1),editedCoordinates.get(editedCoordinates.size() - 1));
+                    assertSame(command,history.getLastCommand());
+                    history.undo();
+                    assertEquals(sourceNodes,way.getNodes());
+                    assertEquals(sourceCoordinates,way.getNodes().stream().map(node -> node.getCoor()).toList());
+                    assertFalse(fixture.dataSet().isModified());
+                    history.redo();
+                    assertEquals(editedNodes,way.getNodes());
+                    assertEquals(editedCoordinates,way.getNodes().stream().map(node -> node.getCoor()).toList());
+                    history.undo();
+                    var incident = new org.openstreetmap.josm.data.osm.Way();
+                    var other = new org.openstreetmap.josm.data.osm.Node(new org.openstreetmap.josm.data.coor.LatLon(.00002,.00002));
+                    fixture.dataSet().addPrimitive(other);
+                    incident.setNodes(List.of(sourceNodes.get(2),other));
+                    fixture.dataSet().addPrimitive(incident);
+                    assertThrows(IllegalStateException.class,history::redo);
+                    assertEquals(sourceNodes,way.getNodes());
+                    assertEquals(sourceCoordinates,way.getNodes().stream().map(node -> node.getCoor()).toList());
+                } finally {history.clean(fixture.dataSet());}
+            });
+        } finally {
+            SwingUtilities.invokeAndWait(() -> { workflow[0].close(); reviewOwner[0].close(); });
+            DiagnosticsRegistry.setLastBundle(null);
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"source", "dispose"})
+    void latePreciseResultCannotPublishAfterTheReviewLosesOwnership(String change) throws Exception {
+        Config.setPreferencesInstance(new MemoryPreferences());
+        ProjectionRegistry.setProjection(Projections.getProjectionByCode("EPSG:3857"));
+        var fixture = V022LiveBPreviewServiceTest.fiveNodeFixture();
+        var service = new LiveBPreviewService();
+        var base = V022LiveBPreviewServiceTest.config(TrackerMode.PROBABILISTIC);
+        var config = new AlignmentConfig(base.heatmap().withAlignmentMode(AlignmentMode.MOVE_EXISTING_NODES),base.cleanup());
+        var epoch = new VisibleSourceEpoch();
+        var capture = new LiveBPreviewService.Captured[1];
+        SwingUtilities.invokeAndWait(() -> capture[0] = service.capture(
+            fixture.dataSet(),fixture.selection(),croppedOriginalRaster(epoch),config,true));
+        var computed = service.compute(capture[0],CancellationProbe.NONE);
+        var choices = service.adaptChoices(computed,point -> ProjectionRegistry.getProjection().latlon2eastNorth(
+            new org.openstreetmap.josm.data.coor.LatLon(point.latitudeDegrees(),point.longitudeDegrees())));
+        var workers = new java.util.concurrent.ConcurrentLinkedQueue<Runnable>();
+        var publications = new java.util.concurrent.ConcurrentLinkedQueue<Runnable>();
+        var workflow = new LegacyRefinementWorkflow[1];
+        var review = new ModernReviewRoot[1];
+        var published = new ArrayList<AlignmentEditPlan>();
+        try {
+            SwingUtilities.invokeAndWait(() -> {
+                review[0] = ModernReviewRoot.fromFullChoices(fixture.dataSet(),fixture.selection(),config,choices,null,() -> {});
+                workflow[0] = new LegacyRefinementWorkflow(review[0],null,review[0]::select,
+                    display -> display.nativeReview().ifPresent(plan -> published.add(plan.plan())),status -> {},
+                    workers::add,publications::add,(request,work) -> { throw new AssertionError("Original source should cover refinement"); });
+                workflow[0].refine(TrackerMode.CORRIDOR_AWARE,AlignmentMode.PRECISE_SHAPE);
+            });
+            workers.remove().run();
+            SwingUtilities.invokeAndWait(publications.remove());
+            workers.remove().run();
+            var entry = workflow[0].firstNativeEntry().toCompletableFuture().join();
+            assertTrue(entry.workerReturned());
+            SwingUtilities.invokeAndWait(() -> {
+                assertTrue(workflow[0].atRoot());
+                var originalPlan = published.get(0);
+                assertSame(capture[0].network(),originalPlan.before());
+                assertEquals(List.of(originalPlan),published);
+                if ("dispose".equals(change)) workflow[0].close();
+                else epoch.sourceChanged();
+                publications.remove().run();
+                assertTrue(workflow[0].atRoot());
+                assertEquals(List.of(originalPlan),published);
+                assertFalse(fixture.dataSet().isModified());
+                if ("dispose".equals(change)) assertEquals(0,workflow[0].ownedBytes());
+                else assertEquals(RefinementAttemptDiagnostics.Cause.STALE,workflow[0].latestAttemptDiagnostics().orElseThrow().cause());
+            });
+            assertTrue(entry.settlement().toCompletableFuture().isDone());
+        } finally {
+            SwingUtilities.invokeAndWait(() -> {
+                if (workflow[0] != null) workflow[0].close();
+                if (review[0] != null) review[0].close();
+            });
+            while (!workers.isEmpty()) workers.remove().run();
+            while (!publications.isEmpty()) SwingUtilities.invokeAndWait(publications.remove());
+        }
+    }
+
+    private static void assertRefusesUnapprovedPreciseShapeEdits(AlignmentEditPlan plan) {
+        var beforeWay = (DetachedWay) plan.before().primitives().get(plan.selectedWayKey());
+        var afterWay = (DetachedWay) plan.after().primitives().get(plan.selectedWayKey());
+        var values = new LinkedHashMap<>(plan.after().primitives());
+        var watches = new LinkedHashMap<>(plan.after().incomingReferrerWatches());
+        var interior = beforeWay.nodeKeys().get(plan.selectedRange().firstIndex() + 1);
+        var reduced = afterWay.nodeKeys().stream().filter(node -> !node.equals(interior)).toList();
+        values.put(afterWay.key(),new DetachedWay(afterWay.key(),reduced,afterWay.tags(),false,true));
+        values.remove(interior);
+        watches.remove(interior);
+        var removal = assertThrows(IllegalArgumentException.class, () -> replaceProposedGraph(plan,values,watches));
+        assertTrue(removal.getMessage().contains("omits an unauthorized primitive"),removal::getMessage);
+
+        values.clear();values.putAll(plan.after().primitives());
+        var endpoint = (DetachedNode) values.get(beforeWay.nodeKeys().get(plan.selectedRange().firstIndex()));
+        var moved = new GeographicPoint(endpoint.coordinate().latitudeDegrees() + .000001,endpoint.coordinate().longitudeDegrees());
+        values.put(endpoint.key(),new DetachedNode(endpoint.key(),moved,endpoint.tags(),false,true));
+        var protectedMove = assertThrows(IllegalArgumentException.class,
+            () -> replaceProposedGraph(plan,values,plan.after().incomingReferrerWatches()));
+        assertTrue(protectedMove.getMessage().contains("movement authority"),protectedMove::getMessage);
+    }
+
+    private static AlignmentEditPlan replaceProposedGraph(AlignmentEditPlan plan,
+            Map<PrimitiveKey,DetachedPrimitive> values,Map<PrimitiveKey,Set<PrimitiveKey>> watches) {
+        var previous = plan.after();
+        var after = new NetworkSnapshot(previous.snapshotId(),previous.role(),previous.datasetIdentity(),
+            previous.sourceGeneration(),previous.closure(),values,watches,previous.semanticWitness());
+        var way = (DetachedWay) after.primitives().get(plan.selectedWayKey());
+        var preview = way.nodeKeys().stream().map(key -> ((DetachedNode) after.primitives().get(key)).coordinate()).toList();
+        return new AlignmentEditPlan(plan.selectedWayKey(),plan.selectedRange(),plan.before(),after,plan.metricFrame(),
+            plan.permissions(),plan.settingsHash(),plan.evidenceHash(),plan.parameterHash(),plan.routeIdentity(),
+            Map.of(plan.selectedWayKey(),preview),plan.validation());
+    }
+
+    private static void clickRefinementControl(java.awt.Container panel, String name) {
+        for (var child : panel.getComponents()) {
+            if (child instanceof javax.swing.JButton button && name.equals(button.getName())) {
+                button.doClick();
+                return;
+            }
+            if (child instanceof java.awt.Container nested) clickRefinementControl(nested, name);
+        }
+    }
+
     @Test void nativeRootSupportsHistoryWithoutLegacyInference() throws Exception {
         Config.setPreferencesInstance(new MemoryPreferences());
         ProjectionRegistry.setProjection(Projections.getProjectionByCode("EPSG:3857"));
@@ -545,13 +1074,8 @@ class ModernRefinementBootstrapTest {
             var fixture=V022LiveBPreviewServiceTest.fiveNodeFixture();
             var base=V022LiveBPreviewServiceTest.config(engine);
             var config=new AlignmentConfig(base.heatmap().withAlignmentMode(mode),base.cleanup());
-            var pixels=V022LiveBPreviewServiceTest.raster();var epoch=new VisibleSourceEpoch();
-            // Same world pixels and source scale, cropped around the complete selected decision corridor.
-            // The optional8M operation also hashes scalar canonical bytes; a600-square fixture exceeds it.
-            int size=320,start=140;var crop=new int[size*size];var full=pixels.argb();
-            for(int y=0;y<size;y++)System.arraycopy(full,(y+start)*pixels.width()+start,crop,y*size,size);
-            double pitch=pixels.projectionUnitsPerViewPixel()/6;
-            var raster=new LiveBPreviewService.VisibleRaster(size,size,crop,pixels.minimumEast()+start*pitch,pixels.maximumNorth()-(start+size)*pitch,pixels.minimumEast()+(start+size)*pitch,pixels.maximumNorth()-start*pitch,pixels.projectionUnitsPerViewPixel(),pixels.groundMetersPerViewPixel(),pixels.nativePitchMeters(),pixels.sourceIdentity(),pixels.projectionCode(),epoch.captureStable());
+            var epoch = new VisibleSourceEpoch();
+            var raster = croppedOriginalRaster(epoch);
             var capture=new LiveBPreviewService.Captured[1];
             SwingUtilities.invokeAndWait(()->capture[0]=service.capture(fixture.dataSet(),fixture.selection(),raster,config,true));
             var computed=service.compute(capture[0],CancellationProbe.NONE);
@@ -571,13 +1095,66 @@ class ModernRefinementBootstrapTest {
                     assertEquals(engine,prepared.root().stage().engine());
                     assertEquals("ROOT_NATIVE",prepared.root().stage().kind().name());
                     assertSame(capture[0].originalReceipt().orElseThrow(),prepared.root().receipt());
-                    assertTrue(prepared.memory().retainIfAbsent(capture[0]).bytes()>=(long)size*size*4,"Original native raster owner must be admitted");
+                    assertTrue(prepared.memory().retainIfAbsent(capture[0]).bytes()>=(long)raster.width()*raster.height()*4,"Original native raster owner must be admitted");
                     assertDoesNotThrow(()->prepared.memory().retainIfAbsent(computed),"Actual native owner must be admitted");
                     var selected=prepared.root().stage().candidates().stream().filter(c->c.id().equals(prepared.root().stage().selected())).findFirst().orElseThrow();
                     assertOriginalNativeAcquisitionAuthority(prepared,selected,review[0],work,computed);
                     assertEquals(choices.get(choices.size()-1).localRouteIndex(),selected.payload().rootReviewState().orElseThrow().fullRouteIndex().orElseThrow());
                     assertEquals(mode,prepared.root().authority().request().geometryMode());
                     assertSame(capture[0].network(),selected.payload().nativeReview().orElseThrow().plan().before());
+                    if (mode == AlignmentMode.MOVE_EXISTING_NODES) {
+                        var target = new java.util.concurrent.atomic.AtomicReference<Accounted<LiveBPreviewService.PreciseRefinementCapture>>();
+                        var bootstrap = new ModernRefinementBootstrap();
+                        SwingUtilities.invokeAndWait(() -> target.set(bootstrap.captureForPrecise(review[0], TrackerMode.PROBABILISTIC, work)));
+                        try (var owner = target.get().owner();
+                                var precisePrepared = bootstrap.complete(review[0], work, (request, context) -> {
+                                    throw new AssertionError("Preparing live authority must preserve the original raster");
+                                }, target.get().value())) {
+                            var root = precisePrepared.root();
+                            var preciseParent = root.stage().candidates().get(0);
+                            var bound = new java.util.concurrent.atomic.AtomicReference<RefinementOperationBinding>();
+                            SwingUtilities.invokeAndWait(() -> {
+                                try (var session = liveSession(root)) {
+                                    var ticket = session.begin(TrackerMode.PROBABILISTIC, AlignmentMode.PRECISE_SHAPE);
+                                    bound.set(RefinementOperationBinding.switchToPrecise(session, root.authority(),
+                                        root.stage(), ticket, target.get().value(), work));
+                                }
+                            });
+                            var binding = bound.get();
+                            assertSame(preciseParent, binding.parent());
+                            assertEquals(AlignmentMode.MOVE_EXISTING_NODES, binding.sourceMode());
+                            assertSame(binding.receipt().snapshot(), binding.targetNetwork());
+                            assertThrows(IllegalArgumentException.class, () -> {
+                                var originalPlan = LegacyRootAuthorityCaptureTest.insertionPlan(root.receipt());
+                                new org.openstreetmap.josm.plugins.wayheatmaptracer.service.snapshot.LiveNetworkSnapshotValidator(
+                                    root.receipt(), originalPlan, root.receipt().snapshot()::sourceGeneration);
+                            });
+                            var targetReceipt = binding.receipt();
+                            var insertion = LegacyRootAuthorityCaptureTest.insertionPlan(targetReceipt);
+                            var validator = new org.openstreetmap.josm.plugins.wayheatmaptracer.service.snapshot.LiveNetworkSnapshotValidator(
+                                targetReceipt, insertion, targetReceipt.snapshot()::sourceGeneration);
+                            SwingUtilities.invokeAndWait(() -> fixture.dataSet().update(() ->
+                                validator.validateLocked(fixture.dataSet(), insertion, true)));
+                            var parent = new ParentReferenceBinder().bind(binding);
+                            var plan = RefinementSourcePlanner.plan(binding.ticket(), precisePrepared.settings(), parent);
+                            try (var acquisition = memory.child("precise-native-root-evidence")) {
+                                var evidence = RefinementAcquisition.captureVisible(plan, raster, plan.requests().get(0).mapping(),
+                                    CancellationProbe.NONE, acquisition).value().evidence();
+                                var request = parent.request(TrackerMode.PROBABILISTIC, evidence, root.authority().request().budgets(), 1);
+                                assertEquals(AlignmentMode.PRECISE_SHAPE, request.geometryMode());
+                                assertEquals(binding.targetNetwork().canonicalHash(), request.networkContentHash());
+                                assertDoesNotThrow(() -> parent.requireBinding(request, evidence, binding.targetNetwork(), CancellationProbe.NONE));
+                                assertThrows(IllegalArgumentException.class,
+                                    () -> parent.requireBinding(request, evidence, root.authority().network(), CancellationProbe.NONE));
+                                var foreign = new NetworkSnapshot(binding.targetNetwork().snapshotId(), SnapshotRole.CAPTURED_BEFORE,
+                                    binding.targetNetwork().datasetIdentity(), binding.targetNetwork().sourceGeneration(), binding.targetNetwork().closure(),
+                                    binding.targetNetwork().primitives(), binding.targetNetwork().incomingReferrerWatches(), binding.targetNetwork().semanticWitness());
+                                assertEquals(binding.targetNetwork().canonicalHash(), foreign.canonicalHash());
+                                assertThrows(IllegalArgumentException.class,
+                                    () -> parent.requireBinding(request, evidence, foreign, CancellationProbe.NONE));
+                            }
+                        }
+                    }
                     var workers=new java.util.concurrent.LinkedBlockingQueue<Runnable>();
                     var publications=new java.util.concurrent.LinkedBlockingQueue<Runnable>();
                     var workflow=new LegacyRefinementWorkflow[1];

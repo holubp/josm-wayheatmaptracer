@@ -15,7 +15,7 @@ public final class RefinementModels {
         public boolean root(){return this==ROOT_LEGACY||this==ROOT_NATIVE;}
     }
     public enum Outcome { COMPLETE, PARTIAL, NO_USABLE_RESULT, CANCELLED, STALE, RESOURCE_LIMIT, FAILED }
-    public enum RefusalReason { NON_LEGACY_ROOT, STAGE_LIMIT, CANDIDATE_LIMIT, PAYLOAD_LIMIT, INVALID_ENGINE, RESERVATION_REQUIRED }
+    public enum RefusalReason { NON_LEGACY_ROOT, STAGE_LIMIT, CANDIDATE_LIMIT, PAYLOAD_LIMIT, INVALID_ENGINE, INVALID_MODE, RESERVATION_REQUIRED }
     /** Interior vertices belong to the outgoing edge at fraction zero; only the final vertex uses one. */
     public record ParentArc(int originalOccurrence, int parentEdge, double fraction) {
         public ParentArc {
@@ -60,11 +60,17 @@ public final class RefinementModels {
     }
     public record Stage(StageId id, Optional<StageId> parent, Optional<CandidateId> parentChoice,
             StageKind kind, TrackerMode engine, List<Candidate> candidates, CandidateId selected,
-            Optional<SmoothingInput> smoothingInput) {
+            Optional<SmoothingInput> smoothingInput, Optional<RefinementOperationBinding.StageAuthority> targetAuthority,
+            Optional<Invocation> invocation) {
+        public Stage(StageId id, Optional<StageId> parent, Optional<CandidateId> parentChoice, StageKind kind,
+                TrackerMode engine, List<Candidate> candidates, CandidateId selected, Optional<SmoothingInput> smoothingInput) {
+            this(id, parent, parentChoice, kind, engine, candidates, selected, smoothingInput, Optional.empty(), Optional.empty());
+        }
         public Stage {
             Objects.requireNonNull(id); Objects.requireNonNull(parent); Objects.requireNonNull(parentChoice);
             Objects.requireNonNull(kind); Objects.requireNonNull(engine); Objects.requireNonNull(selected);
-            Objects.requireNonNull(smoothingInput);
+            Objects.requireNonNull(smoothingInput); Objects.requireNonNull(targetAuthority); Objects.requireNonNull(invocation);
+            if (kind.root() && (targetAuthority.isPresent() || invocation.isPresent())) throw new IllegalArgumentException("Root cannot carry a refinement invocation");
             candidates = List.copyOf(candidates);
             Set<CandidateId> ids = new HashSet<>();
             for (Candidate candidate : candidates)
@@ -84,7 +90,7 @@ public final class RefinementModels {
                 throw new IllegalArgumentException("Smoothing history must retain the exact unsmoothed input");
         }
         public Stage withSelected(CandidateId choice) {
-            return new Stage(id, parent, parentChoice, kind, engine, candidates, choice, smoothingInput);
+            return choice.equals(selected) ? this : new Stage(id, parent, parentChoice, kind, engine, candidates, choice, smoothingInput, targetAuthority, invocation);
         }
         public static Stage root(List<Candidate> candidates, CandidateId selected) {
             return root(TrackerMode.LEGACY_V02,candidates,selected);
@@ -94,14 +100,55 @@ public final class RefinementModels {
                 engine==TrackerMode.LEGACY_V02?StageKind.ROOT_LEGACY:StageKind.ROOT_NATIVE, engine, candidates, selected, Optional.empty());
         }
         public static Stage child(OperationTicket ticket, List<Candidate> candidates, CandidateId selected) {
+            return child(ticket, candidates, selected, Optional.empty(), Optional.empty());
+        }
+        static Stage child(OperationTicket ticket, List<Candidate> candidates, CandidateId selected,
+                Optional<RefinementOperationBinding> binding, Optional<Invocation> invocation) {
             return new Stage(new StageId(UUID.randomUUID()),
                 Optional.of(ticket.smoothingInput().map(SmoothingInput::unsmoothedParent).orElse(ticket.parent())),
                 Optional.of(ticket.smoothingInput().map(SmoothingInput::unsmoothedChoice).orElse(ticket.choice())),
-                ticket.kind(), ticket.engine(), candidates, selected, ticket.smoothingInput());
+                ticket.kind(), ticket.engine(), candidates, selected, ticket.smoothingInput(),
+                binding.flatMap(RefinementOperationBinding::publicationAuthority),
+                invocation);
+        }
+    }
+    /** Exportable description of the captured authority. Carries no live receipt or permission. */
+    public record AuthorityIdentity(AlignmentMode mode, String networkHash, String settingsHash, String partitionIdentity) {
+        public AuthorityIdentity {
+            Objects.requireNonNull(mode); Objects.requireNonNull(networkHash);
+            Objects.requireNonNull(settingsHash); Objects.requireNonNull(partitionIdentity);
+        }
+
+        public static AuthorityIdentity of(RefinementRootAuthority authority) {
+            var request = authority.request();
+            return new AuthorityIdentity(request.geometryMode(), request.networkContentHash(), request.settingsHash(),
+                authority.frozenGeometryIdentity());
+        }
+    }
+    /** Candidate-owned observation of the stage and preview used to invoke Gaussian smoothing. */
+    public record InvocationOwner(StageId stage, CandidateId choice, String previewIdentity) {
+        public InvocationOwner {
+            Objects.requireNonNull(stage); Objects.requireNonNull(choice);
+            if (previewIdentity == null || previewIdentity.isBlank()) throw new IllegalArgumentException("Preview identity required");
+        }
+    }
+
+    public record Invocation(OperationTicket ticket, AuthorityIdentity source, Optional<AuthorityIdentity> target,
+            String parentPreviewIdentity, String parentReferenceIdentity) {
+        public Invocation {
+            Objects.requireNonNull(ticket); Objects.requireNonNull(source); Objects.requireNonNull(target);
+            if (parentPreviewIdentity == null || parentPreviewIdentity.isBlank()
+                    || parentReferenceIdentity == null || parentReferenceIdentity.isBlank())
+                throw new IllegalArgumentException("Parent preview and reference identities required");
         }
     }
     public record OperationTicket(SessionId session, long sequence, StageId parent, CandidateId choice,
-            TrackerMode engine, AlignmentMode mode, StageKind kind, Optional<SmoothingInput> smoothingInput) {
+            TrackerMode engine, AlignmentMode mode, StageKind kind, Optional<SmoothingInput> smoothingInput,
+            boolean preciseTransition) {
+        public OperationTicket(SessionId session, long sequence, StageId parent, CandidateId choice,
+                TrackerMode engine, AlignmentMode mode, StageKind kind, Optional<SmoothingInput> smoothingInput) {
+            this(session, sequence, parent, choice, engine, mode, kind, smoothingInput, false);
+        }
         public OperationTicket(SessionId session, long sequence, StageId parent, CandidateId choice,
                 TrackerMode engine, AlignmentMode mode) {
             this(session, sequence, parent, choice, engine, mode,
@@ -111,6 +158,8 @@ public final class RefinementModels {
             Objects.requireNonNull(session); Objects.requireNonNull(parent); Objects.requireNonNull(choice);
             Objects.requireNonNull(engine); Objects.requireNonNull(mode);
             Objects.requireNonNull(kind); Objects.requireNonNull(smoothingInput);
+            if (preciseTransition && (mode != AlignmentMode.PRECISE_SHAPE || kind == StageKind.SMOOTH))
+                throw new IllegalArgumentException("Only A/B can explicitly switch to Precise");
             if (sequence <= 0) throw new IllegalArgumentException("Positive operation sequence required");
             if (kind.root() || (kind == StageKind.SMOOTH) != smoothingInput.isPresent()
                     || kind == StageKind.REFINE_A && engine != TrackerMode.CORRIDOR_AWARE

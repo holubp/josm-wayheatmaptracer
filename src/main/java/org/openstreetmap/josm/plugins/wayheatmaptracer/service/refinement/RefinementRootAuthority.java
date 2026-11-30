@@ -19,6 +19,33 @@ import java.security.*;
 
 /** Factual immutable root capture; retained detached data is owned by the bounded history. */
 public final class RefinementRootAuthority {
+    /** Derives a request template from a distinct, live-only Precise before-graph. */
+    static RefinementRootAuthority forPreciseRefinement(RefinementRootAuthority original,
+            LiveBPreviewService.PreciseRefinementCapture capture, NetworkSnapshotCapture.CapturedSnapshot receipt,
+            GeometryWorkContext work) {
+        var request = original.request();
+        if (capture.originalReceipt().snapshot() != original.network()
+                || !capture.originalConfig().equals(original.effectiveConfig())
+                || !capture.sourceIdentity().equals(original.sourceIdentity())
+                || !receipt.specification().metricFrame().equals(original.evidence().coordinateFrame())
+                || !receipt.specification().permissions().equals(request.permissions())
+                || !receipt.specification().selectedWayKey().equals(request.selectedWayKey())
+                || !receipt.specification().selectedRange().equals(request.selectedRange())) {
+            throw new IllegalArgumentException("Precise authority differs from the factual original root");
+        }
+        var target = receipt.snapshot();
+        var config = original.effectiveConfig();
+        var targetConfig = new AlignmentConfig(config.heatmap().withAlignmentMode(AlignmentMode.PRECISE_SHAPE),
+            config.cleanup(), config.searchHalfWidthMetersOverride());
+        var template = new TraceRequest(request.selectedWayKey(), request.selectedRange(), request.engine(),
+            AlignmentMode.PRECISE_SHAPE, request.permissions(), request.budgets(), request.evidenceSnapshotId(),
+            request.evidenceContentHash(), target.snapshotId(), target.canonicalHash(), capture.settingsHash(),
+            request.parameterHash(), request.samplerId(), request.configuredSampleStepMeters(), request.profileChainage(),
+            request.evidenceResolution(), Optional.empty(), request.disconnectionSource());
+        return new RefinementRootAuthority(target, template, original.evidence(), targetConfig, original.projectionCode(),
+            original.sourceIdentity(), capture.partition(), null, null, null, request.evidenceContentHash(), work);
+    }
+
     /** Ordinary authority validation with the caller's existing operation work and owner. */
     public static RefinementRootAuthority validateOriginalWithWork(NetworkSnapshot network,TraceRequest request,EvidenceSnapshot evidence,
             AlignmentConfig config,String projection,String sourceIdentity,SelectedWayIntervalPartitioner.Partition partition,
@@ -472,6 +499,10 @@ public final class RefinementRootAuthority {
             if(value instanceof OptionalDouble||value instanceof OptionalInt||value instanceof OptionalLong){put(value,64);return;}
             if(value instanceof org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.CorridorExecutionReceipt receipt) {
                 put(value,ModernReviewRoot.nativeReceiptBytes(receipt,traversal,maximumBytes));return;
+            }
+            if(value instanceof org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.ModernSingleWayEditPlanAdapter.MoveChordPermit permit) {
+                // Exact graph and facts are already inventoried with the owning plan.
+                put(value,512L);visit(permit.operationTicket());return;
             }
             if(value instanceof org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.FixedIntervalEditPlanComposer.CompositeNoChangeProof proof) {
                 // Producer-only metadata references the already-owned actual interval batch.

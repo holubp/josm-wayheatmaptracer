@@ -10,6 +10,183 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import org.junit.jupiter.api.Test;
 
 class V022AttemptMemoryLedgerTest {
+    @Test
+    void historicalRetryPeakCanExplainButCannotFabricateAnOrdinaryRefusalReceipt() {
+        var ledger = new AttemptMemoryLedger(100);
+        try (var root = ledger.rootOwner()) {
+            try (var retry = root.confirmedRetryChild("confirmed retry", 150)) {
+                retry.reserve(125);
+            }
+            var refusal = assertThrows(AttemptMemoryLedger.ResourceLimitException.class, () -> root.reserve(101));
+            var receipt = new TraceMemoryLimitException("test", 0, 0, 0, 125, 100, refusal);
+            assertEquals(125, receipt.peakBytes());
+            assertThrows(IllegalArgumentException.class,
+                () -> new TraceMemoryLimitException("test", 0, 0, 0, 126, 100, refusal));
+        }
+    }
+    @Test
+    void admissionRefusalObservationOnlyPropagatesToTheFailingOwnersAncestors() {
+        var ledger = new AttemptMemoryLedger(100);
+        try (var root = ledger.rootOwner();
+                var operation = root.child("current operation");
+                var unrelated = root.child("another operation");
+                var nested = operation.child("native engine")) {
+            assertTrue(operation.lastAdmissionRefusal().isEmpty());
+            root.reserve(55);
+            unrelated.reserve(45);
+            assertThrows(AttemptMemoryLedger.ResourceLimitException.class, () -> unrelated.reserve(1));
+            assertTrue(operation.lastAdmissionRefusal().isEmpty());
+            assertTrue(nested.lastAdmissionRefusal().isEmpty());
+
+            assertThrows(AttemptMemoryLedger.ResourceLimitException.class, () -> nested.reserveWithin(98, 3));
+            var refusal = operation.lastAdmissionRefusal().orElseThrow();
+            assertEquals(3, refusal.requestedBytes());
+            assertEquals(100, refusal.currentBytes());
+            assertEquals(98, refusal.limitBytes());
+            assertEquals(refusal, nested.lastAdmissionRefusal().orElseThrow());
+            assertEquals(1, unrelated.lastAdmissionRefusal().orElseThrow().requestedBytes());
+
+            operation.close();
+            assertEquals(refusal, operation.lastAdmissionRefusal().orElseThrow());
+        }
+    }
+
+
+    @Test
+    void confirmedRetrySharesAccountingAndOnlyItsDescendantsCanUseTheExtraBytes() {
+        var ledger = new AttemptMemoryLedger(100);
+        try (var root = ledger.rootOwner();
+                var ordinary = root.child("ordinary");
+                var retry = root.confirmedRetryChild("confirmed retry", 150);
+                var nested = retry.child("nested")) {
+            assertEquals(100, ledger.limitBytes());
+            assertEquals(100, ordinary.limitBytes());
+            assertEquals(150, retry.limitBytes());
+            assertEquals(150, nested.limitBytes());
+            ordinary.reserve(80);
+            assertEquals(100, assertThrows(AttemptMemoryLedger.ResourceLimitException.class,
+                    () -> ordinary.reserveWithin(150, 21)).limitBytes());
+            nested.reserve(30);
+            assertEquals(110, root.currentBytes());
+            assertEquals(100, assertThrows(AttemptMemoryLedger.ResourceLimitException.class,
+                    () -> ordinary.reserve(1)).limitBytes());
+            assertEquals(125, assertThrows(AttemptMemoryLedger.ResourceLimitException.class,
+                    () -> nested.reserveWithin(125, 16)).limitBytes());
+            nested.reserveWithin(200, 40);
+            assertEquals(150, assertThrows(AttemptMemoryLedger.ResourceLimitException.class,
+                    () -> nested.reserveWithin(200, 1)).limitBytes());
+            assertEquals(150, ledger.peakBytes());
+        }
+        assertEquals(0, ledger.currentBytes());
+    }
+
+    @Test
+    void confirmedRetryRequiresABoundedCeilingAndOnlyOneLiveScope() {
+        var ledger = new AttemptMemoryLedger(100);
+        try (var root = ledger.rootOwner()) {
+            assertThrows(IllegalArgumentException.class, () -> root.confirmedRetryChild("unchanged", 100));
+            assertThrows(IllegalArgumentException.class,
+                    () -> root.confirmedRetryChild("too large", 512L * 1024 * 1024 + 1));
+            var retry = root.confirmedRetryChild("first approval", 150);
+            var nested = retry.child("first work");
+            nested.reserve(130);
+            assertThrows(IllegalStateException.class, () -> root.confirmedRetryChild("parallel", 150));
+            assertThrows(IllegalStateException.class, () -> retry.confirmedRetryChild("recursive", 160));
+            retry.close();
+            assertEquals(0, ledger.currentBytes());
+            assertThrows(IllegalStateException.class, () -> nested.reserve(1));
+            assertThrows(IllegalStateException.class, () -> retry.confirmedRetryChild("stale", 150));
+            try (var next = root.confirmedRetryChild("later approval", 140)) {
+                next.reserve(140);
+                assertEquals(140, ledger.currentBytes());
+            }
+        }
+        assertEquals(0, ledger.currentBytes());
+    }
+
+    @Test
+    void retainedGroupExchangeUsesTheRetryDestinationCeiling() {
+        var ledger = new AttemptMemoryLedger(100);
+        try (var root = ledger.rootOwner();
+                var ordinary = root.child("ordinary");
+                var retry = root.confirmedRetryChild("confirmed retry", 150);
+                var work = retry.child("work");
+                var target = retry.child("in-flight result")) {
+            ordinary.reserve(25);
+            work.reserve(115);
+            var result = new Object();
+            var lease = work.replaceWithRetainedGroup(target, result, 120);
+            assertTrue(work.isClosed());
+            assertEquals(120, lease.bytes());
+            assertEquals(145, ledger.currentBytes());
+            assertSame(lease, target.retainIfAbsent(result));
+        }
+        assertEquals(0, ledger.currentBytes());
+    }
+
+    @Test
+    void retainedGroupRefusedForOrdinaryDestinationCanSettleUnderItsCeiling() {
+        var ledger = new AttemptMemoryLedger(100);
+        try (var root = ledger.rootOwner();
+                var ordinary = root.child("persistent result");
+                var retry = root.confirmedRetryChild("confirmed retry", 150)) {
+            ordinary.reserve(25);
+            var scratch = retry.reserve(110);
+            var result = new Object();
+            var refusal = assertThrows(AttemptMemoryLedger.ResourceLimitException.class,
+                    () -> retry.replaceWithRetainedGroup(ordinary, result, 76));
+            assertEquals(100, refusal.limitBytes());
+            assertEquals(25, refusal.currentBytes());
+            assertEquals(76, refusal.requestedBytes());
+            assertEquals(135, ledger.currentBytes());
+            assertFalse(retry.isClosed());
+            assertTrue(scratch.isActiveFor(retry));
+            assertThrows(IllegalArgumentException.class, () -> ordinary.retain(result));
+
+            var lease = retry.replaceWithRetainedGroup(ordinary, result, 75);
+            assertEquals(100, ledger.currentBytes());
+            assertEquals(75, lease.bytes());
+            assertTrue(retry.isClosed());
+            assertFalse(scratch.isActiveFor(retry));
+            try (var next = root.confirmedRetryChild("later approval", 140)) {
+                assertEquals(140, next.limitBytes());
+            }
+        }
+        assertEquals(0, ledger.currentBytes());
+    }
+
+    @Test
+    void elevatedOnlyIdentitiesCannotMoveIntoOrdinaryOwnershipAboveTheOrdinaryCeiling() {
+        var ledger = new AttemptMemoryLedger(100);
+        try (var root = ledger.rootOwner();
+                var ordinary = root.child("ordinary");
+                var retry = root.confirmedRetryChild("confirmed retry", 150)) {
+            var shared = new Object();
+            var originalOwner = root.child("original owner");
+            originalOwner.reserve(20).adopt(shared);
+            retry.retain(shared);
+            var scratch = retry.reserve(35);
+            var retained = new Object();
+            var elevatedLease = retry.reserve(75).adopt(retained);
+            assertEquals(130, ledger.currentBytes());
+
+            assertThrows(AttemptMemoryLedger.ResourceLimitException.class, () -> ordinary.retain(retained));
+            assertThrows(AttemptMemoryLedger.ResourceLimitException.class, () -> elevatedLease.fork(ordinary));
+            assertThrows(AttemptMemoryLedger.ResourceLimitException.class, () -> retry.transferTo(ordinary));
+            assertSame(elevatedLease, retry.retainIfAbsent(retained));
+            assertEquals(130, ledger.currentBytes());
+            assertEquals(20, ordinary.retain(shared).bytes());
+            originalOwner.transferTo(ordinary);
+
+            scratch.close();
+            retry.transferTo(ordinary);
+            retry.close();
+            assertEquals(95, ledger.currentBytes());
+            assertSame(elevatedLease, ordinary.retainIfAbsent(retained));
+        }
+        assertEquals(0, ledger.currentBytes());
+    }
+
     @Test void retainedGroupPreflightRefusesReentrantMutationAndResetsItsGuard() {
         var ledger=new AttemptMemoryLedger(100);
         try(var root=ledger.rootOwner();var source=root.child("work");var target=root.child("retained")) {

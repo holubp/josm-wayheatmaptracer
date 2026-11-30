@@ -4,6 +4,9 @@ import static org.junit.jupiter.api.Assertions.*;
 import java.awt.*;
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
+import java.io.StringReader;
+import java.nio.charset.StandardCharsets;
+import jakarta.json.Json;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.*;
@@ -14,12 +17,16 @@ import javax.imageio.ImageIO;
 import javax.swing.*;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.openstreetmap.josm.data.coor.LatLon;
 import org.openstreetmap.josm.data.osm.*;
 import org.openstreetmap.josm.data.projection.*;
 import org.openstreetmap.josm.gui.MainApplication;
 import org.openstreetmap.josm.spi.preferences.*;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.*;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.diagnostics.DiagnosticsRegistry;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.diagnostics.replay.format15.Format15ArchiveReader;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.*;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.*;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.*;
@@ -31,13 +38,210 @@ class StepwiseRefinementOwnershipTest {
         Config.setPreferencesInstance(new MemoryPreferences());ProjectionRegistry.setProjection(Projections.getProjectionByCode("EPSG:3857"));
         var content=MainApplication.class.getDeclaredField("contentPanePrivate");content.setAccessible(true);content.set(null,new JPanel());
     }
+    @ParameterizedTest
+    @EnumSource(value = TrackerMode.class, names = {"CORRIDOR_AWARE", "PROBABILISTIC"})
+    void moveOnlyShapeFailureOffersOneExplicitRetryOfTheDisplayedParent(TrackerMode engine) throws Exception {
+        var decoder = new TileDecoderClassifier();
+        try (var coordinator = new TileFetchCoordinator((request, credentials) -> new TransportResponse(
+                TileFetchStatus.SUCCESS_NETWORK, 200, "image/png", ridge(request.address(), true), null, Duration.ZERO, ""),
+                new ManagedTileCache(temp, decoder), decoder, TileReliabilityPolicy.defaults());
+             var preview = new PreviewSessionController<LiveBPreviewService.Computed>(SwingUtilities::invokeLater)) {
+            var work = new LinkedBlockingQueue<Runnable>();
+            var publications = new LinkedBlockingQueue<Runnable>();
+            var state = new Fixture[1];
+            String engineLetter = engine == TrackerMode.CORRIDOR_AWARE ? "A" : "B";
+            try {
+                SwingUtilities.invokeAndWait(() -> {
+                    state[0] = fixture(coordinator, preview, work, publications, actual -> {}, root -> {},
+                            AlignmentMode.MOVE_EXISTING_NODES, true);
+                    state[0].workflow.enableRuntimeDiagnostics(() -> null);
+                    var controls = state[0].workflow.controls();
+                    assertNotNull(find(controls, "refineA-menu"), "Move offers an explicit Precise option");
+                    assertTrue(find(controls, "refineA-menu").isVisible());
+                    ((JButton) find(controls, "refine" + engineLetter)).doClick(0);
+                });
+                runWork(work, publications);
+                runWork(work, publications);
+
+                var failed = state[0].workflow.latestAttemptDiagnostics().orElseThrow();
+                var path = temp.resolve("shape-failure.zip");
+                DiagnosticsRegistry.writeLatest(path.toFile());
+                var artifact = Format15ArchiveReader.read(path).artifact("latest-refinement-action.json").orElseThrow();
+                try (var json = Json.createReader(new StringReader(new String(artifact.bytes(), StandardCharsets.UTF_8)))) {
+                    var action = json.readObject();
+                    assertEquals(engine.name(), action.getString("requestedEngine"));
+                    assertEquals(failed.binding().ticket().parent().value().toString(), action.getJsonObject("parent").getString("stage"));
+                    assertEquals(failed.binding().ticket().choice().value(), action.getJsonObject("parent").getString("choice"));
+                    var refusal = action.getJsonObject("candidateRefusal");
+                    assertEquals("PRECISE_SHAPE_REQUIRED", refusal.getString("reason"));
+                    assertEquals("hot", refusal.getString("palette"));
+                    assertFalse(refusal.getString("candidateId").isBlank());
+                }
+
+                SwingUtilities.invokeAndWait(() -> {
+                    var workflow = state[0].workflow;
+                    assertTrue(workflow.atRoot(), workflow.computationEvidence());
+                    assertEquals(AlignmentMode.MOVE_EXISTING_NODES, workflow.effectiveMode());
+                    assertEquals(engine, failed.binding().ticket().engine());
+                    assertEquals(AlignmentMode.MOVE_EXISTING_NODES, failed.binding().ticket().mode());
+                    assertTrue(workflow.computationEvidence().contains("PRECISE_SHAPE_REQUIRED"), workflow.computationEvidence());
+                    if (engine == TrackerMode.CORRIDOR_AWARE)
+                        assertEquals(RefinementAttemptDiagnostics.Cause.PRECISE_SHAPE_REQUIRED, failed.cause());
+                    var controls = workflow.controls();
+                    var retry = (JButton) find(controls, "refine-precise-retry");
+                    assertEquals("Retry " + engineLetter + " in Precise Shape", retry.getText());
+                    assertTrue(retry.isVisible());
+                    retry.doClick(0);
+                    retry.doClick(0);
+                    assertEquals(1, work.size());
+                    assertTrue(workflow.busy());
+                });
+                runWork(work, publications);
+                SwingUtilities.invokeAndWait(() -> {
+                    var workflow = state[0].workflow;
+                    assertFalse(workflow.atRoot(), workflow.computationEvidence());
+                    assertEquals(AlignmentMode.PRECISE_SHAPE, workflow.effectiveMode());
+                    var ticket = workflow.latestAttemptDiagnostics().orElseThrow().binding().ticket();
+                    assertEquals(engine, ticket.engine());
+                    assertTrue(ticket.preciseTransition());
+                    assertEquals(failed.binding().ticket().parent(), ticket.parent());
+                    assertEquals(failed.binding().ticket().choice(), ticket.choice());
+                    assertEquals(workflow.currentStage().parent().orElseThrow(), ticket.parent());
+                    assertEquals(workflow.currentStage().parentChoice().orElseThrow(), ticket.choice());
+                    assertEquals(failed.binding().ticket().sequence() + 1, ticket.sequence());
+                    assertTrue(((JTextArea) find(workflow.controls(), "quality")).getText().contains("Nodes added:"));
+                    assertFalse(find(workflow.controls(), "refineA-menu").isVisible());
+                    ((JButton) find(workflow.controls(), "undo")).doClick(0);
+                    assertEquals(AlignmentMode.MOVE_EXISTING_NODES, workflow.effectiveMode());
+                    ((JButton) find(workflow.controls(), "redo")).doClick(0);
+                    assertEquals(AlignmentMode.PRECISE_SHAPE, workflow.effectiveMode());
+                    assertFalse(state[0].data.isModified());
+                });
+            } finally {
+                SwingUtilities.invokeAndWait(preview::closeAll);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = TrackerMode.class, names = {"CORRIDOR_AWARE", "PROBABILISTIC"})
+    void preciseMenuRunsTheIndicatedEngineBeforeAnyMoveFailure(TrackerMode engine) throws Exception {
+        var decoder = new TileDecoderClassifier();
+        try (var coordinator = new TileFetchCoordinator((request, credentials) -> new TransportResponse(
+                TileFetchStatus.SUCCESS_NETWORK, 200, "image/png", ridge(request.address(), true), null, Duration.ZERO, ""),
+                new ManagedTileCache(temp, decoder), decoder, TileReliabilityPolicy.defaults());
+             var preview = new PreviewSessionController<LiveBPreviewService.Computed>(SwingUtilities::invokeLater)) {
+            var work = new LinkedBlockingQueue<Runnable>();
+            var publications = new LinkedBlockingQueue<Runnable>();
+            var state = new Fixture[1];
+            var selectedChoice = new java.util.concurrent.atomic.AtomicReference<String>();
+            String button = engine == TrackerMode.CORRIDOR_AWARE ? "refineA-menu" : "refineB-menu";
+            try {
+                SwingUtilities.invokeAndWait(() -> {
+                    state[0] = fixture(coordinator, preview, work, publications, actual -> {}, root -> {},
+                            AlignmentMode.MOVE_EXISTING_NODES, true);
+                    var workflow = state[0].workflow;
+                    selectedChoice.set(workflow.selectedChoiceIdentity());
+                    var arrow = (JButton) find(workflow.controls(), button);
+                    var precise = (JMenuItem) arrow.getComponentPopupMenu().getComponent(0);
+                    assertEquals("Run in Precise Shape", precise.getText());
+                    assertEquals(0, workflow.actualNativeCalls());
+                    precise.doClick(0);
+                    assertEquals(AlignmentMode.MOVE_EXISTING_NODES, workflow.effectiveMode());
+                    assertTrue(workflow.busy());
+                });
+                runWork(work, publications);
+                runWork(work, publications);
+                SwingUtilities.invokeAndWait(() -> {
+                    var workflow = state[0].workflow;
+                    var published = workflow.latestAttemptDiagnostics().orElseThrow();
+                    var ticket = published.binding().ticket();
+                    assertEquals(engine, ticket.engine());
+                    assertEquals(AlignmentMode.PRECISE_SHAPE, ticket.mode());
+                    assertTrue(ticket.preciseTransition());
+                    assertEquals(selectedChoice.get(), ticket.choice().value());
+                    assertEquals(RefinementAttemptDiagnostics.Publication.PUBLISHED, published.publication(),
+                            workflow.computationEvidence());
+                    assertEquals(AlignmentMode.MOVE_EXISTING_NODES, state[0].config.heatmap().alignmentMode());
+                    assertFalse(find(workflow.controls(), button).isVisible());
+                    assertFalse(state[0].data.isModified());
+                });
+            } finally {
+                SwingUtilities.invokeAndWait(preview::closeAll);
+            }
+        }
+    }
+
+    @Test void mixedMovePublishesSiblingAndOffersRetryOnlyOnBack() throws Exception {
+        var decoder = new TileDecoderClassifier();
+        var work = new LinkedBlockingQueue<Runnable>();
+        var publications = new LinkedBlockingQueue<Runnable>();
+        var state = new Fixture[1];
+        try (var coordinator = new TileFetchCoordinator((request, credentials) -> new TransportResponse(
+                 TileFetchStatus.SUCCESS_NETWORK, 200, "image/png", ridge(request.address(), true, true), null, Duration.ZERO, ""),
+                 new ManagedTileCache(temp, decoder), decoder, TileReliabilityPolicy.defaults());
+             var preview = new PreviewSessionController<LiveBPreviewService.Computed>(SwingUtilities::invokeLater)) {
+            try {
+                SwingUtilities.invokeAndWait(() -> {
+                    state[0] = fixture(coordinator, preview, work, publications, actual -> {}, root -> {},
+                        AlignmentMode.MOVE_EXISTING_NODES, true, true);
+                    ((JButton) find(state[0].workflow.controls(), "refineA")).doClick(0);
+                });
+                runWork(work, publications);
+                runWork(work, publications);
+                SwingUtilities.invokeAndWait(() -> {
+                    var workflow = state[0].workflow;
+                    assertFalse(workflow.atRoot(), workflow.computationEvidence());
+                    assertEquals(AlignmentMode.MOVE_EXISTING_NODES, workflow.effectiveMode());
+                    assertTrue(workflow.hasCurrentPresentation());
+                    assertTrue(workflow.currentNative().isPresent());
+                    var moveSibling = workflow.currentStage();
+                    var origin = moveSibling.parent().orElseThrow();
+                    var choice = moveSibling.parentChoice().orElseThrow();
+                    var detector = (JComboBox<?>) find(workflow.controls(), "candidate");
+                    assertTrue(detector.isEnabled());
+                    assertNotNull(detector.getSelectedItem());
+                    var retry = find(workflow.controls(), "refine-precise-retry");
+                    assertFalse(retry.isVisible());
+                    ((JButton) find(workflow.controls(), "undo")).doClick(0);
+                    assertTrue(retry.isVisible(), workflow.computationEvidence());
+                    assertEquals(origin, workflow.currentStage().id());
+                    assertEquals(choice, workflow.currentStage().selected());
+                    ((JButton) find(workflow.controls(), "redo")).doClick(0);
+                    assertEquals(moveSibling, workflow.currentStage());
+                    assertFalse(retry.isVisible());
+                    ((JButton) find(workflow.controls(), "undo")).doClick(0);
+                    assertTrue(retry.isVisible(), workflow.computationEvidence());
+                    coordinator.updateActiveGeneration(new ManagedTileGeneration(8));
+                    ((JButton) retry).doClick(0);
+                    assertFalse(retry.isVisible());
+                    assertTrue(work.isEmpty());
+                    assertFalse(workflow.busy());
+                    assertEquals(origin, workflow.currentStage().id());
+                    assertEquals(choice, workflow.currentStage().selected());
+                    assertFalse(state[0].data.isModified());
+                });
+            } finally {
+                SwingUtilities.invokeAndWait(preview::closeAll);
+            }
+        }
+    }
+
+    private static void runWork(LinkedBlockingQueue<Runnable> work, LinkedBlockingQueue<Runnable> publications) throws Exception {
+        var operation = work.poll(10, TimeUnit.SECONDS);
+        assertNotNull(operation, "No refinement work was dispatched");
+        operation.run();
+        var result = publications.poll(10, TimeUnit.SECONDS);
+        assertNotNull(result, "No refinement result was dispatched");
+        SwingUtilities.invokeAndWait(result);
+    }
     @Test void sameWayAndConfigSupersessionWaitsForActualLateResultDiscard() throws Exception {exercise(false);}
     @Test void ignoredInterruptCannotReleaseNativeInputPinsBeforeWorkerAndQueuedCleanup() throws Exception {exercise(true);}
     @Test void comboChoiceSelectionPinsAdmittedMetadataForTheNextRefinement() throws Exception {selectedInputPin(false);}
     @Test void sameChoiceSelectionPinsAdmittedMetadataForTheNextRefinement() throws Exception {selectedInputPin(true);}
     private void selectedInputPin(boolean sameChoice) throws Exception {
         var decoder=new TileDecoderClassifier();
-        try(var coordinator=new TileFetchCoordinator((request,credentials)->new TransportResponse(TileFetchStatus.SUCCESS_NETWORK,200,"image/png",ridge(request.address()),null,Duration.ZERO,""),new ManagedTileCache(temp,decoder),decoder,TileReliabilityPolicy.defaults());
+        try(var coordinator=new TileFetchCoordinator((request,credentials)->new TransportResponse(TileFetchStatus.SUCCESS_NETWORK,200,"image/png",sameChoice ? ridge(request.address()) : parallelRidges(request.address()),null,Duration.ZERO,""),new ManagedTileCache(temp,decoder),decoder,TileReliabilityPolicy.defaults());
             var session=new PreviewSessionController<LiveBPreviewService.Computed>(SwingUtilities::invokeLater)) {
             var work=new LinkedBlockingQueue<Runnable>();var publications=new LinkedBlockingQueue<Runnable>();var state=new Fixture[1];var nativeCalls=new AtomicInteger();
             try {
@@ -45,9 +249,17 @@ class StepwiseRefinementOwnershipTest {
                 work.remove().run();SwingUtilities.invokeAndWait(publications.remove());work.remove().run();SwingUtilities.invokeAndWait(publications.remove());
                 SwingUtilities.invokeAndWait(()->{
                     var f=state[0];assertTrue(f.workflow.nativeSelected());var old=f.workflow.currentStage();nativeCalls.set(f.workflow.actualNativeCalls());
-                    if(sameChoice)workflowSession(f.workflow).select(old.selected());
-                    else {var combo=(JComboBox<?>)find(f.workflow.controls(),"candidate");combo.setSelectedIndex((combo.getSelectedIndex()+1)%combo.getItemCount());}
-                    assertNotSame(old,f.workflow.currentStage(),"Selection creates a new wrapper around the same admitted candidate metadata");assertSourcesLeased(f.workflow,f.workflow.currentStage());
+                    if (sameChoice) {
+                        workflowSession(f.workflow).select(old.selected());
+                        assertSame(old, f.workflow.currentStage(), "Reselecting the same choice preserves its wrapper");
+                    } else {
+                        var combo = (JComboBox<?>) find(f.workflow.controls(), "candidate");
+                        assertTrue(combo.getItemCount() > 1, f.workflow.computationEvidence());
+                        combo.setSelectedIndex((combo.getSelectedIndex() + 1) % combo.getItemCount());
+                        assertNotEquals(old.selected(), f.workflow.currentStage().selected());
+                        assertNotSame(old, f.workflow.currentStage(), "A distinct choice creates a wrapper around admitted metadata");
+                    }
+                    assertSourcesLeased(f.workflow, f.workflow.currentStage());
                     ((JButton)find(f.workflow.controls(),"refineB")).doClick();assertTrue(f.workflow.busy(),"The selected input must dispatch using its stable admitted metadata identity");assertEquals(1,work.size());
                     ((JButton)find(f.workflow.controls(),"cancel")).doClick();
                 });
@@ -366,10 +578,32 @@ class StepwiseRefinementOwnershipTest {
     private static Fixture fixture(TileFetchCoordinator coordinator,PreviewSessionController<LiveBPreviewService.Computed> session,
             LinkedBlockingQueue<Runnable> work,LinkedBlockingQueue<Runnable> publications,
             java.util.function.Consumer<LegacyRefinementWorkflow.Display> displayed,java.util.function.Consumer<CenterlineCandidate> rootDisplay) {
-        var data=new DataSet();var nodes=new ArrayList<Node>();for(int i=0;i<5;i++){var n=new Node(new LatLon(50.000018,14+(i-2)*.00028));data.addPrimitive(n);nodes.add(n);}
+        return fixture(coordinator, session, work, publications, displayed, rootDisplay, AlignmentMode.PRECISE_SHAPE, false);
+    }
+    private static Fixture fixture(TileFetchCoordinator coordinator, PreviewSessionController<LiveBPreviewService.Computed> session,
+            LinkedBlockingQueue<Runnable> work, LinkedBlockingQueue<Runnable> publications,
+            java.util.function.Consumer<LegacyRefinementWorkflow.Display> displayed,
+            java.util.function.Consumer<CenterlineCandidate> rootDisplay, AlignmentMode mode, boolean bend) {
+        return fixture(coordinator, session, work, publications, displayed, rootDisplay, mode, bend, false);
+    }
+
+    private static Fixture fixture(TileFetchCoordinator coordinator, PreviewSessionController<LiveBPreviewService.Computed> session,
+            LinkedBlockingQueue<Runnable> work, LinkedBlockingQueue<Runnable> publications,
+            java.util.function.Consumer<LegacyRefinementWorkflow.Display> displayed,
+            java.util.function.Consumer<CenterlineCandidate> rootDisplay, AlignmentMode mode, boolean bend, boolean mixed) {
+        var data = new DataSet();
+        var nodes = new ArrayList<Node>();
+        if (bend) {
+            nodes.add(new Node(new LatLon(50, 14 - .00042)));
+            if (mixed) nodes.add(new Node(new LatLon(50 - .000008, 14 - .00021)));
+            nodes.add(new Node(new LatLon(50, 14 + .00042)));
+        } else {
+            for (int i = 0; i < 5; i++) nodes.add(new Node(new LatLon(50.000018, 14 + (i - 2) * .00028)));
+        }
+        nodes.forEach(data::addPrimitive);
         var way=new Way();way.put("highway","path");way.setNodes(nodes);data.addPrimitive(way);data.allPrimitives().forEach(p->p.setModified(false));data.setSelected(way);
-        var selected=new SelectionContext(way,0,4,nodes,Set.of(nodes.get(0),nodes.get(4)));
-        var config=AlignmentConfig.withoutCleanup(new ManagedHeatmapConfig("key","policy","signature","session","all","hot","",".*",AlignmentMode.PRECISE_SHAPE,
+        var selected=new SelectionContext(way,0,nodes.size()-1,nodes,Set.of(nodes.get(0),nodes.get(nodes.size()-1)));
+        var config=AlignmentConfig.withoutCleanup(new ManagedHeatmapConfig("key","policy","signature","session","all","hot","",".*",mode,
             TrackerMode.LEGACY_V02,false,false,false,false,false,false,false,true,false,false,7,4,3,InferenceMode.RAW_HIGH_RESOLUTION,15,15,7.01,1.56,IntensitySamplingMode.DIRECT_VALUE,7));
         var review=LegacyReviewOwner.begin(data,selected,config);var receipt=new TileHeatmapSampler.AcquisitionReceipt[1];
         var result=new AlignmentService(new TileHeatmapSampler(coordinator)).alignLegacyReviewed(selected,null,null,config,new AlignmentService.LegacyCaptureObserver(){public void managed(TileHeatmapSampler.AcquisitionReceipt actual){receipt[0]=actual;}});
@@ -382,11 +616,51 @@ class StepwiseRefinementOwnershipTest {
         return new Fixture(data,config,review,workflow);
     }
     private static Component find(Container parent,String name){for(var c:parent.getComponents()){if(name.equals(c.getName()))return c;if(c instanceof Container nested){var found=find(nested,name);if(found!=null)return found;}}return null;}
+    private static byte[] parallelRidges(ManagedTileAddress address) {
+        try {
+            var image = new BufferedImage(512, 512, BufferedImage.TYPE_INT_ARGB);
+            for (int y = 0; y < 512; y++) {
+                double world = (address.y() * 512. + y + .5) / (512. * (1 << address.zoom()));
+                double latitude = Math.toDegrees(Math.atan(Math.sinh(Math.PI * (1 - 2 * world))));
+                double north = (latitude - 50.000018) * 111195;
+                for (int x = 0; x < 512; x++) {
+                    double lon = (address.x() * 512. + x + .5) / (512. * (1 << address.zoom())) * 360 - 180;
+                    double fraction = Math.max(0, Math.min(1, (lon - (14 - .00056)) / .00112));
+                    double separate = 4.3 * Math.pow(Math.sin(Math.PI * fraction), 2);
+                    double left = Math.exp(-.5 * Math.pow((north - separate) / 1.15, 2));
+                    double right = Math.exp(-.5 * Math.pow((north + separate) / 1.15, 2));
+                    int sample = (int) Math.round(Math.max(242 * left, 238 * right));
+                    image.setRGB(x, y, (sample == 0 ? 0 : 0xff000000) | (sample << 16));
+                }
+            }
+            var bytes = new ByteArrayOutputStream();
+            ImageIO.write(image, "png", bytes);
+            return bytes.toByteArray();
+        } catch (Exception failure) {
+            throw new IllegalStateException(failure);
+        }
+    }
     private static byte[] ridge(ManagedTileAddress address) {
+        return ridge(address, false);
+    }
+    private static byte[] ridge(ManagedTileAddress address, boolean bend) {
+        return ridge(address, bend, false);
+    }
+    private static byte[] ridge(ManagedTileAddress address, boolean bend, boolean mixed) {
         try {var image=new BufferedImage(512,512,BufferedImage.TYPE_INT_ARGB);for(int y=0;y<512;y++){
             double world=(address.y()*512.0+y+.5)/(512.0*(1<<address.zoom()));double latitude=Math.toDegrees(Math.atan(Math.sinh(Math.PI*(1-2*world))));
             int red=(int)Math.round(245*Math.exp(-.5*Math.pow((latitude-50)*111195/2,2)));
-            for(int x=0;x<512;x++)image.setRGB(x,y,(red==0?0:0xff000000)|(red<<16)|Math.min(red,(x/8+y/8)%4)<<8);
+            for(int x=0;x<512;x++) {
+                int sample = red;
+                if (bend) {
+                    double lon = (address.x() * 512.0 + x + .5) / (512.0 * (1 << address.zoom())) * 360 - 180;
+                    double fraction = (lon - (14 - .00042)) / .00084;
+                    double center = (mixed ? 5.8 : 4) * Math.pow(Math.sin(Math.PI * Math.max(0, Math.min(1, fraction))), mixed ? 4 : 2);
+                    sample = (int) Math.round((mixed ? 233 : 245) * Math.exp(-.5 * Math.pow(((latitude - 50) * 111195 - center) / 1.25, 2)));
+                    if (mixed) sample = Math.max(sample, (int) Math.round(248 * Math.exp(-.5 * Math.pow((latitude - 50) * 111195 / 1.16, 2))));
+                }
+                image.setRGB(x,y,(sample==0?0:0xff000000)|(sample<<16)|Math.min(sample,(x/8+y/8)%4)<<8);
+            }
         }var bytes=new ByteArrayOutputStream();ImageIO.write(image,"png",bytes);return bytes.toByteArray();}catch(Exception failure){throw new IllegalStateException(failure);}
     }
 }

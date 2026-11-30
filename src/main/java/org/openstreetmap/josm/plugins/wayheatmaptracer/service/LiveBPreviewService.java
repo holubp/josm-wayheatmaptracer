@@ -55,6 +55,14 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.model.TraceRequest;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.TrackerMode;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.evidence.RasterEvidenceCapture;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.evidence.SupportedInputRasterTransform;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.GeometryWorkContext;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementModels.Candidate;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementModels.OperationTicket;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementModels.Stage;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementSession;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementReviewRoot;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementRootAuthority;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.PostprocessingValidationWork;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.AttemptMemoryLedger;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.hybrid.LegacyBPipeline;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.hybrid.LegacyBProductionRunner;
@@ -739,12 +747,12 @@ public final class LiveBPreviewService {
                 authority.movableNodes(), authority.removableNodes(), authority.protectedNodes(),
                 true, permissions);
         if (usesFixedReceiverPolicy(engine, permissions)) specification = specification.withFixedReceiverGeometry();
-        var originalReceipt=NetworkSnapshotCapture.captureBound(dataSet,specification);
+        var originalReceipt=NetworkSnapshotCapture.captureNativeBound(dataSet, specification, config.heatmap().alignmentMode());
         NetworkSnapshot network = originalReceipt.snapshot();
         NetworkSnapshot initialSource = network;
         specification = specification.withDisconnectionSource(initialSource);
         if(!originalReceipt.specification().equals(specification)) {
-            originalReceipt=NetworkSnapshotCapture.captureBound(dataSet,specification);
+            originalReceipt=NetworkSnapshotCapture.captureNativeBound(dataSet, specification, config.heatmap().alignmentMode());
             network=originalReceipt.snapshot();
         }
         SelectedWayIntervalPartitioner.Partition intervalPartition =
@@ -752,7 +760,7 @@ public final class LiveBPreviewService {
         if (usesFixedIntervalBatch(intervalPartition, engine)) {
             if (engine == TrackerMode.LEGACY_THEN_B && !specification.fixedReceiverGeometry()) {
                 specification = specification.withFixedReceiverGeometry();
-                originalReceipt=NetworkSnapshotCapture.captureBound(dataSet,specification);
+                originalReceipt=NetworkSnapshotCapture.captureNativeBound(dataSet, specification, config.heatmap().alignmentMode());
                 network = originalReceipt.snapshot();
                 intervalPartition = SelectedWayIntervalPartitioner.partition(network, specification);
             }
@@ -767,7 +775,7 @@ public final class LiveBPreviewService {
             if (engine == TrackerMode.PROBABILISTIC || engine == TrackerMode.LEGACY_THEN_B) {
                 specification = specification.withFixedReceiverGeometry();
             }
-            originalReceipt=NetworkSnapshotCapture.captureBound(dataSet,specification);
+            originalReceipt=NetworkSnapshotCapture.captureNativeBound(dataSet, specification, config.heatmap().alignmentMode());
             network = originalReceipt.snapshot();
             if (!SelectedWayIntervalPartitioner.verifyFrozenParity(intervalPartition, network)) {
                 throw new ManualJunctionCaptureException(
@@ -791,7 +799,7 @@ public final class LiveBPreviewService {
                     authority.movableNodes(), authority.removableNodes(), authority.protectedNodes(),
                     true, permissions).withDisconnectionSource(initialSource);
             if (usesFixedReceiverPolicy(engine, permissions)) specification = specification.withFixedReceiverGeometry();
-            originalReceipt=NetworkSnapshotCapture.captureBound(dataSet,specification);
+            originalReceipt=NetworkSnapshotCapture.captureNativeBound(dataSet, specification, config.heatmap().alignmentMode());
             network = originalReceipt.snapshot();
             requireSameJunctionSource(originalNetwork, network, specification.selectedWayKey(),
                     junction);
@@ -874,10 +882,12 @@ public final class LiveBPreviewService {
                         selection.segmentNodes().get(selection.segmentNodes().size() - 1));
             }
             for (Node boundary : candidates) {
+                PostprocessingValidationWork.visit();
                 if (selection.hasClosingPair() && boundary == selection.segmentNodes().get(0)) {
                     continue;
                 }
                 boolean incompleteIncident = dataSet.getWays().stream()
+                        .peek(ignored -> PostprocessingValidationWork.visit())
                         .anyMatch(incident -> !incident.isDeleted()
                                 && incident.getUniqueId() != selectedWay.id()
                                 && incident.getNodes().contains(boundary)
@@ -889,6 +899,7 @@ public final class LiveBPreviewService {
                             "incomplete incident way");
                 }
                 List<Way> incidentWays = dataSet.getWays().stream()
+                        .peek(ignored -> PostprocessingValidationWork.visit())
                         .filter(incident -> !incident.isDeleted() && !incident.isIncomplete()
                                 && incident.getNodes().contains(boundary))
                         .toList();
@@ -1295,6 +1306,399 @@ public final class LiveBPreviewService {
         }
     }
 
+    public enum PreciseRefinementRefusal {
+        INCOMPATIBLE_SETTINGS, STALE_ORIGINAL_SOURCE, PROTECTED_PARENT_GEOMETRY, NO_EDITABLE_INTERVAL
+    }
+
+    public static final class PreciseRefinementUnavailable extends IllegalStateException {
+        private final PreciseRefinementRefusal reason;
+
+        public PreciseRefinementUnavailable(PreciseRefinementRefusal reason, String message) {
+            super(message);
+            this.reason = reason;
+        }
+
+        public PreciseRefinementRefusal reason() {
+            return reason;
+        }
+    }
+
+    private record PreparedPreciseParent(RefinementRootAuthority root, Stage stage, Candidate candidate) { }
+
+    private record LazyPreciseParent(RefinementReviewRoot review, CenterlineCandidate candidate, long revision) {
+        void requireCurrent(List<EastNorth> preview) {
+            review.requireAuthorityCurrent();
+            if (review.selectionRevision() != revision || review.selectedCandidate() != candidate
+                    || !review.selectedFinalGeometry().equals(preview)) {
+                throw new PreciseRefinementUnavailable(PreciseRefinementRefusal.STALE_ORIGINAL_SOURCE,
+                    "The selected Move preview changed during preparation. Select it again to retry.");
+            }
+        }
+    }
+
+    /** Authorizes sealing exactly one target from a live Move-to-Precise capture. */
+    public static final class PreciseRefinementReceiptPermit {
+        private final DataSet dataSet;
+        private final NetworkSnapshotCapture.CapturedSnapshot original;
+        private final NetworkSnapshotCapture.CapturedSnapshot target;
+
+        private PreciseRefinementReceiptPermit(DataSet dataSet, NetworkSnapshotCapture.CapturedSnapshot original,
+                NetworkSnapshotCapture.CapturedSnapshot target) {
+            this.dataSet = dataSet;
+            this.original = original;
+            this.target = target;
+        }
+
+        public boolean authorizes(DataSet dataSet, NetworkSnapshotCapture.CapturedSnapshot original,
+                NetworkSnapshotCapture.CapturedSnapshot target) {
+            return this.dataSet == dataSet && this.original == original && this.target == target;
+        }
+    }
+
+    /** Captured graph ownership independent of the invocation and its preview. */
+    public static final class PreciseRefinementClosure {
+        private final NetworkSnapshotCapture.CapturedSnapshot original;
+        private final NetworkSnapshotCapture.CapturedSnapshot receipt;
+        private final long retainedBytes;
+
+        private PreciseRefinementClosure(NetworkSnapshotCapture.CapturedSnapshot original,
+                NetworkSnapshotCapture.CapturedSnapshot receipt, long retainedBytes) {
+            this.original = original;
+            this.receipt = receipt;
+            this.retainedBytes = retainedBytes;
+        }
+
+        public long retainedBytes() { return retainedBytes; }
+
+        public void requireCurrent(DataSet dataSet, Runnable sourceCurrent, GeometryWorkContext work) {
+            work.visit(GeometryWorkContext.Kind.BIND, 1);
+            sourceCurrent.run();
+            var lock = dataSet.getReadLock();
+            lock.lock();
+            try (var base = work.reserve("precise-refinement-recapture-workspace", PRECISE_CAPTURE_WORKSPACE_BYTES);
+                    var facts = work.reserve("precise-refinement-recapture-facts", preciseCaptureBytes(dataSet, work));
+                    var validation = PostprocessingValidationWork.openGrowingScratch(work)) {
+                requireClosuresCurrent(dataSet);
+            } finally {
+                lock.unlock();
+            }
+            work.visit(GeometryWorkContext.Kind.BIND, 1);
+            sourceCurrent.run();
+        }
+
+        public void requireCurrent(DataSet dataSet, Runnable sourceCurrent) {
+            sourceCurrent.run();
+            var lock = dataSet.getReadLock();
+            lock.lock();
+            try {
+                requireClosuresCurrent(dataSet);
+            } finally {
+                lock.unlock();
+            }
+            sourceCurrent.run();
+        }
+
+        private void requireClosuresCurrent(DataSet dataSet) {
+            original.requireCurrent(dataSet);
+            receipt.requireCurrent(dataSet);
+        }
+    }
+
+    /** Target facts for an explicit Move to Precise A/B request. */
+    public static final class PreciseRefinementCapture {
+        private final DataSet dataSet;
+        private final NetworkSnapshotCapture.CapturedSnapshot original;
+        private final NetworkSnapshotCapture.CapturedSnapshot target;
+        private final SelectedWayIntervalPartitioner.Partition partition;
+        private final AlignmentConfig originalConfig;
+        private final String sourceIdentity;
+        private final TrackerMode engine;
+        private final String parentChoice;
+        private final List<EastNorth> parentPreview;
+        private final String settingsHash;
+        private final PreciseRefinementClosure closure;
+        private final GeometryWorkContext invocationWork;
+        private final LazyPreciseParent lazyParent;
+        private PreparedPreciseParent parent;
+        private OperationTicket ticket;
+        private NetworkSnapshotCapture.CapturedSnapshot pairedReceipt;
+
+        private PreciseRefinementCapture(DataSet dataSet, NetworkSnapshotCapture.CapturedSnapshot original,
+                NetworkSnapshotCapture.CapturedSnapshot target, SelectedWayIntervalPartitioner.Partition partition,
+                AlignmentConfig originalConfig, String sourceIdentity, TrackerMode engine, String parentChoice,
+                List<EastNorth> parentPreview, String settingsHash, long retainedBytes, GeometryWorkContext invocationWork,
+                LazyPreciseParent lazyParent, PreparedPreciseParent parent, OperationTicket ticket) {
+            this.dataSet = dataSet;
+            this.original = original;
+            this.target = target;
+            this.partition = partition;
+            this.originalConfig = originalConfig;
+            this.sourceIdentity = sourceIdentity;
+            this.engine = engine;
+            this.parentChoice = parentChoice;
+            this.parentPreview = List.copyOf(parentPreview);
+            this.settingsHash = settingsHash;
+            this.closure = new PreciseRefinementClosure(original, target, retainedBytes);
+            this.invocationWork = invocationWork;
+            this.lazyParent = lazyParent;
+            this.parent = parent;
+            this.ticket = ticket;
+        }
+
+        public NetworkSnapshotCapture.CapturedSnapshot originalReceipt() { return original; }
+        public SelectedWayIntervalPartitioner.Partition partition() { return partition; }
+        public AlignmentConfig originalConfig() { return originalConfig; }
+        public String sourceIdentity() { return sourceIdentity; }
+        public TrackerMode engine() { return engine; }
+        public String parentChoice() { return parentChoice; }
+        public List<EastNorth> parentPreview() { return parentPreview; }
+        public String settingsHash() { return settingsHash; }
+        public long retainedBytes() { return closure.retainedBytes(); }
+        public PreciseRefinementClosure closure() { return closure; }
+
+        void requireLazyCurrent(RefinementReviewRoot review, NetworkSnapshotCapture.CapturedSnapshot originalReceipt,
+                GeometryWorkContext work) {
+            if (lazyParent == null || lazyParent.review() != review || original != originalReceipt
+                    || !invocationWork.sharesAccountingWith(work)) {
+                throw new IllegalArgumentException("Precise capture belongs to another review or invocation");
+            }
+            requireCurrent(review.dataSet(), () -> lazyParent.requireCurrent(parentPreview), work);
+        }
+
+        /** Only the bootstrap that translated the pinned review may register a lazy root. */
+        synchronized void translateLazyParent(LegacyRefinementBootstrap.Root prepared) {
+            var stage = prepared.stage();
+            var choice = selectedParent(stage);
+            if (parent != null || lazyParent == null || prepared.receipt() != original
+                    || !choice.id().value().equals(parentChoice) || !choice.nativeCandidateId().equals(lazyParent.candidate().id())
+                    || !previewPoints(choice).equals(parentPreview)) {
+                throw new IllegalArgumentException("Prepared root is not the captured Move choice");
+            }
+            parent = new PreparedPreciseParent(prepared.authority(), stage, choice);
+        }
+
+        /** Seals the captured facts only for the currently selected, live-issued operation on EDT. */
+        public synchronized NetworkSnapshotCapture.CapturedSnapshot bindInvocation(RefinementSession session,
+                RefinementRootAuthority root, Stage stage, OperationTicket actual, Candidate candidate,
+                GeometryWorkContext work) {
+            requirePreciseInvocation(session, root, stage, actual);
+            if (parent == null || parent.root() != root || parent.stage() != stage || parent.candidate() != candidate
+                    || actual.engine() != engine || !invocationWork.sharesAccountingWith(work)
+                    || ticket != null && ticket != actual) {
+                throw new IllegalArgumentException("Precise target belongs to a different Move invocation");
+            }
+            if (lazyParent != null) lazyParent.requireCurrent(parentPreview);
+            var receipt = pairedReceipt;
+            if (receipt == null) {
+                var permit = new PreciseRefinementReceiptPermit(dataSet, original, target);
+                receipt = NetworkSnapshotCapture.sealPreciseRefinement(dataSet, original, target, permit);
+            }
+            requirePreciseInvocation(session, root, stage, actual);
+            pairedReceipt = receipt;
+            ticket = actual;
+            return receipt;
+        }
+
+        public void requireCurrent(DataSet dataSet, Runnable sourceCurrent, GeometryWorkContext work) {
+            closure.requireCurrent(dataSet, sourceCurrent, work);
+        }
+
+        public void requireCurrent(DataSet dataSet, Runnable sourceCurrent) {
+            closure.requireCurrent(dataSet, sourceCurrent);
+        }
+    }
+
+    private static final long PRECISE_CAPTURE_WORKSPACE_BYTES = 16L * 1024 * 1024;
+
+    Accounted<PreciseRefinementCapture> capturePreciseRefinement(RefinementReviewRoot review,
+            NetworkSnapshotCapture.CapturedSnapshot original, TrackerMode engine, CenterlineCandidate candidate,
+            long revision, List<EastNorth> preview, GeometryWorkContext work) {
+        var lazyParent = new LazyPreciseParent(review, candidate, revision);
+        return capturePreciseRefinement(review.dataSet(), review.selection(), review.originalConfig(), original,
+            review.sourceIdentity(), engine, review.choiceId(candidate), preview, () -> lazyParent.requireCurrent(preview),
+            work, lazyParent, null, null);
+    }
+
+    /** Captures the target for a ticket already owned by the prepared history. */
+    public Accounted<PreciseRefinementCapture> capturePreciseRefinement(DataSet dataSet, SelectionContext selection,
+            RefinementSession session, RefinementRootAuthority root, NetworkSnapshotCapture.CapturedSnapshot original,
+            Stage stage, OperationTicket ticket, Runnable requireCurrent, GeometryWorkContext work) {
+        requirePreciseInvocation(session, root, stage, ticket);
+        var parent = selectedParent(stage);
+        if (root.network() != original.snapshot()) {
+            throw new IllegalArgumentException("Precise capture requires its exact prepared Move invocation");
+        }
+        return capturePreciseRefinement(dataSet, selection, root.effectiveConfig(), original, root.sourceIdentity(),
+            ticket.engine(), parent.id().value(), previewPoints(parent), () -> {
+                requireCurrent.run();
+                requirePreciseInvocation(session, root, stage, ticket);
+            }, work, null, new PreparedPreciseParent(root, stage, parent), ticket);
+    }
+
+    private static void requirePreciseInvocation(RefinementSession session, RefinementRootAuthority root,
+            Stage stage, OperationTicket ticket) {
+        if (!session.ownsInvocation(stage, ticket) || !ticket.preciseTransition() || session.authority() != root) {
+            throw new IllegalArgumentException("Precise capture requires its exact active Move invocation");
+        }
+    }
+
+    private static Candidate selectedParent(Stage stage) {
+        return stage.candidates().stream().filter(candidate -> candidate.id().equals(stage.selected())).findFirst().orElseThrow();
+    }
+
+    private static List<EastNorth> previewPoints(Candidate candidate) {
+        var previews = candidate.payload().nativeGeometry().stream()
+            .filter(preview -> preview.id().equals(candidate.nativeCandidateId())).toList();
+        if (previews.size() != 1) throw new IllegalArgumentException("Exact selected parent preview unavailable");
+        return previews.get(0).finalPreviewPoints();
+    }
+
+    private Accounted<PreciseRefinementCapture> capturePreciseRefinement(DataSet dataSet, SelectionContext selection,
+            AlignmentConfig originalConfig, NetworkSnapshotCapture.CapturedSnapshot original, String sourceIdentity,
+            TrackerMode engine, String parentChoice, List<EastNorth> parentPreview, Runnable requireReviewCurrent,
+            GeometryWorkContext work, LazyPreciseParent lazyParent, PreparedPreciseParent parent, OperationTicket ticket) {
+        if (!SwingUtilities.isEventDispatchThread()) {
+            throw new IllegalStateException("Precise refinement capture requires the event thread");
+        }
+        var heatmap = originalConfig.heatmap();
+        if (heatmap.alignmentMode() != AlignmentMode.MOVE_EXISTING_NODES
+                || engine != TrackerMode.CORRIDOR_AWARE && engine != TrackerMode.PROBABILISTIC
+                || heatmap.parallelWayAwareness()
+                || !"EPSG:3857".equals(ProjectionRegistry.getProjection().toCode())) {
+            throw new PreciseRefinementUnavailable(PreciseRefinementRefusal.INCOMPATIBLE_SETTINGS,
+                "This selection or frozen source policy cannot run Precise refinement. Start a fresh Precise Shape alignment.");
+        }
+        var source = original.specification();
+        if (sourceIdentity.isBlank() || parentChoice.isBlank() || parentPreview.size() != source.selectedRange().size()) {
+            throw new PreciseRefinementUnavailable(PreciseRefinementRefusal.STALE_ORIGINAL_SOURCE,
+                "Select the original Move preview again before starting Precise refinement.");
+        }
+        work.visit(GeometryWorkContext.Kind.BIND, 1);
+        requireReviewCurrent.run();
+        var memory = work.owner().child("precise-refinement-network");
+        try (var workspace = work.reserveOn(memory, "precise-refinement-capture-workspace", PRECISE_CAPTURE_WORKSPACE_BYTES);
+                var validation = PostprocessingValidationWork.openGrowingScratch(work)) {
+            PreciseRefinementCapture capture;
+            var lock = dataSet.getReadLock();
+            lock.lock();
+            try {
+                work.visit(GeometryWorkContext.Kind.BIND, 1);
+                if (selection.way().getDataSet() != dataSet
+                        || !source.selectedWayKey().equals(PrimitiveKey.existing(PrimitiveKey.Type.WAY, selection.way().getUniqueId()))
+                        || !source.selectedRange().equals(new OccurrenceRange(selection.startIndex(), selection.endIndex()))
+                        || selection.endIndex() >= selection.way().getNodesCount()
+                        || !selection.segmentNodes().equals(selection.way().getNodes().subList(selection.startIndex(), selection.endIndex() + 1))) {
+                    throw new PreciseRefinementUnavailable(PreciseRefinementRefusal.STALE_ORIGINAL_SOURCE,
+                        "The original selected way or occurrence range changed. Run alignment again.");
+                }
+                long retainedBytes = preciseCaptureBytes(dataSet, work);
+                try (var scratch = work.reserveOn(memory, "precise-refinement-original-recapture-facts", retainedBytes)) {
+                    SelectionIntegrity.requireNoRepeatedNodeOccurrences(selection.way(), selection.startIndex(), selection.endIndex());
+                    original.requireCurrent(dataSet);
+                }
+                var retained = work.reserveOn(memory, "precise-refinement-capture-facts", retainedBytes);
+                var frame = source.metricFrame();
+                var permissions = source.permissions();
+                var points = selection.segmentNodes().stream().map(LiveBPreviewService::geographic).map(frame::toMetric).toList();
+                var decision = MetricCorridorRegion.aroundPolyline(points, permissions.ordinaryRadiusMeters());
+                // The refined worker uses the existing explicit-cleanup-Off path. Freeze the
+                // original settings verbatim for source planning and identify the target mode separately.
+                var policy = new AlignmentConfig(heatmap.withTrackerMode(engine).withAlignmentMode(AlignmentMode.PRECISE_SHAPE),
+                    GeometryCleanupConfig.disabled(), originalConfig.searchHalfWidthMetersOverride());
+                var authority = captureAuthority(dataSet, selection, source.selectedWayKey(), source.selectedRange(),
+                    frame, decision, permissions, policy);
+                authority = retainOriginalProtection(authority, original.snapshot());
+                var id = "precise-refinement-" + java.util.UUID.randomUUID();
+                var specification = preciseSpecification(id, source, authority, engine);
+                var target = NetworkSnapshotCapture.captureBound(dataSet, specification);
+                var partition = SelectedWayIntervalPartitioner.partition(target.snapshot(), specification);
+                if (!partition.fixedIslands().isEmpty()) {
+                    authority = freezeFixedIslands(authority, target.snapshot(), partition, source.selectedWayKey());
+                    specification = preciseSpecification(id, source, authority, engine)
+                        .withReadOnlyPortsFrom(target.snapshot(), partition.provedPorts());
+                    try (var scratch = work.reserveOn(memory, "precise-refinement-fixed-recapture-facts", retainedBytes)) {
+                        target = NetworkSnapshotCapture.captureBound(dataSet, specification);
+                    }
+                    if (!SelectedWayIntervalPartitioner.verifyFrozenParity(partition, target.snapshot())) {
+                        throw new PreciseRefinementUnavailable(PreciseRefinementRefusal.STALE_ORIGINAL_SOURCE,
+                            "The protected Precise interval evidence changed. Run alignment again.");
+                    }
+                }
+                if (partition.slideIntervals().isEmpty()) {
+                    throw new PreciseRefinementUnavailable(PreciseRefinementRefusal.NO_EDITABLE_INTERVAL,
+                        "Protected junctions leave no editable Precise interval in this selection.");
+                }
+                String settings = hash(heatmap.withAlignmentMode(AlignmentMode.PRECISE_SHAPE).toRedactedJson(),
+                    originalConfig.cleanup().toRedactedJson(), permissions.canonicalIdentity());
+                capture = new PreciseRefinementCapture(dataSet, original, target, partition, originalConfig,
+                    sourceIdentity, engine, parentChoice, parentPreview, settings, retainedBytes, work,
+                    lazyParent, parent, ticket);
+                retained.adopt(capture.closure());
+            } finally {
+                lock.unlock();
+            }
+            work.visit(GeometryWorkContext.Kind.BIND, 1);
+            requireReviewCurrent.run();
+            return new Accounted<>(capture, memory);
+        } catch (RuntimeException | Error failure) {
+            memory.close();
+            throw failure;
+        }
+    }
+
+    private static long preciseCaptureBytes(DataSet dataSet, GeometryWorkContext work) {
+        var ways = dataSet.getWays();
+        var relations = dataSet.getRelations();
+        long count = (long) dataSet.getNodes().size() + ways.size() + relations.size();
+        long references = 0;
+        for (var way : ways) {
+            work.visit(GeometryWorkContext.Kind.BIND, 1);
+            references = Math.addExact(references, way.getNodesCount());
+        }
+        for (var relation : relations) {
+            work.visit(GeometryWorkContext.Kind.BIND, 1);
+            references = Math.addExact(references, relation.getMembersCount());
+        }
+        return Math.addExact(1048576L, Math.addExact(Math.multiplyExact(count, 1024L), Math.multiplyExact(references, 128L)));
+    }
+
+    private static NetworkSnapshotCapture.Specification preciseSpecification(String id,
+            NetworkSnapshotCapture.Specification original, CaptureAuthority authority, TrackerMode engine) {
+        var specification = new NetworkSnapshotCapture.Specification(id, original.datasetIdentity(),
+            original.sourceGeneration(), original.selectedWayKey(), original.selectedRange(), original.metricFrame(),
+            authority.collisionEnvelope(), authority.editRegion(), authority.editableWayOccurrences(),
+            authority.editableExistingKeys(), authority.movableNodes(), authority.removableNodes(), authority.protectedNodes(),
+            true, original.permissions()).withDisconnectionSource(original.disconnectionSource());
+        return original.fixedReceiverGeometry() || usesFixedReceiverPolicy(engine, original.permissions())
+            ? specification.withFixedReceiverGeometry() : specification;
+    }
+
+    private static CaptureAuthority retainOriginalProtection(CaptureAuthority authority, NetworkSnapshot original) {
+        var closure = original.closure();
+        var movable = new LinkedHashSet<>(authority.movableNodes());
+        movable.retainAll(closure.movableExistingNodeKeys());
+        var reasons = new LinkedHashMap<>(authority.reasons());
+        var protectedNodes = new LinkedHashSet<>(authority.protectedNodes());
+        for (var key : authority.movableNodes()) {
+            if (!movable.contains(key)) {
+                protectedNodes.add(key);
+                reasons.put(key, NodeAuthorityReason.EXPLICIT_FIXED);
+            }
+        }
+        var editable = new LinkedHashSet<>(authority.editableExistingKeys());
+        editable.retainAll(closure.editableExistingKeys());
+        editable.removeAll(protectedNodes);
+        var occurrences = new LinkedHashMap<>(authority.editableWayOccurrences());
+        occurrences.entrySet().removeIf(entry -> !editable.contains(entry.getKey()));
+        if (occurrences.entrySet().stream().anyMatch(entry -> !closure.editableWayOccurrences()
+                .getOrDefault(entry.getKey(), List.of()).containsAll(entry.getValue()))) {
+            throw new PreciseRefinementUnavailable(PreciseRefinementRefusal.INCOMPATIBLE_SETTINGS,
+                "The frozen junction permissions cannot be reused for this Precise refinement.");
+        }
+        return new CaptureAuthority(occurrences, editable, movable, authority.removableNodes(), protectedNodes, reasons,
+            authority.collisionEnvelope(), authority.editRegion());
+    }
+
     /** Original Legacy edit authority plus a separate captured refinement partition; no engine execution. */
     public record LegacyRootSeed(NetworkSnapshotCapture.Specification specification, NetworkSnapshot network,
             NetworkSnapshotCapture.CapturedSnapshot receipt, SelectedWayIntervalPartitioner.Partition partition, LocalMetricFrame frame,
@@ -1350,6 +1754,7 @@ public final class LiveBPreviewService {
                 authority.editableExistingKeys(),authority.movableNodes(),authority.removableNodes(),authority.protectedNodes(),
                 config.heatmap().alignmentMode()==AlignmentMode.PRECISE_SHAPE,permissions).withFixedReceiverGeometry();
             var receipt=NetworkSnapshotCapture.captureOriginalLegacyBound(dataSet,specification,selection,config);
+            specification=receipt.specification();
             var network=receipt.snapshot();
             var partition=SelectedWayIntervalPartitioner.partition(network,specification);
             var result=new LegacyRootSeed(specification,network,receipt,partition,frame,source,metric,decisionRadiusMeters,sampleStepMeters,
@@ -1406,12 +1811,12 @@ public final class LiveBPreviewService {
                 authority.removableNodes(), authority.protectedNodes(), true, permissions);
         if (usesFixedReceiverPolicy(config.heatmap().trackerMode(), permissions))
             specification = specification.withFixedReceiverGeometry();
-        var originalReceipt=NetworkSnapshotCapture.captureBound(dataSet,specification);
+        var originalReceipt=NetworkSnapshotCapture.captureNativeBound(dataSet, specification, config.heatmap().alignmentMode());
         NetworkSnapshot network = originalReceipt.snapshot();
         NetworkSnapshot initialSource = network;
         specification = specification.withDisconnectionSource(initialSource);
         if(!originalReceipt.specification().equals(specification)) {
-            originalReceipt=NetworkSnapshotCapture.captureBound(dataSet,specification);
+            originalReceipt=NetworkSnapshotCapture.captureNativeBound(dataSet, specification, config.heatmap().alignmentMode());
             network=originalReceipt.snapshot();
         }
         SelectedWayIntervalPartitioner.Partition intervalPartition =
@@ -1420,7 +1825,7 @@ public final class LiveBPreviewService {
             if (config.heatmap().trackerMode() == TrackerMode.LEGACY_THEN_B
                     && !specification.fixedReceiverGeometry()) {
                 specification = specification.withFixedReceiverGeometry();
-                originalReceipt=NetworkSnapshotCapture.captureBound(dataSet,specification);
+                originalReceipt=NetworkSnapshotCapture.captureNativeBound(dataSet, specification, config.heatmap().alignmentMode());
                 network = originalReceipt.snapshot();
                 intervalPartition = SelectedWayIntervalPartitioner.partition(network, specification);
             }
@@ -1435,7 +1840,7 @@ public final class LiveBPreviewService {
             if (config.heatmap().trackerMode() == TrackerMode.PROBABILISTIC
                     || config.heatmap().trackerMode() == TrackerMode.LEGACY_THEN_B)
                 specification = specification.withFixedReceiverGeometry();
-            originalReceipt=NetworkSnapshotCapture.captureBound(dataSet,specification);
+            originalReceipt=NetworkSnapshotCapture.captureNativeBound(dataSet, specification, config.heatmap().alignmentMode());
             network = originalReceipt.snapshot();
             if (!SelectedWayIntervalPartitioner.verifyFrozenParity(intervalPartition, network)) {
                 throw new ManualJunctionCaptureException(
@@ -1465,7 +1870,7 @@ public final class LiveBPreviewService {
                     true, permissions).withDisconnectionSource(initialSource);
             if (usesFixedReceiverPolicy(config.heatmap().trackerMode(), permissions))
                 specification = specification.withFixedReceiverGeometry();
-            originalReceipt=NetworkSnapshotCapture.captureBound(dataSet,specification);
+            originalReceipt=NetworkSnapshotCapture.captureNativeBound(dataSet, specification, config.heatmap().alignmentMode());
             network = originalReceipt.snapshot();
             requireSameJunctionSource(originalNetwork, network, specification.selectedWayKey(),
                     junction);

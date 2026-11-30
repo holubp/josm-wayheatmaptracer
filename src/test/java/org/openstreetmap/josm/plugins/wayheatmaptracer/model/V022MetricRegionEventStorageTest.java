@@ -14,6 +14,33 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.Cancellat
 /** Event materialization must depend on actual events without changing segment authority. */
 class V022MetricRegionEventStorageTest {
     @Test
+    void ownedGroupedBoundsReduceRepeatedMembershipWorkWithoutChangingSegmentAuthority() {
+        var polygons = new ArrayList<List<MetricPoint>>();
+        for (int i = 0; i < 128; i++) {
+            polygons.add(MetricRegion.rectangle(4 * i, -1, 4 * i + 2, 1).polygons().get(0));
+        }
+        var region = new MetricRegion(polygons);
+        var ledger = AttemptMemoryLedger.production();
+        try (var owner = ledger.rootOwner()) {
+            var linear = region.prepareYMembership(CancellationProbe.NONE, ignored -> { }, owner);
+            var grouped = region.prepareGroupedYMembership(CancellationProbe.NONE, ignored -> { }, owner);
+            AtomicLong linearVisits = new AtomicLong();
+            AtomicLong groupedVisits = new AtomicLong();
+            var start = new MetricPoint(509, 0);
+            for (var end : List.of(new MetricPoint(509.5, 0), new MetricPoint(506, 0),
+                    new MetricPoint(501, 0), new MetricPoint(509.5, 1))) {
+                assertEquals(region.containsSegmentWithBoundedEvents(start, end, CancellationProbe.NONE,
+                        linearVisits::addAndGet, owner, linear),
+                    region.containsSegmentWithBoundedEvents(start, end, CancellationProbe.NONE,
+                        groupedVisits::addAndGet, owner, grouped));
+            }
+            assertTrue(groupedVisits.get() < linearVisits.get());
+            assertTrue(ledger.currentBytes() >= region.groupedYMembershipBytes());
+        }
+        assertEquals(0, ledger.currentBytes());
+    }
+
+    @Test
     void twoActualEventsFitWorkBudgetDespiteRemotePolygonInventory() {
         var region = remotePolygons();
         var ledger = AttemptMemoryLedger.production();

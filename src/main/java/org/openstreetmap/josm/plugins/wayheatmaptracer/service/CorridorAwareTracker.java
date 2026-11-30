@@ -478,23 +478,62 @@ public final class CorridorAwareTracker {
             validatePhysicalProfileSequence(level.profiles());
         }
         validateAlignedPhysicalSequences(profileSet);
-        if(memoryOwner!=null) {
-            long rows=0,samples=0;
-            for(var level:profileSet.levels())for(var profile:level.profiles()){rows++;samples=Math.addExact(samples,profile.intensitySamples().size());}
-            // Extracted bands, scale association tables, native/B3/B5 statistics and temporary lists.
-            reserveMemory(Math.addExact(65536L,Math.addExact(Math.multiplyExact(samples,2048L),Math.multiplyExact(rows,8192L))));
+        var extracted = extractForTracking(profileSet, sourcePixelSizePx);
+        return trackExtracted(extracted.fine(), sourcePixelSizePx, junctionContext, detectorMode, cleanupConfig,
+            groundMetersPerRasterPixel, extracted.association().evidence(), extracted.association().profiles(),
+            extracted.extractionNanos(), extracted.associationNanos(), budgets);
+    }
+
+    private record ExtractedTracks(List<CorridorProfile> fine, ScaleAssociation association,
+            long extractionNanos, long associationNanos) { }
+
+    private ExtractedTracks extractForTracking(MultiScaleProfileSet profileSet, double sourcePixelSizePx) {
+        var scratch = memoryOwner == null ? null : memoryOwner.child("a-corridor-extraction");
+        try {
+            if (scratch != null) {
+                long rows = 0, samples = 0;
+                for (var level : profileSet.levels()) for (var profile : level.profiles()) {
+                    rows++;
+                    samples = Math.addExact(samples, profile.intensitySamples().size());
+                }
+                // Keep the existing peak preflight while the extractor and scale association allocate.
+                scratch.reserve(Math.addExact(65536L,
+                    Math.addExact(Math.multiplyExact(samples, 2048L), Math.multiplyExact(rows, 8192L))));
+            }
+            long extractionStart = System.nanoTime();
+            List<List<CorridorProfile>> levels = profileSet.levels().stream()
+                .map(level -> extractor.extract(level.profiles(), sourcePixelSizePx)).toList();
+            long extractionNanos = System.nanoTime() - extractionStart;
+            long associationStart = System.nanoTime();
+            var association = associateScales(profileSet, levels, sourcePixelSizePx);
+            long associationNanos = System.nanoTime() - associationStart;
+            var retained = new ExtractedTracks(levels.get(0), association, extractionNanos, associationNanos);
+            if (scratch != null) {
+                scratch.replaceWithRetainedGroup(memoryOwner, retained, retainedExtractionBytes(levels, association));
+            }
+            return retained;
+        } finally {
+            if (scratch != null && !scratch.isClosed()) scratch.close();
         }
-        long extractionStart = System.nanoTime();
-        List<List<CorridorProfile>> extractedLevels = profileSet.levels().stream()
-            .map(level -> extractor.extract(level.profiles(), sourcePixelSizePx)).toList();
-        long extractionNanos = System.nanoTime() - extractionStart;
-        List<CorridorProfile> fine = extractedLevels.get(0);
-        long associationStart = System.nanoTime();
-        ScaleAssociation association = associateScales(profileSet, extractedLevels, sourcePixelSizePx);
-        long associationNanos = System.nanoTime() - associationStart;
-        return trackExtracted(fine, sourcePixelSizePx, junctionContext, detectorMode, cleanupConfig,
-            groundMetersPerRasterPixel, association.evidence(), association.profiles(),
-            extractionNanos, associationNanos, budgets);
+    }
+
+    private static long retainedExtractionBytes(List<List<CorridorProfile>> levels, ScaleAssociation association) {
+        // Borrowed cross-section data remains charged to the sampler. Charge each band and
+        // its nested list values, all row/list/observation wrappers, and the scale map.
+        long bytes = 65536L;
+        for (var level : levels) for (var row : level) {
+            bytes = Math.addExact(bytes, 512L);
+            for (var band : row.bands()) {
+                bytes = Math.addExact(bytes, 512L + 4L * band.id().length()
+                    + 64L * band.nestedCentersPx().size());
+                for (String child : band.childIds()) bytes = Math.addExact(bytes, 64L + 4L * child.length());
+            }
+        }
+        for (var entry : association.evidence().entrySet()) {
+            bytes = Math.addExact(bytes, 512L + 4L * entry.getKey().length()
+                + 64L * entry.getValue().participatingLevels().size());
+        }
+        return bytes;
     }
 
     private void validatePhysicalProfileSequence(
@@ -595,6 +634,7 @@ public final class CorridorAwareTracker {
                     effectiveScaleEvidence,tube,cleanupConfig);
             }else{
                 optimizer.startTrackPreparation();
+                var domainOwner = memoryOwner == null ? null : memoryOwner.child("a-track-domain");
                 try{
                 if(!cleanupConfig.isDisabled())throw new IllegalArgumentException("Prepared correspondence requires cleanup Off");
                 var limits=budgets==null?TraceBudgets.defaults():budgets;
@@ -603,7 +643,7 @@ public final class CorridorAwareTracker {
                 var remaining=new TraceBudgets(limits.maximumStatesPerProfile(),limits.maximumPairVisits()-correspondencePairWork,
                     limits.maximumTransitions()-correspondenceTransitions,limits.maximumRawAlternatives(),limits.maximumDistinctAlternatives());
                 var original=optimizer.prepareOriginalDomain(track,corridorProfiles,sourcePixelSizePx,
-                    junctionContext,effectiveScaleEvidence,tube,remaining,correspondenceContext);
+                    junctionContext,effectiveScaleEvidence,tube,remaining,correspondenceContext,domainOwner);
                 var currentLimits=original.budgets();
                 var admission=preparedCorrespondence.prepare(original);
                 preparations.put(track.id(),admission);
@@ -616,11 +656,12 @@ public final class CorridorAwareTracker {
                         currentLimits.maximumTransitions(),currentLimits.maximumRawAlternatives(),currentLimits.maximumDistinctAlternatives());
                     original=CorridorCenterlineOptimizer.withBudgets(original,solveLimits);
                     if(observedShoulderPolicy){
-                        original=optimizer.prepareObservedShoulderDomain(original,tracksById,java.util.Optional.ofNullable(bundlesById.get(track.id())));
+                        original=optimizer.prepareObservedShoulderDomain(original,tracksById,
+                            java.util.Optional.ofNullable(bundlesById.get(track.id())),domainOwner);
                         correspondencePairWork=Math.addExact(correspondencePairWork,original.observedPlan().orElseThrow().work().admissionUnits());
                     }
                     if(gapAdmissionPolicy && correspondenceContext!=null){
-                        original=optimizer.prepareGapDomain(original,gapRadiusMeters);
+                        original=optimizer.prepareGapDomain(original,gapRadiusMeters,domainOwner);
                         correspondencePairWork=Math.addExact(correspondencePairWork,original.gapPlan().orElseThrow().work().admissionUnits());
                     }
                     if(requestedOriginalCostPolicy!=CorridorCenterlineOptimizer.OriginalCostPolicy.HISTORICAL)
@@ -656,8 +697,18 @@ public final class CorridorAwareTracker {
                     var admittedPreparation=preparations.get(track.id());
                     if(observedShoulderPolicy && admittedPreparation!=null && admittedPreparation.admitted())
                         optimizer.observedCorrespondencePriority();
-                    preparationWork.put(track.id(),new TrackPreparationWork(optimizer.preparedWork(),
-                        java.util.Optional.ofNullable(preparations.get(track.id())),optimizer.hardGeometryWork(),optimizer.preparedAdjacentObjectiveEntries(),java.util.Optional.ofNullable(gapDisposition)));
+                    var work = optimizer.preparedWork();
+                    var receipt = new TrackPreparationWork(work, java.util.Optional.ofNullable(admittedPreparation),
+                        optimizer.hardGeometryWork(), optimizer.preparedAdjacentObjectiveEntries(),
+                        java.util.Optional.ofNullable(gapDisposition));
+                    // A bridge certificate borrows the original rows and retains its edges.
+                    // For the original solver, only the measured diagnostic rows escape.
+                    if (domainOwner != null && (admittedPreparation == null || admittedPreparation.domain() == null)) {
+                        long diagnosticBytes = trackDomainDiagnosticBytes(work);
+                        if (diagnosticBytes == 0) domainOwner.close();
+                        else domainOwner.replaceWithRetainedGroup(memoryOwner, receipt, diagnosticBytes);
+                    }
+                    preparationWork.put(track.id(), receipt);
                 }
             }
             if (optimized.offsetsPx().isEmpty()) {
@@ -766,6 +817,19 @@ public final class CorridorAwareTracker {
                 "corridor optimizer bound overflowed", trackCount, CorridorResourceLimitException.Stage.TRACKER_ADMISSION,
                 CorridorResourceLimitException.Reason.ARITHMETIC_OVERFLOW, java.util.Map.of());
         }
+    }
+
+    private static long trackDomainDiagnosticBytes(CorridorCenterlineOptimizer.PreparedWork work) {
+        long bytes = 0L;
+        if (work.gapWork().isPresent()) {
+            for (var row : work.gapWork().orElseThrow().rows())
+                bytes = Math.addExact(bytes, 256L + 64L * row.addedOffsets().size());
+        }
+        if (work.observedWork().isPresent()) {
+            for (var row : work.observedWork().orElseThrow().rows())
+                bytes = Math.addExact(bytes, 256L + 64L * row.removedOffsets().size());
+        }
+        return bytes;
     }
 
     private Map<String, BandScaleEvidence> parentScaleEvidence(

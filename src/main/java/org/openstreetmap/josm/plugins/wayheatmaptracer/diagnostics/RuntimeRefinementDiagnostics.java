@@ -102,6 +102,8 @@ public final class RuntimeRefinementDiagnostics {
         Objects.requireNonNull(authority);Objects.requireNonNull(availability);
         if(!Set.of("preview-open","review-confirmed","review-confirmation-failed","cancelled","applied","apply-failed").contains(state))throw new IllegalArgumentException("Fixed review state required");
         if(latest.isPresent()!=operationResult.isPresent())throw new IllegalArgumentException("Attempt publication selection is unavailable");
+        boolean mixed = history.stream().anyMatch(stage -> stage.targetAuthority().isPresent())
+            || latest.flatMap(diagnostic -> diagnostic.binding().invocation()).isPresent();
         var artifacts=new LinkedHashMap<String,Format15Artifact>();
         var geometry=new LinkedHashMap<RefinementLineageCodec.CandidateKey,Format15Artifact>();
         var original=Format15Artifact.text("original-osm-geographic.csv",originalGeometry(authority));artifacts.put(original.name(),original);
@@ -123,7 +125,7 @@ public final class RuntimeRefinementDiagnostics {
                         +"\nfindings="+(review.quality()==null?"unavailable":review.quality().findings())+"\n");
                     artifacts.put(quality.name(),quality);
                     if(review.smoothingReceipt().isPresent()) {
-                        var metadata=Format15Artifact.text("smoothing/stage-"+s+"-choice-"+c+".json",smoothingJson(stage,candidate.id(),artifact,review.smoothingReceipt().orElseThrow(),review));artifacts.put(metadata.name(),metadata);
+                        var metadata=Format15Artifact.text("smoothing/stage-"+s+"-choice-"+c+".json",smoothingJson(stage,candidate.id(),artifact,review.smoothingReceipt().orElseThrow(),review,mixed));artifacts.put(metadata.name(),metadata);
                     }
                 }
                 if(candidate.payload().rootNoChangeReview().isPresent()) {
@@ -142,7 +144,8 @@ public final class RuntimeRefinementDiagnostics {
             if(review.isPresent()&&review.get().smoothingTicket().isPresent()) {
                 var receipt=review.get().smoothingReceipt().orElseThrow();var actual=artifacts.get("smoothing/stage-"+s+"-choice-"+c+".json");
                 smoothingPublications.put(new RefinementLineageCodec.CandidateKey(stage.id(),candidate.id()),new RefinementLineageCodec.SmoothingPublication(
-                    review.get().smoothingTicket().orElseThrow(),new RefinementLineageCodec.GeometryRef(actual.name(),actual.sha256()),review.get().smoothingParentReferenceIdentity().orElseThrow()));
+                    review.get().smoothingTicket().orElseThrow(),new RefinementLineageCodec.GeometryRef(actual.name(),actual.sha256()),review.get().smoothingParentReferenceIdentity().orElseThrow(),
+                    mixed ? review.get().smoothingInvocationOwner() : Optional.empty()));
             }
         }
         var currentKey=new RefinementLineageCodec.CandidateKey(current.id(),current.selected());
@@ -160,7 +163,9 @@ public final class RuntimeRefinementDiagnostics {
         var currentGeometry=geometry.get(currentKey);
         var quality=candidateQuality(history,currentKey,geometry,reviewed,applied,artifacts.get("applied-geographic.csv"));
         artifacts.put(quality.name(),quality);
-        String status="{\"state\":"+quote(state)+",\"mode\":"+quote(authority.request().geometryMode().name())
+        var currentAuthority = current.targetAuthority().map(RefinementOperationBinding.StageAuthority::edit).orElse(authority);
+        String status="{\"state\":"+quote(state)+",\"mode\":"+quote(currentAuthority.request().geometryMode().name())
+            +",\"rootMode\":"+quote(authority.request().geometryMode().name())
             +",\"rootEngine\":"+quote(originalRoot.engine().name())+",\"rootKind\":"+quote(originalRoot.kind().name())
             +",\"initialRootChoice\":"+quote(initialChoice)+",\"initialRootChoiceScope\":\"initial-admitted-root\""
             +",\"initialLegacyChoice\":"+(nativeRoot?"null":quote(initialChoice))+",\"currentStage\":"+quote(current.id().value().toString())
@@ -176,8 +181,19 @@ public final class RuntimeRefinementDiagnostics {
         String source=sha256(authority.sourceIdentity());var settings=frozenSettings(authority);String parameters=settings.sha256();artifacts.put(settings.name(),settings);
         var base=new Format15Bundle("runtime-stepwise-refinement-v1",source,parameters,artifacts);
         var publication=latest.map(d->new RefinementLineageCodec.LatestPublication(d,operationResult.orElseThrow()));
+        Optional<RefinementLineageCodec.MixedHistory> mixedHistory = Optional.empty();
+        if (mixed) {
+            var effectiveAuthorities = new LinkedHashMap<StageId,AuthorityIdentity>();
+            var invocations = new LinkedHashMap<StageId,Invocation>();
+            for (var stage : history) {
+                var stageAuthority = stage.targetAuthority().map(RefinementOperationBinding.StageAuthority::edit).orElse(authority);
+                effectiveAuthorities.put(stage.id(),AuthorityIdentity.of(stageAuthority));
+                stage.invocation().ifPresent(invocation -> invocations.put(stage.id(),invocation));
+            }
+            mixedHistory = Optional.of(new RefinementLineageCodec.MixedHistory(AuthorityIdentity.of(authority),effectiveAuthorities,invocations));
+        }
         var document=RefinementLineageCodec.capture(base.buildIdentity(),source,parameters,authority.request().geometryMode(),session,
-            authority.network().canonicalHash(),original,history,current.id(),latest.flatMap(RefinementAttemptDiagnostics::pipeline),geometry,publication,smoothingPublications);
+            authority.network().canonicalHash(),original,history,current.id(),latest.flatMap(RefinementAttemptDiagnostics::pipeline),geometry,publication,smoothingPublications,mixedHistory);
         return RefinementLineageCodec.attach(base,document);
     }
     /** Opaque binding only: optional artifact privacy validation must never gate native refinement. */
@@ -187,7 +203,7 @@ public final class RuntimeRefinementDiagnostics {
         String json=frozenSettingsJson(authority);String lower=json.toLowerCase(java.util.Locale.ROOT);
         if(java.util.regex.Pattern.compile("(?:^|[^a-z0-9_])(?:signature|policy|key-pair-id|x-amz-credential)=").matcher(lower).find())
             throw new IllegalArgumentException("Signed configuration text is not exportable");
-        return Format15Artifact.text("frozen-root-settings.json",json);
+        return Format15Artifact.text(RefinementLineageCodec.FROZEN_ROOT_SETTINGS_ARTIFACT,json);
     }
     private static String frozenSettingsJson(RefinementRootAuthority authority) {
         var config=authority.effectiveConfig();
@@ -238,9 +254,11 @@ public final class RuntimeRefinementDiagnostics {
     private static String selectionFields(Stage stage,CandidateId choice,Format15Artifact geometry) {
         return "\"stage\":"+quote(stage.id().value().toString())+",\"choice\":"+quote(choice.value())+",\"geometryArtifact\":"+quote(geometry.name())+",\"geometrySha256\":"+quote(geometry.sha256());
     }
-    private static String smoothingJson(Stage stage,CandidateId choice,Format15Artifact geometry,RefinementSmoothingAdapter.Receipt receipt,RefinementPayload.NativeReview review) {
+    private static String smoothingJson(Stage stage,CandidateId choice,Format15Artifact geometry,RefinementSmoothingAdapter.Receipt receipt,RefinementPayload.NativeReview review,boolean mixed) {
         var protocol=review.retainedSources().values().stream().filter(source->source.inputByteHash().equals(receipt.inputHash())).map(RetainedSmoothingSource::inputHashProtocol).findFirst();
-        return "{\"schema\":1,"+selectionFields(stage,choice,geometry)+",\"operationTicket\":"+review.smoothingTicket().map(RefinementLineageCodec::operationTicketJson).orElse("null")
+        var invocationOwner = mixed ? review.smoothingInvocationOwner().map(owner ->
+            ",\"invocationOwner\":" + RefinementLineageCodec.invocationOwnerJson(owner)).orElse("") : "";
+        return "{\"schema\":1,"+selectionFields(stage,choice,geometry)+invocationOwner+",\"operationTicket\":"+review.smoothingTicket().map(RefinementLineageCodec::operationTicketJson).orElse("null")
             +",\"parentReferenceIdentity\":"+review.smoothingParentReferenceIdentity().map(RuntimeRefinementDiagnostics::quote).orElse("null")+","+smoothingReceiptFields(receipt,protocol)+"}\n";
     }
     public static Format15Artifact smoothingAttemptArtifact(RefinementAttemptDiagnostics diagnostic,RefinementSmoothingAdapter.Receipt receipt,Optional<String> inputProtocol) {

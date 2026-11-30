@@ -13,8 +13,33 @@ import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.openstreetmap.josm.data.coor.EastNorth;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.CorridorCoverage;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.AttemptMemoryLedger;
 
 class CorridorTrackerTest {
+    @Test
+    void longParallelTracksFitLimitedRemainingMemory() {
+        List<CorridorProfile> profiles = new ArrayList<>();
+        for (int index = 0; index < 940; index++) {
+            profiles.add(profile(index, List.of(band("left", -5.0), band("right", 5.0)), 2.5));
+        }
+        var ledger = new AttemptMemoryLedger(8L * 1024 * 1024);
+        try (var owner = ledger.rootOwner()) {
+            var tracker = new CorridorTracker();
+            tracker.withMemoryOwner(owner);
+            var tracks = tracker.track(profiles, 1.0);
+            assertEquals(2, tracks.size());
+            for (var track : tracks) {
+                assertEquals(profiles.size(), track.points().size());
+                var startingBand = track.points().get(0).band();
+                for (var point : track.points().values()) {
+                    assertEquals(startingBand, point.band());
+                    assertFalse(point.bridged());
+                }
+            }
+        }
+        assertEquals(0, ledger.currentBytes());
+    }
+
     @Test
     void canonicalBridgeBoundaryIsIndependentOfTrackingDirection() {
         List<CorridorProfile> profiles = new ArrayList<>();

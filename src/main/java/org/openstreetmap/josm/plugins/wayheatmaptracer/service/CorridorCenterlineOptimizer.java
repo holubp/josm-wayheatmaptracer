@@ -230,17 +230,27 @@ public final class CorridorCenterlineOptimizer {
     public OriginalDomain prepareOriginalDomain(CorridorTrack track,List<CorridorProfile> profiles,
         double sourcePixel,JunctionContext junctions,Map<String,BandScaleEvidence> scales,LongitudinalCorridorTube tube,
         org.openstreetmap.josm.plugins.wayheatmaptracer.model.TraceBudgets budgets,CorridorWorkingSchedule.BoundContext context){
+        return prepareOriginalDomain(track, profiles, sourcePixel, junctions, scales, tube, budgets, context, memoryOwner);
+    }
+
+    OriginalDomain prepareOriginalDomain(CorridorTrack track,List<CorridorProfile> profiles,
+        double sourcePixel,JunctionContext junctions,Map<String,BandScaleEvidence> scales,LongitudinalCorridorTube tube,
+        org.openstreetmap.josm.plugins.wayheatmaptracer.model.TraceBudgets budgets,CorridorWorkingSchedule.BoundContext context,
+        org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.AttemptMemoryLedger.Owner domainOwner){
         preparedCounters.reset();preparedCounters.outcome="ORIGINAL_PREPARING";
         hardGeometryWork=new HardGeometryWork(HardGeometryOutcome.DISABLED,0,0,0,0,0,0,0,0);
         try{
         sourcePixel=validSourcePixel(sourcePixel);
         if(profiles.isEmpty()||profiles.size()!=tube.slices().size())throw new IllegalArgumentException("Original tube alignment differs");
-        if(memoryOwner!=null) {
+        if(domainOwner!=null) {
             long samples=profiles.stream().mapToLong(p->p.source().intensitySamples().size()).sum(),n=profiles.size(),k=parameters.maxOffsetStates();
-            // Full original state generation plus K² bridge choices with up to N consumed offsets,
-            // profile/approach copies and transient allowed-offset sets. Reserved before any copy.
-            reserveMemory(Math.addExact(65536L,Math.addExact(Math.multiplyExact(samples,256L),
-                Math.multiplyExact(n,Math.addExact(4096L,Math.multiplyExact(Math.multiplyExact(k,k),256L))))));
+            // Every original row can retain K states. One bridge per track can retain K²
+            // choices, each bounded by the schedule's collar span even on very long ways.
+            long originalRows = Math.multiplyExact(n, Math.addExact(4096L, Math.multiplyExact(k, 256L)));
+            long bridgeChoices = Math.multiplyExact(Math.multiplyExact(k, k),
+                256L * (CorridorWorkingSchedule.MAX_BRIDGE_ROWS_WITH_COLLARS + 2));
+            domainOwner.reserve(Math.addExact(65536L, Math.addExact(Math.multiplyExact(samples, 256L),
+                Math.addExact(originalRows, bridgeChoices))));
         }
         profiles=copyProfiles(profiles);preparedCounters.copied=profiles.size();scales=Map.copyOf(scales);
         if(context!=null)for(var p:profiles)context.requireProfileFrame(p.source().samplingAnchor());
@@ -260,12 +270,18 @@ public final class CorridorCenterlineOptimizer {
     /** R5 only, after historical correspondence refusal: retains measured existing states. */
     public OriginalDomain prepareObservedShoulderDomain(OriginalDomain d,Map<String,CorridorTrack> tracksById,
             java.util.Optional<SparseCorridorBundle> bundle){
+        return prepareObservedShoulderDomain(d, tracksById, bundle, memoryOwner);
+    }
+
+    OriginalDomain prepareObservedShoulderDomain(OriginalDomain d, Map<String,CorridorTrack> tracksById,
+            java.util.Optional<SparseCorridorBundle> bundle,
+            org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.AttemptMemoryLedger.Owner domainOwner) {
         if(d.costPolicy!=OriginalCostPolicy.HISTORICAL || d.observedPlan!=null || d.gapPlan!=null)throw new IllegalArgumentException("Observed restriction already prepared or out of order");
         if(d.context()!=null && (hardGeometryTransform==null || !hardGeometryTransform.equals(d.context().frame())))
             throw new IllegalArgumentException("Observed source/optimizer frame binding differs");
         try{
         var plan=CorridorObservedShoulderDomain.restrict(d,tracksById,bundle,hardGeometryCancellation,
-            work->preparedCounters.observed=java.util.Optional.of(work),memoryOwner);
+            work->preparedCounters.observed=java.util.Optional.of(work),domainOwner);
         var b=d.budgets(); long spent=plan.work().admissionUnits();
         // Restriction may finish exactly at the cap, but no zero solver budget can be admitted.
         // Its completed PREPARED receipt remains factual; this optimizer boundary is RESOURCE_LIMIT.
@@ -287,12 +303,17 @@ public final class CorridorCenterlineOptimizer {
 
     /** R4/R5: reserves and certifies extra geometric choices, debiting source checks once. */
     public OriginalDomain prepareGapDomain(OriginalDomain d,double ordinaryRadiusMeters){
+        return prepareGapDomain(d, ordinaryRadiusMeters, memoryOwner);
+    }
+
+    OriginalDomain prepareGapDomain(OriginalDomain d, double ordinaryRadiusMeters,
+            org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.AttemptMemoryLedger.Owner domainOwner) {
         if(d.gapPlan().isPresent())throw new IllegalArgumentException("Gap domain already prepared");
         if(hardGeometryTransform==null||d.context()==null||!hardGeometryTransform.equals(d.context().frame()))
             throw new IllegalArgumentException("Gap source/optimizer frame binding differs");
         try{
             var plan=CorridorGapDomain.prepare(d,ordinaryRadiusMeters,hardGeometryCancellation,
-                work->preparedCounters.gap=java.util.Optional.of(work),memoryOwner);
+                work->preparedCounters.gap=java.util.Optional.of(work),domainOwner);
             var b=d.budgets();long spent=plan.work().admissionUnits();
             var remaining=new org.openstreetmap.josm.plugins.wayheatmaptracer.model.TraceBudgets(b.maximumStatesPerProfile(),
                 b.maximumPairVisits()-spent,b.maximumTransitions(),b.maximumRawAlternatives(),b.maximumDistinctAlternatives());
@@ -307,6 +328,7 @@ public final class CorridorCenterlineOptimizer {
 
     /** Identity schedule: uses the already prepared original models/states, with unchanged disabled-cleanup arithmetic. */
     public OptimizationResult optimizeOriginalDomain(OriginalDomain d){
+        var solveScratch = memoryOwner == null ? null : memoryOwner.child("a-original-dp");
         beginInference(d);
         try{
         d.gapPlan().ifPresent(plan->plan.requireBinding(d));
@@ -316,21 +338,30 @@ public final class CorridorCenterlineOptimizer {
         if(d.observedPlan!=null && d.context()!=null
                 &&(hardGeometryTransform==null||!hardGeometryTransform.equals(d.context.frame())))
             throw new IllegalArgumentException("Observed inference frame differs from native authority");
-        long pairs=0,transitions=0;
+        long pairs=0,transitions=0,largestFront=0;
         for(int i=0;i<d.states().size();i++){
             int count=d.states().get(i).size();
             if(count==0||count>d.budgets().maximumStatesPerProfile())throw new CorridorResourceLimitException("Original state cap", CorridorResourceLimitException.Stage.ORIGINAL_ADMISSION, CorridorResourceLimitException.Reason.STATE_CAP, java.util.Map.of(CorridorResourceLimitException.Metric.OBSERVED_STATES,(long)count, CorridorResourceLimitException.Metric.LIMIT_STATES,(long)d.budgets().maximumStatesPerProfile()));
-            if(i>0)pairs=Math.addExact(pairs,Math.multiplyExact((long)count,d.states().get(i-1).size()));
+            if(i>0) {
+                long front = Math.multiplyExact((long)count, d.states().get(i-1).size());
+                pairs = Math.addExact(pairs, front);
+                largestFront = Math.max(largestFront, front);
+            }
             if(i>1)transitions=Math.addExact(transitions,Math.multiplyExact((long)count,Math.multiplyExact((long)d.states().get(i-1).size(),d.states().get(i-2).size())));
         }
         if(d.states().size()>1)transitions=Math.addExact(transitions,Math.multiplyExact((long)d.states().get(0).size(),d.states().get(1).size()));
         if(pairs>d.budgets().maximumPairVisits()||transitions>d.budgets().maximumTransitions())throw new CorridorResourceLimitException("Original declared solver work cap", CorridorResourceLimitException.Stage.ORIGINAL_ADMISSION, CorridorResourceLimitException.Reason.DECLARED_WORK_CAP, java.util.Map.of(CorridorResourceLimitException.Metric.DECLARED_PAIRS,pairs, CorridorResourceLimitException.Metric.LIMIT_PAIRS,d.budgets().maximumPairVisits(), CorridorResourceLimitException.Metric.DECLARED_TRANSITIONS,transitions, CorridorResourceLimitException.Metric.LIMIT_TRANSITIONS,d.budgets().maximumTransitions()));
-        if(memoryOwner!=null) {
+        if(solveScratch!=null) {
             long points=d.states().stream().mapToLong(List::size).sum();
-            // Metric points/edges, offset/unary/adjacent tables, exact pair fronts and their full
-            // predecessor graph, output costs and diagnostic copies. PairState replacement garbage
-            // is unreachable; the retained predecessor graph has at most one node per row/pair.
-            reserveMemory(Math.addExact(65536L,Math.addExact(Math.multiplyExact(Math.addExact(points,pairs),512L),Math.multiplyExact(d.states().size(),8192L))));
+            // Each historical pair retains at most one predecessor node, one metric edge and
+            // their references. Only the current/previous fronts and first/current adjacent
+            // objective tables coexist. Keep point and row wrappers and output scratch separate.
+            long historical = Math.multiplyExact(pairs, 192L);
+            long fronts = Math.multiplyExact(largestFront, 128L);
+            long pointTables = Math.multiplyExact(points, 256L);
+            long rows = Math.multiplyExact(d.states().size(), 8192L);
+            solveScratch.reserve(Math.addExact(65536L,
+                Math.addExact(Math.addExact(historical, fronts), Math.addExact(pointTables, rows))));
         }
         var cleanup=GeometryCleanupConfig.disabled();
         var ripple=new UnsupportedRippleEvaluator().evaluate(d.track(),d.tube(),d.sourcePixel(),cleanup.rippleScaleMeters(),false);
@@ -338,10 +369,17 @@ public final class CorridorCenterlineOptimizer {
         preparedCounters.solves++;
         var solution=solveExactOriginal(d,ripple,gates);
         var result=finishOptimization(d.track(),d.profiles,d.sourcePixel(),d.junctions(),d.scales(),d.tube(),cleanup,d.approaches(),ripple,gates,0,solution,d.costPolicy);
+        if (solveScratch != null) {
+            // The finished result retains output offsets, geometry, per-row cost evidence and
+            // endpoint metadata. The lattice/fronts are private to solveExactOriginal.
+            solveScratch.replaceWithRetainedGroup(memoryOwner, result,
+                Math.addExact(65536L, Math.multiplyExact(d.states().size(), 2048L)));
+        }
         preparedCounters.retained=result.profileCostEvaluations();preparedCounters.outcome=result.disposition().name();return result;
         }catch(java.util.concurrent.CancellationException cancelled){preparedCounters.retained=hardGeometryWork.profileCostEvaluations();preparedCounters.outcome="CANCELLED";throw cancelled;}
         catch(CorridorResourceLimitException limited){preparedCounters.outcome="RESOURCE_LIMIT";throw limited;}
         catch(ArithmeticException overflow){preparedCounters.outcome="RESOURCE_LIMIT";throw new CorridorResourceLimitException("Prepared table/work estimate overflow", CorridorResourceLimitException.Stage.PREPARED_ESTIMATE, CorridorResourceLimitException.Reason.ARITHMETIC_OVERFLOW, java.util.Map.of());}
+        finally { if (solveScratch != null && !solveScratch.isClosed()) solveScratch.close(); }
     }
 
     static OriginalDomain withBudgets(OriginalDomain d,org.openstreetmap.josm.plugins.wayheatmaptracer.model.TraceBudgets budgets){

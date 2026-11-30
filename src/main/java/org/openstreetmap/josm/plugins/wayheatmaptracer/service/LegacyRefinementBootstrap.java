@@ -331,14 +331,60 @@ public final class LegacyRefinementBootstrap {
         } catch (RuntimeException | Error failure) { preparation.close(); throw failure; }
     }
 
+    /** Original facts and the separate target closure are pinned together on the explicit click. */
+    public record PrecisePreparation(Seed original, Accounted<LiveBPreviewService.PreciseRefinementCapture> target)
+            implements AutoCloseable {
+        @Override public void close() {
+            target.owner().close();
+            original.close();
+        }
+    }
+
+    public PrecisePreparation captureForPrecise(LegacyReviewOwner review, TileFetchCoordinator coordinator,
+            TrackerMode engine, GeometryWorkContext work) {
+        var candidate = review.selectedCandidate();
+        var revision = review.selectionRevision();
+        var preview = List.copyOf(review.selectedFinalGeometry());
+        var seed = capture(review, coordinator, work);
+        try {
+            if (!seed.selectedChoice().equals(review.choiceId(candidate))) {
+                throw new LiveBPreviewService.PreciseRefinementUnavailable(
+                    LiveBPreviewService.PreciseRefinementRefusal.STALE_ORIGINAL_SOURCE,
+                    "The selected Move preview changed during preparation. Select it again to retry.");
+            }
+            return new PrecisePreparation(seed, new LiveBPreviewService().capturePreciseRefinement(
+                review, seed.facts().receipt(), engine, candidate, revision, preview, work));
+        } catch (RuntimeException | Error failure) {
+            seed.close();
+            throw failure;
+        }
+    }
+
+    /** Rechecks the click-owned root choice after lazy Legacy pixel conversion. */
+    public Root complete(PrecisePreparation preparation, TileFetchCoordinator coordinator, GeometryWorkContext work) {
+        var seed = preparation.original();
+        var target = preparation.target().value();
+        runOnEdt(() -> target.requireLazyCurrent(seed.review(), seed.facts().receipt(), work));
+        return complete(seed, coordinator, work, root -> runOnEdt(() -> {
+            target.requireLazyCurrent(seed.review(), root.receipt(), work);
+            target.translateLazyParent(root);
+        }));
+    }
+
     /** Complete factual conversion under the exact same operation allowance and source authority. */
     public Root complete(Seed seed, TileFetchCoordinator coordinator, GeometryWorkContext work) {
+        return complete(seed, coordinator, work, root -> {});
+    }
+
+    private Root complete(Seed seed, TileFetchCoordinator coordinator, GeometryWorkContext work,
+            java.util.function.Consumer<Root> beforeTransfer) {
         if (seed.context()!=work || seed.factualSeed()==null) throw new IllegalArgumentException("Original preparation requires the same work context");
         try {
             work.visit(GeometryWorkContext.Kind.BIND,1);
             requireReviewCurrentOnEdt(seed.review()); seed.originalSource().requireCurrent(coordinator);
             var result=completeForSmoothing(seed.factualSeed(),coordinator,work,null,seed.preparation());
             requireReviewCurrentOnEdt(seed.review()); seed.originalSource().requireCurrent(coordinator);
+            beforeTransfer.accept(result.root());
             work.visit(GeometryWorkContext.Kind.BIND,1);
             seed.preparation().transferTo(work.owner()); seed.preparation().close();
             return result.root();
@@ -346,8 +392,11 @@ public final class LegacyRefinementBootstrap {
     }
 
     private static void requireReviewCurrentOnEdt(LegacyReviewOwner review) {
-        if (SwingUtilities.isEventDispatchThread()) { review.requireLegacyAuthorityCurrent(); return; }
-        try { SwingUtilities.invokeAndWait(review::requireLegacyAuthorityCurrent); }
+        runOnEdt(review::requireLegacyAuthorityCurrent);
+    }
+    static void runOnEdt(Runnable action) {
+        if (SwingUtilities.isEventDispatchThread()) { action.run(); return; }
+        try { SwingUtilities.invokeAndWait(action); }
         catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); throw new IllegalStateException("Interrupted while validating original review",interrupted); }
         catch (java.lang.reflect.InvocationTargetException failure) {
             if (failure.getCause() instanceof RuntimeException runtime) throw runtime;

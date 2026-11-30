@@ -53,6 +53,139 @@ class LegacyVisibleRefinementBootstrapTest {
         var way=new Way();way.setNodes(nodes);way.put("highway","path");data.addPrimitive(way);data.allPrimitives().forEach(p->p.setModified(false));
         return new SelectionContext(way,0,4,nodes,Set.of(nodes.get(0),nodes.get(4)));
     }
+    @Test void alternateDetectorReplacesOnlyASuccessfulBranchAndReleasesTheOldPreciseAuthority() throws Exception {
+        var fixture = V022LiveBPreviewServiceTest.fiveNodeFixture();
+        var raster = V022LiveBPreviewServiceTest.raster();
+        int width = 320, start = 140;
+        var image = new BufferedImage(width,width,BufferedImage.TYPE_INT_ARGB);
+        image.setRGB(0,0,width,width,raster.argb(),start*raster.width()+start,raster.width());
+        var epoch = new VisibleSourceEpoch();
+        double extent = width / 12.0;
+        var metadata = factualFrame(new LegacyVisibleSource(-extent,-extent,extent,extent,1,1,OptionalDouble.of(1),
+            "EPSG:3857",epoch.captureStable(),OptionalDouble.of(3),OptionalDouble.of(1.56)),width,width,0,0);
+        var config = AlignmentConfig.withoutCleanup(new ManagedHeatmapConfig("","","","","all","hot","",".*",
+            AlignmentMode.MOVE_EXISTING_NODES,TrackerMode.LEGACY_V02,false,false,true,false,false,false,false,true,true,false,
+            7,4,3,InferenceMode.RAW_HIGH_RESOLUTION,15,15,7.01,1.56,IntensitySamplingMode.COLOR_MAPPING,0));
+        var source = fixture.selection().segmentNodes().stream().map(Node::getEastNorth).toList();
+        var signal = new CandidateEvidence("hot",10,10,0,0,2.4,.8,.2,1,.4,0,List.of());
+        var first = new CenterlineCandidate("initial-hot",2,List.of(),List.of()).withEastNorthPoints(source)
+            .withFinalPreviewPoints(source).withEvidence(signal);
+        var alternatePoints = new ArrayList<>(source);
+        alternatePoints.set(2,source.get(2).add(0,-.6));
+        var alternate = new CenterlineCandidate("alternate-hot-corridor",1,List.of(),List.of()).withEastNorthPoints(alternatePoints)
+            .withFinalPreviewPoints(alternatePoints).withEvidence(signal);
+        var detectors = List.of(
+            new DetectorAttempt("hot","hot",TrackerMode.LEGACY_V02,DetectorAttemptStatus.APPLICABLE,List.of(first.id()),"",""),
+            new DetectorAttempt("hot","hot-corridor",TrackerMode.LEGACY_V02,DetectorAttemptStatus.APPLICABLE,List.of(alternate.id()),"",""));
+        var workers = new java.util.concurrent.LinkedBlockingQueue<Runnable>();
+        var publications = new java.util.concurrent.LinkedBlockingQueue<Runnable>();
+        var workflow = new AtomicReference<LegacyRefinementWorkflow>();
+        var review = new AtomicReference<LegacyReviewOwner>();
+        try {
+            SwingUtilities.invokeAndWait(() -> {
+                var owner=LegacyReviewOwner.begin(fixture.dataSet(),fixture.selection(),config);
+                review.set(owner);
+                owner.captured(new AlignmentResult(fixture.selection(),image,List.of(first,alternate),source,source,
+                    List.of(),null,null,detectors,List.of(first,alternate)),metadata);
+                owner.select(first);
+                var flow=new LegacyRefinementWorkflow(owner,null,owner::select,display -> {},status -> {},
+                    workers::add,publications::add,(request,work) -> { throw new AssertionError("Original visible raster covers both choices"); });
+                workflow.set(flow);
+                flow.refine(TrackerMode.CORRIDOR_AWARE,AlignmentMode.PRECISE_SHAPE);
+            });
+            var flow = workflow.get();
+            VisibleRefinementWorkflowTest.drain(workers,publications,flow);
+            var original = VisibleRefinementWorkflowTest.stage(flow);
+            assertEquals(StageKind.REFINE_A,original.kind(),flow.computationEvidence());
+            var owner = original.targetAuthority().orElseThrow();
+            var sessionField = LegacyRefinementWorkflow.class.getDeclaredField("session");
+            sessionField.setAccessible(true);
+            var logicalHistory = (RefinementSession) sessionField.get(flow);
+            var limits = RefinementSession.class.getDeclaredField("limits");
+            limits.setAccessible(true);
+            var originalLimits = limits.get(logicalHistory);
+            SwingUtilities.invokeAndWait(() -> {
+                ((javax.swing.JButton) VisibleRefinementWorkflowTest.find(flow.controls(),"undo")).doClick();
+                ((javax.swing.JComboBox<?>) VisibleRefinementWorkflowTest.find(flow.controls(),"candidate")).setSelectedIndex(1);
+                assertSame(alternate,review.get().selectedCandidate());
+                try {
+                    limits.set(logicalHistory,new RefinementLimits(8,32,logicalHistory.retainedBytes()+65_536L));
+                    flow.refine(TrackerMode.CORRIDOR_AWARE,AlignmentMode.PRECISE_SHAPE);
+                    assertFalse(flow.busy());
+                    assertEquals(Outcome.RESOURCE_LIMIT,logicalHistory.lastFailure().orElseThrow().outcome());
+                    assertSame(alternate,review.get().selectedCandidate());
+                    assertSame(original,logicalHistory.history().get(1));
+                } catch (IllegalAccessException failure) { throw new AssertionError(failure); }
+                finally {
+                    try { limits.set(logicalHistory,originalLimits); }
+                    catch (IllegalAccessException failure) { throw new AssertionError(failure); }
+                }
+                flow.refine(TrackerMode.CORRIDOR_AWARE,AlignmentMode.PRECISE_SHAPE);
+            });
+            workers.remove().run();
+            SwingUtilities.invokeAndWait(() -> {
+                review.get().select(first);
+                publications.remove().run();
+                assertEquals(RefinementAttemptDiagnostics.Cause.STALE,flow.latestAttemptDiagnostics().orElseThrow().cause());
+                assertSame(original,logicalHistory.history().get(1));
+                assertEquals(AlignmentMode.MOVE_EXISTING_NODES,flow.effectiveMode());
+                review.get().select(alternate);
+                flow.refine(TrackerMode.CORRIDOR_AWARE,AlignmentMode.PRECISE_SHAPE);
+            });
+            // Tighten only the optional receipt slot while leaving the native/result owners intact.
+            var progressField = LegacyRefinementWorkflow.class.getDeclaredField("activeProgress");
+            progressField.setAccessible(true);
+            var progress = progressField.get(flow);
+            var slotField = progress.getClass().getDeclaredField("slot");
+            slotField.setAccessible(true);
+            var slot = slotField.get(progress);
+            assertNotNull(slot);
+            var slotCapacity = slot.getClass().getDeclaredField("bytes");
+            slotCapacity.setAccessible(true);
+            slotCapacity.setLong(slot,8192);
+            VisibleRefinementWorkflowTest.drain(workers,publications,flow);
+            SwingUtilities.invokeAndWait(() -> {
+                var replacement = flow.currentStage();
+                assertEquals(StageKind.REFINE_A,replacement.kind(),flow.computationEvidence());
+                assertNotSame(original,replacement);
+                assertNotSame(owner,replacement.targetAuthority().orElseThrow());
+                assertEquals(review.get().choiceId(alternate),replacement.parentChoice().orElseThrow().value());
+                assertEquals("hot-corridor",flow.currentNative().orElseThrow().sources().get(0).mapping());
+                assertEquals(List.of(logicalHistory.history().get(0),replacement),logicalHistory.history());
+                var nativeReview = flow.currentNative().orElseThrow();
+                assertTrue(nativeReview.operation().isEmpty(),"The optional receipt did not fit its slot");
+                var plan = nativeReview.plan();
+                assertEquals(ValidationReport.Disposition.REVIEW_REQUIRED,plan.validation().disposition());
+                assertFalse(flow.canApplyNative());
+                assertThrows(IllegalStateException.class,flow::command);
+                var before = fixture.selection().way().getNodes();
+                assertFalse(fixture.dataSet().isModified());
+                flow.confirm();
+                assertTrue(flow.canApplyNative());
+                var command = flow.command();
+                assertTrue(command.executeCommand());
+                assertEquals(plan.finalPreviewWays().get(plan.selectedWayKey()),fixture.selection().way().getNodes().stream()
+                    .map(node -> new GeographicPoint(node.lat(),node.lon())).toList());
+                command.undoCommand();
+                assertEquals(before,fixture.selection().way().getNodes());
+                assertFalse(fixture.dataSet().isModified());
+            });
+            var rootMemory = LegacyRefinementWorkflow.class.getDeclaredField("rootMemory");
+            rootMemory.setAccessible(true);
+            var retained = (AttemptMemoryLedger.Owner) rootMemory.get(flow);
+            try (var probe = retained.child("discard-check")) {
+                assertThrows(IllegalArgumentException.class,() -> probe.retainIfAbsent(owner));
+            }
+        } finally {
+            SwingUtilities.invokeAndWait(() -> {
+                if (workflow.get() != null) workflow.get().close();
+                if (review.get() != null) review.get().close();
+            });
+            while (!workers.isEmpty()) workers.remove().run();
+            while (!publications.isEmpty()) SwingUtilities.invokeAndWait(publications.remove());
+        }
+    }
+
     @Test
     void selectedClosedLegacyParentRunsNativeBWithBothSeamOccurrencesAndApplies() throws Exception {
         verifyLegacyRingFixture(AlignmentMode.PRECISE_SHAPE, RingFixture.CLOSED_INSIDE);
@@ -183,6 +316,7 @@ class LegacyVisibleRefinementBootstrapTest {
                 assertGuideEligibility(root, seed.get().original(), candidate, parent);
                 assertUnhealedChordCannotBePlanned(parent);
                 if (mode == AlignmentMode.PRECISE_SHAPE) assertReadOnlySubdivisionCanCutOutsideChord(root, candidate);
+                else assertPromotedChordCanGuideButCannotBePlanned(review.get(), root, parent, work);
             }
             var raster = new LiveBPreviewService.VisibleRaster(side, side,
                 image.getRGB(0, 0, side, side, null, 0, side), -extent, -extent, extent, extent,
@@ -277,6 +411,78 @@ class LegacyVisibleRefinementBootstrapTest {
         var bypassedAssessment = new ParentBackedComposer.Assessed(unhealed, withoutBlock, List.of());
         var refusal = assertThrows(IllegalArgumentException.class,
             () -> adapter.adaptRefinement(parent, bypassedAssessment, evidence));
+        assertEquals(parent.root().request().geometryMode() == AlignmentMode.MOVE_EXISTING_NODES
+                ? "Refinement materialization exceeds node displacement authority"
+                : "Changed way segment leaves the authorized edit region", refusal.getMessage());
+    }
+
+    private static void assertPromotedChordCanGuideButCannotBePlanned(LegacyReviewOwner review,
+            LegacyRefinementBootstrap.Root root, ParentTraceReference original, GeometryWorkContext work) throws Exception {
+        var bound = new AtomicReference<RefinementOperationBinding>();
+        SwingUtilities.invokeAndWait(() -> {
+            var authority = root.authority();
+            var stage = root.stage();
+            var service = new LiveBPreviewService();
+            try (var session = new RefinementSession(stage, authority.effectiveConfig(), authority.sourceIdentity(),
+                    authority, RefinementLimits.defaults())) {
+                var ordinary = session.begin(TrackerMode.CORRIDOR_AWARE);
+                assertThrows(IllegalArgumentException.class, () -> service.capturePreciseRefinement(
+                    review.dataSet(), review.selection(), session, authority, root.receipt(), stage, ordinary,
+                    review::requireAuthorityCurrent, work));
+                session.fail(ordinary, Outcome.CANCELLED);
+                var ticket = session.begin(TrackerMode.CORRIDOR_AWARE, AlignmentMode.PRECISE_SHAPE);
+                var ordinaryCopy = new OperationTicket(ticket.session(), ticket.sequence(), ticket.parent(),
+                    ticket.choice(), ticket.engine(), ticket.mode());
+                assertThrows(IllegalArgumentException.class, () -> service.capturePreciseRefinement(
+                    review.dataSet(), review.selection(), session, authority, root.receipt(), stage, ordinaryCopy,
+                    review::requireAuthorityCurrent, work));
+                var copy = new OperationTicket(ticket.session(), ticket.sequence(), ticket.parent(), ticket.choice(),
+                    ticket.engine(), ticket.mode(), ticket.kind(), ticket.smoothingInput(), true);
+                assertEquals(ticket, copy);
+                assertThrows(IllegalArgumentException.class, () -> service.capturePreciseRefinement(
+                    review.dataSet(), review.selection(), session, authority, root.receipt(), stage, copy,
+                    review::requireAuthorityCurrent, work));
+                var stale = service.capturePreciseRefinement(review.dataSet(), review.selection(), session,
+                    authority, root.receipt(), stage, ticket, review::requireAuthorityCurrent, work);
+                try (var staleOwner = stale.owner()) {
+                    session.fail(ticket, Outcome.CANCELLED);
+                    assertThrows(IllegalArgumentException.class, () -> RefinementOperationBinding.switchToPrecise(
+                        session, authority, stage, ticket, stale.value(), work));
+                    assertThrows(IllegalArgumentException.class, () -> service.capturePreciseRefinement(
+                        review.dataSet(), review.selection(), session, authority, root.receipt(), stage, ticket,
+                        review::requireAuthorityCurrent, work));
+                }
+                var retry = session.begin(TrackerMode.CORRIDOR_AWARE, AlignmentMode.PRECISE_SHAPE);
+                var capture = service.capturePreciseRefinement(review.dataSet(), review.selection(), session,
+                    authority, root.receipt(), stage, retry, review::requireAuthorityCurrent, work);
+                try (var owner = capture.owner()) {
+                    assertThrows(IllegalArgumentException.class, () -> RefinementOperationBinding.switchToPrecise(
+                        session, authority, stage, copy, capture.value(), work));
+                    bound.set(RefinementOperationBinding.switchToPrecise(session, authority, stage, retry, capture.value(), work));
+                }
+            }
+        });
+        var binding = bound.get();
+        var reference = new ParentReferenceBinder().bind(binding);
+        assertEquals(original.points(), reference.points());
+        assertEquals(reference.points().get(0), reference.points().get(reference.points().size() - 1));
+        var before = binding.targetNetwork();
+        var request = binding.targetRequest();
+        var way = (DetachedWay) before.primitives().get(request.selectedWayKey());
+        var frame = binding.receipt().specification().metricFrame();
+        var proposed = new LinkedHashMap<>(before.primitives());
+        for (int i = 1; i < way.nodeKeys().size() - 1; i++) {
+            var node = (DetachedNode) before.primitives().get(way.nodeKeys().get(i));
+            proposed.put(node.key(), new DetachedNode(node.key(), frame.toGeographic(reference.points().get(i)),
+                node.tags(), false, true));
+        }
+        var after = new NetworkSnapshot(before.snapshotId() + "-outside-chord", SnapshotRole.PROPOSED_AFTER,
+            before.datasetIdentity(), before.sourceGeneration(), before.closure(), proposed, before.incomingReferrerWatches());
+        var finalPreview = way.nodeKeys().stream().map(key -> ((DetachedNode) proposed.get(key)).coordinate()).toList();
+        var refusal = assertThrows(IllegalArgumentException.class, () -> new AlignmentEditPlan(way.key(),
+            request.selectedRange(), before, after, frame, request.permissions(), request.settingsHash(), request.evidenceContentHash(),
+            request.parameterHash(), "uncorrected-chord", Map.of(way.key(), finalPreview),
+            new ValidationReport(ValidationReport.Disposition.APPLICABLE, List.of())));
         assertEquals("Changed way segment leaves the authorized edit region", refusal.getMessage());
     }
 

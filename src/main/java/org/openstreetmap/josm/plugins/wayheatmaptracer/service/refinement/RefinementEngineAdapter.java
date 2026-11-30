@@ -114,7 +114,8 @@ public final class RefinementEngineAdapter {
     public Accounted<Run> run(RefinementModels.OperationTicket ticket,ParentTraceReference parent,EvidenceSnapshot evidence,
             TraceBudgets remaining,CancellationProbe cancellation,AttemptMemoryLedger.Owner owner) {
         if(!ticket.parent().equals(parent.parentStage())||!ticket.choice().equals(parent.parentChoice())
-                ||ticket.engine()!=engine||ticket.mode()!=parent.root().request().geometryMode())
+                ||ticket.engine()!=engine||ticket.mode()!=parent.editAuthority().request().geometryMode()
+                ||parent.operationBinding().filter(binding -> binding.ticket()!=ticket).isPresent())
             throw new IllegalArgumentException("Operation ticket does not pin this exact parent/engine/mode");
         var result=run(parent,ticket.session().value()+":"+ticket.sequence(),evidence,remaining,cancellation,owner);
         var observation=PipelineAdmissionObserver.active();
@@ -151,10 +152,10 @@ public final class RefinementEngineAdapter {
             nativeEntry.run();
             if(engine==TrackerMode.CORRIDOR_AWARE) {
                 try(var allowance=new NativeOutputAllowance(invocation,request,evidence,finalization)) {
-                    nativeAccount=new CorridorEngineAdapter(field).traceRefinedWithUsage(parent,request,evidence,parent.root().network(),cancellation,invocation,bindingWorkspace,allowance);
+                    nativeAccount=new CorridorEngineAdapter(field).traceRefinedWithUsage(parent,request,evidence,parent.editAuthority().network(),cancellation,invocation,bindingWorkspace,allowance);
                 }
-            } else nativeAccount=ProbabilisticTraceEngine.current(field).traceRefinedWithUsage(parent,request,evidence,parent.root().network(),cancellation,invocation,bindingWorkspace);
-            execution=new NativeExecution(parent,request,evidence,parent.root().network(),nativeAccount.value(),field);
+            } else nativeAccount=ProbabilisticTraceEngine.current(field).traceRefinedWithUsage(parent,request,evidence,parent.editAuthority().network(),cancellation,invocation,bindingWorkspace);
+            execution=new NativeExecution(parent,request,evidence,parent.editAuthority().network(),nativeAccount.value(),field);
             var status=nativeAccount.value().result().status();
             if(status==TraceHypothesisSet.Status.CANCELLED||status==TraceHypothesisSet.Status.RESOURCE_LIMIT) {
                 var result=incomplete(parent,request,execution,1,status==TraceHypothesisSet.Status.CANCELLED?
@@ -164,7 +165,7 @@ public final class RefinementEngineAdapter {
             }
             var options=new ModernTracePipeline.Options(field,GeometryCleanupConfig.disabled(),"native",0);
             var finalized=new ModernTracePipeline(new CorridorEngineAdapter(field)).finalizeRefined(parent,request,evidence,
-                parent.root().network(),options,execution,cancellation);
+                parent.editAuthority().network(),options,execution,cancellation);
             var result=new Run(parent,request,Optional.of(execution),Optional.of(nativeAccount.value()),Optional.of(finalized.result()),
                 finalized.nativePointReferenceChainages(),finalized.finalCorrespondence(),1,Optional.empty(),
                 finalized.result().routes().isEmpty()?RefinementModels.Outcome.NO_USABLE_RESULT:RefinementModels.Outcome.COMPLETE,finalized.finalProvenance());

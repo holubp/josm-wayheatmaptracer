@@ -2,12 +2,21 @@ package org.openstreetmap.josm.plugins.wayheatmaptracer.ui;
 
 import static org.openstreetmap.josm.tools.I18n.tr;
 
+import java.awt.Dimension;
+import java.awt.GraphicsConfiguration;
+import java.awt.GraphicsEnvironment;
 import java.awt.GridBagLayout;
+import java.awt.Insets;
+import java.awt.Rectangle;
 import java.awt.Window;
+import java.awt.event.FocusAdapter;
+import java.awt.event.FocusEvent;
 
+import javax.swing.BorderFactory;
 import javax.swing.JButton;
 import javax.swing.JCheckBox;
 import javax.swing.JComboBox;
+import javax.swing.JComponent;
 import javax.swing.JLabel;
 import javax.swing.JOptionPane;
 import javax.swing.JPanel;
@@ -40,6 +49,13 @@ import org.openstreetmap.josm.tools.GBC;
 public final class HeatmapSettingsDialog {
     private static final String[] ACTIVITIES = {"all", "ride", "run", "water", "winter"};
     private static final String[] COLORS = {"hot", "blue", "bluered", "purple", "gray"};
+    private static final FocusAdapter REVEAL_FOCUSED_CONTROL = new FocusAdapter() {
+        @Override
+        public void focusGained(FocusEvent event) {
+            JComponent control = (JComponent) event.getComponent();
+            control.scrollRectToVisible(new Rectangle(0, 0, control.getWidth(), control.getHeight()));
+        }
+    };
 
     private final JTextField keyPairId = new JTextField(36);
     private final JTextField policy = new JTextField(36);
@@ -149,43 +165,87 @@ public final class HeatmapSettingsDialog {
      * @return {@code true} when settings were saved
      */
     public boolean showDialog() {
-        JPanel panel = new JPanel(new GridBagLayout());
+        int answer = JOptionPane.showConfirmDialog(
+            parent,
+            scrollableForm(),
+            tr("WayHeatmapTracer Settings"),
+            JOptionPane.OK_CANCEL_OPTION,
+            JOptionPane.PLAIN_MESSAGE
+        );
+        if (answer != JOptionPane.OK_OPTION) {
+            return false;
+        }
+
+        saveSettings();
+        return true;
+    }
+
+    private JScrollPane scrollableForm() {
+        JPanel form = new JPanel(new GridBagLayout());
+        JPanel panel = section(form, tr("Starting alignment"));
+        row(panel, tr("Starting algorithm"), trackerMode);
+        row(panel, tr("Alignment mode"), alignmentMode);
+        note(panel, tr("Both alignment modes are available to Legacy, Corridor-aware A and experimental B. "
+            + "Move Existing Nodes keeps the selected node sequence; Precise Shape can change it."));
+        row(panel, tr("Alignment source (A and B)"), sourceMode);
+        note(panel, tr("Legacy selects managed tiles when access is configured and uses a visible layer otherwise. "
+            + "A and B can select a source explicitly. Automatic prefers managed tiles when access is configured."));
+        note(panel, tr("Refinement keeps the original capture and sampling. Refine and Smoothen use the displayed result’s edit mode. "
+            + "In Move Existing Nodes, use the A or B menu to Run in Precise Shape for one refinement. "
+            + "These settings configure the next starting alignment."));
+
+        panel = section(form, tr("Managed Strava layer and tiles"));
         JButton pasteCookies = new JButton(tr("Paste cookie header..."));
         pasteCookies.addActionListener(event -> showCookiePasteDialog());
-        panel.add(pasteCookies, GBC.eol().anchor(GBC.WEST));
+        option(panel, pasteCookies);
+        row(panel, tr("CloudFront-Key-Pair-Id"), keyPairId);
+        row(panel, tr("CloudFront-Policy"), policy);
+        row(panel, tr("CloudFront-Signature"), signature);
+        row(panel, tr("_strava_idcf"), session);
+        row(panel, tr("Strava activity"), activity);
+        row(panel, tr("Strava color"), color);
         JButton clearManagedTileCache = new JButton(tr("Bypass managed tile cache..."));
         clearManagedTileCache.addActionListener(event -> bypassManagedTileCache());
-        panel.add(clearManagedTileCache, GBC.eol().anchor(GBC.WEST));
-        panel.add(new JLabel(tr("CloudFront-Key-Pair-Id")), GBC.std());
-        panel.add(keyPairId, GBC.eol().fill(GBC.HORIZONTAL));
-        panel.add(new JLabel(tr("CloudFront-Policy")), GBC.std());
-        panel.add(policy, GBC.eol().fill(GBC.HORIZONTAL));
-        panel.add(new JLabel(tr("CloudFront-Signature")), GBC.std());
-        panel.add(signature, GBC.eol().fill(GBC.HORIZONTAL));
-        panel.add(new JLabel(tr("_strava_idcf")), GBC.std());
-        panel.add(session, GBC.eol().fill(GBC.HORIZONTAL));
-        panel.add(new JLabel(tr("Strava activity")), GBC.std());
-        panel.add(activity, GBC.eol().fill(GBC.HORIZONTAL));
-        panel.add(new JLabel(tr("Strava color")), GBC.std());
-        panel.add(color, GBC.eol().fill(GBC.HORIZONTAL));
-        panel.add(new JLabel(tr("Exact heatmap layer title")), GBC.std());
-        panel.add(manualLayer, GBC.eol().fill(GBC.HORIZONTAL));
-        panel.add(new JLabel(tr("Fallback layer regex")), GBC.std());
-        panel.add(regex, GBC.eol().fill(GBC.HORIZONTAL));
-        panel.add(new JLabel(tr("Alignment mode")), GBC.std());
-        panel.add(alignmentMode, GBC.eol().fill(GBC.HORIZONTAL));
-        panel.add(new JLabel(tr("Starting algorithm")), GBC.std());
-        panel.add(trackerMode, GBC.eol().fill(GBC.HORIZONTAL));
-        panel.add(new JLabel(tr("Alignment source")), GBC.std());
-        panel.add(sourceMode, GBC.eol().fill(GBC.HORIZONTAL));
-        panel.add(new JLabel(tr("Inference mode")), GBC.std());
-        panel.add(inferenceMode, GBC.eol().fill(GBC.HORIZONTAL));
-        panel.add(new JLabel(tr("Intensity source")), GBC.std());
-        panel.add(intensitySamplingMode, GBC.eol().fill(GBC.HORIZONTAL));
-        panel.add(new JLabel(tr("Cross-section half-width px")), GBC.std());
-        panel.add(halfWidth, GBC.eol().fill(GBC.HORIZONTAL));
-        panel.add(new JLabel(tr("Cross-section step px")), GBC.std());
-        panel.add(step, GBC.eol().fill(GBC.HORIZONTAL));
+        option(panel, clearManagedTileCache);
+        option(panel, showAggregateIntensityLayer);
+        note(panel, tr("The aggregate layer requires managed Strava access and is for display only."));
+
+        panel = section(form, tr("Visible-layer selection and sampling"));
+        row(panel, tr("Exact heatmap layer title"), manualLayer);
+        row(panel, tr("Fallback layer regex"), regex);
+        note(panel, tr("The visible managed layer takes priority, followed by an exact title and then the regex."));
+        row(panel, tr("Cross-section half-width (px)"), halfWidth);
+        row(panel, tr("Cross-section step (px)"), step);
+        note(panel, tr("Legacy uses the pixel half-width and step. A and B use the larger of the pixel half-width "
+            + "converted to ground metres and the Search half-width below. Their step still comes from pixels."));
+
+        panel = section(form, tr("Managed sampling and modern visible width"));
+        row(panel, tr("Search half-width (m)"), searchHalfWidthMeters);
+        note(panel, tr("Sets the managed search width for all three algorithms and the minimum visible search "
+            + "half-width for A and B."));
+        row(panel, tr("Sample step (m, managed only)"), sampleStepMeters);
+        row(panel, tr("Inference zoom (managed only)"), inferenceZoom);
+        row(panel, tr("Validation zoom (managed only)"), validationZoom);
+        row(panel, tr("Inference mode (Legacy managed tiles only)"), inferenceMode);
+
+        panel = section(form, tr("Intensity and detectors"));
+        row(panel, tr("Intensity source"), intensitySamplingMode);
+        option(panel, multiColorDetection);
+        option(panel, aggregateAllColorSchemes);
+        note(panel, tr("Legacy uses the selected intensity source on either source. A and B on managed tiles "
+            + "also support direct intensity. Alternative mappings require Color mapping. The aggregate detector "
+            + "also requires managed tiles and all five palettes."));
+        note(panel, tr("For visible A or B, select Color mapping and turn off both detector checkboxes."));
+
+        panel = section(form, tr("Editing, junctions and recovery"));
+        option(panel, allowUndownloadedAlignment);
+        option(panel, adjustJunctionNodes);
+        note(panel, tr("Adjust junction and endpoint nodes applies to Legacy and moves existing nodes. "
+            + "A and B use the separate junction policy below."));
+        row(panel, tr("Junction policy (A and B)"), junctionPolicy);
+        option(panel, reconstructIncidentWays);
+        note(panel, tr("Incident-way reconstruction requires the Reattach junction policy and an eligible junction."));
+
         JLabel cleanupSummary = new JLabel(GeometryCleanupSettingsDialog.summary(
             PluginPreferences.loadGeometryCleanup()));
         JButton geometryCleanup = new JButton(tr("Geometry cleanup..."));
@@ -196,43 +256,70 @@ public final class HeatmapSettingsDialog {
             }
         });
         panel.add(geometryCleanup, GBC.std());
+        geometryCleanup.addFocusListener(REVEAL_FOCUSED_CONTROL);
         panel.add(cleanupSummary, GBC.eol().fill(GBC.HORIZONTAL));
-        panel.add(new JLabel(tr("Inference zoom")), GBC.std());
-        panel.add(inferenceZoom, GBC.eol().fill(GBC.HORIZONTAL));
-        panel.add(new JLabel(tr("Validation zoom")), GBC.std());
-        panel.add(validationZoom, GBC.eol().fill(GBC.HORIZONTAL));
-        panel.add(new JLabel(tr("Search half-width meters")), GBC.std());
-        panel.add(searchHalfWidthMeters, GBC.eol().fill(GBC.HORIZONTAL));
-        panel.add(new JLabel(tr("Sample step meters")), GBC.std());
-        panel.add(sampleStepMeters, GBC.eol().fill(GBC.HORIZONTAL));
-        panel.add(verbose, GBC.eol());
-        panel.add(debug, GBC.eol());
-        panel.add(multiColorDetection, GBC.eol());
-        panel.add(aggregateAllColorSchemes, GBC.eol());
-        panel.add(showAggregateIntensityLayer, GBC.eol());
-        panel.add(candidateRatingEnabled, GBC.eol());
-        panel.add(parallelWayAwareness, GBC.eol());
-        panel.add(allowUndownloadedAlignment, GBC.eol());
-        panel.add(adjustJunctionNodes, GBC.eol());
+        note(panel, tr("Geometry cleanup applies to A with Precise Shape."));
 
-        panel.add(widerDiscovery, GBC.eol());
-        panel.add(new JLabel(tr("Maximum discovery radius meters")), GBC.std());
-        panel.add(maximumDiscoveryRadiusMeters, GBC.eol().fill(GBC.HORIZONTAL));
-        panel.add(new JLabel(tr("Modern junction policy")), GBC.std());
-        panel.add(junctionPolicy, GBC.eol().fill(GBC.HORIZONTAL));
-        panel.add(reconstructIncidentWays, GBC.eol());
-        panel.add(new JLabel(tr("Legacy junction adjustment moves existing endpoints only; reattachment is a separate explicit network edit.")), GBC.eol().fill(GBC.HORIZONTAL));
-        int answer = JOptionPane.showConfirmDialog(
-            parent,
-            panel,
-            tr("WayHeatmapTracer Settings"),
-            JOptionPane.OK_CANCEL_OPTION,
-            JOptionPane.PLAIN_MESSAGE
-        );
-        if (answer != JOptionPane.OK_OPTION) {
-            return false;
+        panel = section(form, tr("Saved compatibility options"));
+        option(panel, widerDiscovery);
+        row(panel, tr("Maximum discovery radius (m)"), maximumDiscoveryRadiusMeters);
+        note(panel, tr("No wider discovery runs in ordinary Legacy, A or B alignment. "
+            + "This setting is separate from a preview's explicit wider-search retry."));
+        option(panel, parallelWayAwareness);
+        note(panel, tr("Leave nearby-way context off for ordinary alignment. Legacy ignores it and A and B "
+            + "reject it on both sources."));
+
+        panel = section(form, tr("Diagnostics"));
+        option(panel, verbose);
+        option(panel, debug);
+        option(panel, candidateRatingEnabled);
+        note(panel, tr("Verbose logging is shared. Debug overlay and candidate rating are available in the Legacy preview."));
+
+        JScrollPane scroll = new JScrollPane(form);
+        scroll.getVerticalScrollBar().setUnitIncrement(16);
+        Dimension preferred = scroll.getPreferredSize();
+        Dimension screen;
+        if (parent == null) {
+            screen = GraphicsEnvironment.getLocalGraphicsEnvironment().getMaximumWindowBounds().getSize();
+        } else {
+            GraphicsConfiguration device = parent.getGraphicsConfiguration();
+            Rectangle bounds = device.getBounds();
+            Insets insets = parent.getToolkit().getScreenInsets(device);
+            screen = new Dimension(bounds.width - insets.left - insets.right,
+                bounds.height - insets.top - insets.bottom);
         }
+        int width = preferred.width + scroll.getVerticalScrollBar().getPreferredSize().width;
+        scroll.setPreferredSize(new Dimension(Math.min(width, Math.max(1, screen.width - 70)),
+            Math.min(preferred.height, Math.max(1, Math.min(630, screen.height - 130)))));
+        return scroll;
+    }
 
+    private static JPanel section(JPanel form, String title) {
+        JPanel panel = new JPanel(new GridBagLayout());
+        panel.setBorder(BorderFactory.createTitledBorder(title));
+        form.add(panel, GBC.eol().fill(GBC.HORIZONTAL).insets(0, 0, 0, 5));
+        return panel;
+    }
+
+    private static void row(JPanel panel, String text, JComponent control) {
+        JLabel label = new JLabel(text);
+        label.setLabelFor(control);
+        panel.add(label, GBC.std().insets(0, 0, 8, 2));
+        panel.add(control, GBC.eol().fill(GBC.HORIZONTAL).insets(0, 0, 0, 2));
+        control.addFocusListener(REVEAL_FOCUSED_CONTROL);
+    }
+
+    private static void option(JPanel panel, JComponent control) {
+        panel.add(control, GBC.eol().anchor(GBC.WEST));
+        control.addFocusListener(REVEAL_FOCUSED_CONTROL);
+    }
+
+    private static void note(JPanel panel, String text) {
+        panel.add(new JLabel("<html><div style='width: 410px'>" + text + "</div></html>"),
+            GBC.eol().anchor(GBC.WEST).insets(0, 2, 0, 6));
+    }
+
+    private void saveSettings() {
         PluginPreferences.save(new ManagedHeatmapConfig(
             keyPairId.getText().trim(),
             policy.getText().trim(),
@@ -282,7 +369,6 @@ public final class HeatmapSettingsDialog {
                 selectedJunctionPolicy, selectedJunctionPolicy == JunctionPolicy.REATTACH
                     && reconstructIncidentWays.isSelected()), false,
             (AlignmentSourceMode) sourceMode.getSelectedItem()));
-        return true;
     }
 
 

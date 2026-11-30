@@ -4,9 +4,25 @@ import java.util.*;
 import javax.swing.SwingUtilities;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.*;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementModels.*;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.ModernSingleWayEditPlanAdapter.MoveChordPermit;
 
 /** Event-thread-owned linear preview history. Never modifies OSM or the command stack. */
 public final class RefinementSession implements AutoCloseable {
+    /** Proof issued only when the owning session accepts the operation's exact candidate. */
+    public static final class ChordPublication {
+        private final OperationTicket ticket;
+        private final StageId stage;
+        private final CandidateId choice;
+        private final MoveChordPermit permit;
+
+        private ChordPublication(OperationTicket ticket, StageId stage, CandidateId choice, MoveChordPermit permit) {
+            this.ticket = ticket; this.stage = stage; this.choice = choice; this.permit = permit;
+        }
+        public OperationTicket ticket() { return ticket; }
+        public StageId stage() { return stage; }
+        public CandidateId choice() { return choice; }
+        public MoveChordPermit permit() { return permit; }
+    }
     public static final class Refused extends IllegalStateException {
         private final RefusalReason reason;
         public Refused(RefusalReason reason) { super(reason.name()); this.reason = reason; }
@@ -87,7 +103,7 @@ public final class RefinementSession implements AutoCloseable {
         checkBegin(owner.kind() == StageKind.SMOOTH);
         confirmed = false;
         active = new OperationTicket(id, ++sequence, owner.id(), owner.selected(), owner.engine(),
-            config.heatmap().alignmentMode(), StageKind.SMOOTH, Optional.of(input));
+            effectiveMode(owner), StageKind.SMOOTH, Optional.of(input));
         pinInputs(active, owner);
         return active;
     }
@@ -122,19 +138,29 @@ public final class RefinementSession implements AutoCloseable {
     /** Factual detached root; live dataset/source revalidation remains a consumer obligation. */
     public RefinementRootAuthority authority() { requireEdt(); return authority; }
     public Stage current() { requireEdt(); return history.get(cursor); }
+    public AlignmentMode effectiveMode() { return effectiveMode(current()); }
+    public AlignmentMode effectiveMode(Stage stage) {
+        requireEdt();
+        return stage.targetAuthority().map(target -> target.edit().request().geometryMode())
+            .orElse(authority.request().geometryMode());
+    }
     public List<Stage> history() { requireEdt(); return List.copyOf(history); }
     /** Small admitted borrow list; the worker clears it before queued publication can discard old history. */
     long admissionInventoryReferenceBytes() {
         requireEdt();long count=1;
-        for(var stage:history)count=Math.addExact(count,stage.candidates().size());
-        for(var pins:inputPins.values())for(var stage:pins)count=Math.addExact(count,stage.candidates().size());
+        for(var stage:history)count=Math.addExact(count,1L+stage.candidates().size());
+        for(var pins:inputPins.values())for(var stage:pins)count=Math.addExact(count,1L+stage.candidates().size());
         return Math.addExact(1024L,Math.multiplyExact(64L,Math.addExact(count,32L)));
     }
     ArrayList<Map<Object,Long>> admissionInventories() {
         requireEdt();var inventories=new ArrayList<Map<Object,Long>>();inventories.add(authority.charges());
-        for(var stage:history)for(var candidate:stage.candidates())inventories.add(candidate.payload().charges());
-        for(var pins:inputPins.values())for(var stage:pins)for(var candidate:stage.candidates())inventories.add(candidate.payload().charges());
+        for(var stage:history)addInventories(stage,inventories);
+        for(var pins:inputPins.values())for(var stage:pins)addInventories(stage,inventories);
         return inventories;
+    }
+    private static void addInventories(Stage stage, List<Map<Object, Long>> inventories) {
+        stage.targetAuthority().ifPresent(value -> inventories.add(value.charges()));
+        for (var candidate : stage.candidates()) inventories.add(candidate.payload().charges());
     }
     public void select(CandidateId id) {
         requireIdle();
@@ -194,13 +220,23 @@ public final class RefinementSession implements AutoCloseable {
         return Optional.of(current());
     }
     public OperationTicket begin(TrackerMode engine) {
+        return beginOperation(engine, effectiveMode(), false);
+    }
+    public OperationTicket begin(TrackerMode engine, AlignmentMode requestedMode) {
+        requireIdle();
+        if (effectiveMode() != AlignmentMode.MOVE_EXISTING_NODES || requestedMode != AlignmentMode.PRECISE_SHAPE)
+            throw new Refused(RefusalReason.INVALID_MODE);
+        return beginOperation(engine, requestedMode, true);
+    }
+    private OperationTicket beginOperation(TrackerMode engine, AlignmentMode mode, boolean preciseTransition) {
         requireIdle();
         if (engine != TrackerMode.CORRIDOR_AWARE && engine != TrackerMode.PROBABILISTIC)
             throw new Refused(RefusalReason.INVALID_ENGINE);
         checkBegin(false);
         confirmed = false;
         active = new OperationTicket(id, ++sequence, current().id(), current().selected(), engine,
-            config.heatmap().alignmentMode());
+            mode, engine == TrackerMode.CORRIDOR_AWARE ? StageKind.REFINE_A : StageKind.REFINE_B,
+            Optional.empty(), preciseTransition);
         pinInputs(active, current());
         return active;
     }
@@ -208,6 +244,9 @@ public final class RefinementSession implements AutoCloseable {
     /** Validates first, prepares owned memory/presentation, then commits the still-owned history atomically on EDT.
      * A throwing preparation leaves parent, forward history and input/publication reservations unchanged. */
     public boolean publish(OperationTicket ticket,Stage stage,Runnable beforeCommit) {
+        return publish(ticket, stage, null, beforeCommit);
+    }
+    boolean publish(OperationTicket ticket, Stage stage, RefinementOperationBinding binding, Runnable beforeCommit) {
         requireEdt();Objects.requireNonNull(beforeCommit);
         if (!owns(ticket)) return false;
         Objects.requireNonNull(stage);
@@ -219,6 +258,35 @@ public final class RefinementSession implements AutoCloseable {
                 || history.stream().anyMatch(existing -> existing.id().equals(stage.id()))) {
             fail(ticket, Outcome.FAILED);
             return false;
+        }
+        var currentAuthority = current().targetAuthority();
+        if (binding == null && (ticket.preciseTransition() || currentAuthority.isPresent() || stage.targetAuthority().isPresent())
+                || binding != null && (binding.ticket() != ticket || binding.root() != authority
+                    || binding.sourceMode() != effectiveMode() || binding.targetMode() != effectiveMode(stage)
+                    || !binding.publicationAuthority().equals(stage.targetAuthority())
+                    || (!ticket.preciseTransition() && !currentAuthority.equals(stage.targetAuthority())))) {
+            fail(ticket, Outcome.FAILED);
+            return false;
+        }
+        if (binding != null) {
+            var source = currentAuthority.map(RefinementOperationBinding.StageAuthority::edit).orElse(authority);
+            if (stage.invocation().filter(value -> value.ticket() == ticket
+                    && value.parentPreviewIdentity().equals(binding.parentPreviewIdentity())
+                    && value.source().equals(AuthorityIdentity.of(source))
+                    && value.target().equals(Optional.of(AuthorityIdentity.of(binding.editAuthority())))).isEmpty()) {
+                fail(ticket, Outcome.FAILED);
+                return false;
+            }
+            binding.requireParent(current(), ticket);
+            for (var candidate : stage.candidates()) {
+                var plan = candidate.payload().nativeReview().map(RefinementPayload.NativeReview::plan).orElse(null);
+                if (plan == null || plan.before() != binding.targetNetwork()
+                        || !plan.settingsHash().equals(binding.targetRequest().settingsHash())
+                        || !plan.canonicalHash().equals(candidate.immutableIdentity())) {
+                    fail(ticket, Outcome.FAILED);
+                    return false;
+                }
+            }
         }
         boolean replacement = ticket.kind() == StageKind.SMOOTH && current().kind() == StageKind.SMOOTH;
         List<Stage> proposed = new ArrayList<>(history.subList(0, replacement ? cursor : cursor + 1));
@@ -233,8 +301,21 @@ public final class RefinementSession implements AutoCloseable {
             reject(ticket, refusal);
             return false;
         }
+        var chordPermits = new IdentityHashMap<MoveChordPermit, CandidateId>();
+        for (var candidate : stage.candidates()) {
+            var plan = candidate.payload().nativeReview().map(RefinementPayload.NativeReview::plan).orElse(null);
+            if (plan == null || plan.moveChordFacts() == null) continue;
+            var permit = plan.moveChordPermit();
+            if (permit == null || plan.before() != authority.network() || !permit.canPublish(ticket)
+                    || chordPermits.put(permit, candidate.id()) != null) {
+                fail(ticket, Outcome.FAILED);
+                return false;
+            }
+        }
         beforeCommit.run();
         if(!owns(ticket))return false;
+        chordPermits.forEach((permit, choice) -> permit.bindPublication(
+                new ChordPublication(ticket, stage.id(), choice, permit)));
         // Successful publication removes the forward branch from visible history. Unsettled inputs remain pinned.
         history.clear(); history.addAll(proposed); cursor = history.size() - 1;
         active = null; reservations.remove(ticket); confirmed = false;
@@ -264,8 +345,13 @@ public final class RefinementSession implements AutoCloseable {
         requireEdt();
         terminal = true; active = null; confirmed = false; sequence++;
     }
+    /** Checks object identity and current selection for a live invocation on EDT. */
+    public boolean ownsInvocation(Stage stage, OperationTicket ticket) {
+        requireEdt();
+        return active == ticket && current() == stage && owns(ticket);
+    }
     private boolean owns(OperationTicket ticket) {
-        return !terminal && active != null && active.equals(ticket) && id.equals(ticket.session())
+        return !terminal && active == ticket && active != null && id.equals(ticket.session())
             && ticket.sequence() == sequence && current().id().equals(ticket.parent())
             && current().selected().equals(ticket.choice());
     }
@@ -303,22 +389,28 @@ public final class RefinementSession implements AutoCloseable {
         long bytes = authority.retainedBytes();
         for (Stage stage : stages) {
             if (charges.put(stage, 0L) != null) continue;
-            bytes = RefinementPayload.add(bytes, stageMetadataBytes(stage.candidates().size()));
+            bytes = RefinementPayload.add(bytes, stageMetadataBytes(stage.candidates().size()) + invocationMetadataBytes(stage.invocation()));
+            if (stage.targetAuthority().isPresent())
+                bytes = mergeCharges(bytes, stage.targetAuthority().orElseThrow().charges(), rootCharges, charges);
             for (Candidate candidate : stage.candidates()) {
                 if (charges.put(candidate, 0L) == null) {
                     bytes = RefinementPayload.add(bytes,candidateMetadataBytes(candidate.id(),candidate.immutableIdentity(),candidate.nativeCandidateId(),candidate.sourcePalette(),candidate.correspondence().size()));
                 }
-                for (Map.Entry<Object, Long> entry : candidate.payload().charges().entrySet()) {
-                    Long previous=charges.get(entry.getKey());
-                    if(previous==null)previous=rootCharges.get(entry.getKey());
-                    long prior=previous==null?0:previous;
-                    if(entry.getValue()>prior)bytes=RefinementPayload.add(bytes,entry.getValue()-prior);
-                    charges.put(entry.getKey(),Math.max(prior,entry.getValue()));
-                }
+                bytes = mergeCharges(bytes, candidate.payload().charges(), rootCharges, charges);
             }
         }
         return bytes;
     }
+    private static long mergeCharges(long bytes, Map<Object, Long> additions, Map<Object, Long> rootCharges,
+            IdentityHashMap<Object, Long> charged) {
+        for (var entry : additions.entrySet()) {
+            long prior = charged.getOrDefault(entry.getKey(), rootCharges.getOrDefault(entry.getKey(), 0L));
+            if (entry.getValue() > prior) bytes = RefinementPayload.add(bytes, entry.getValue() - prior);
+            charged.put(entry.getKey(), Math.max(prior, entry.getValue()));
+        }
+        return bytes;
+    }
+    static long invocationMetadataBytes(Optional<Invocation> value) { return value.isPresent() ? 2048L : 0L; }
     static long stageMetadataBytes(int count){return 256L+8L*count;}
     static long candidateMetadataBytes(CandidateId id,String identity,String nativeId,String palette,int arcs){return 384L+32L*arcs+2L*identity.length()+2L*id.value().length()+2L*nativeId.length()+2L*palette.length();}
     private void requireIdle() {

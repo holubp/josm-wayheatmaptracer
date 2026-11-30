@@ -8,12 +8,24 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.Refine
 
 /** Resolves the exact selected native final preview; never substitutes the result's default preview. */
 public final class ParentReferenceBinder {
+    static final class ReviewedMoveGeometry {
+        private ReviewedMoveGeometry() { }
+    }
+    private static final ReviewedMoveGeometry REVIEWED_MOVE_GEOMETRY = new ReviewedMoveGeometry();
+
     public enum Reason { SELECTION_UNAVAILABLE, PALETTE_UNAVAILABLE, FINAL_PREVIEW_UNAVAILABLE, SOURCE_PROVENANCE_UNAVAILABLE, SOURCE_PROVENANCE_MISMATCH }
     public static final class Refused extends IllegalArgumentException {
         private final Reason reason;
         public Refused(Reason reason){super(reason.name());this.reason=reason;}
         public Reason reason(){return reason;}
     }
+
+    /** Traces the exact selected preview using the result mode's separately captured authority. */
+    public ParentTraceReference bind(RefinementOperationBinding binding) {
+        var source = binding.sourceMode() == binding.targetMode() ? binding.editAuthority() : binding.root();
+        return bind(source, binding.referenceStageId(), binding.referenceParent()).withBinding(binding);
+    }
+
     public ParentTraceReference bind(RefinementRootAuthority root, StageId stage, Candidate parent) {
         Objects.requireNonNull(root); Objects.requireNonNull(stage); Objects.requireNonNull(parent);
         requireOriginalSource(root,parent.payload());
@@ -49,8 +61,6 @@ public final class ParentReferenceBinder {
             && parent.payload().nativeReview().isEmpty()&&parent.payload().rootNoChangeReview().isEmpty()
             && selectedAttempts.stream().allMatch(attempt->attempt.trackerMode()==TrackerMode.LEGACY_V02)
             && parent.payload().legacyCandidateDisposition(selected.id())!=CandidateAssessment.Disposition.HARD_BLOCKED;
-        var bound=new ParentTraceReference(root,stage,parent.id(),selected.id(),sources.get(0),parent.immutableIdentity(),
-            points,parent.correspondence(),legacyClosedGuide);
         if(root.request().geometryMode()==AlignmentMode.MOVE_EXISTING_NODES) {
             if(points.size()!=root.request().selectedRange().size())throw new IllegalArgumentException("Move parent must preserve original occurrence count");
             for(var arc:parent.correspondence()) {
@@ -59,6 +69,9 @@ public final class ParentReferenceBinder {
                     throw new IllegalArgumentException("Move parent occurrence order differs from actual existing-node geometry");
             }
         }
+        var reviewedMoveGeometry=bindExactReviewedMove(root,stage,parent,way,selected.id(),points);
+        var bound=new ParentTraceReference(root,stage,parent.id(),selected.id(),sources.get(0),parent.immutableIdentity(),
+            points,parent.correspondence(),legacyClosedGuide,reviewedMoveGeometry);
         for(var arc:parent.correspondence()) {
             var target=selected.proposedNodePositions().get(way.nodeKeys().get(arc.originalOccurrence()).id());
             if(target==null)continue; // Legacy maps may be absent; lineage still binds every available occurrence.
@@ -71,6 +84,41 @@ public final class ParentReferenceBinder {
                 throw new IllegalArgumentException("Candidate-owned assignment disagrees with exact parent edge position");
         }
         return bound;
+    }
+
+    private static ReviewedMoveGeometry bindExactReviewedMove(RefinementRootAuthority root, StageId stage, Candidate parent,
+            DetachedWay way, String nativeId, List<MetricPoint> points) {
+        var request = root.request();
+        var review = parent.payload().nativeReview().orElse(null);
+        if (request.geometryMode() != AlignmentMode.MOVE_EXISTING_NODES || review == null
+                || !LegacyMoveChordAuthority.hasCollisionCapture(root.network(), request.permissions())) {
+            return null;
+        }
+        var plan = review.plan();
+        var range = request.selectedRange();
+        if (!plan.before().equals(root.network()) || !plan.selectedWayKey().equals(way.key())
+                || !plan.selectedRange().equals(range) || !plan.permissions().equals(request.permissions())
+                || !plan.metricFrame().equals(root.evidence().coordinateFrame())
+                || !plan.settingsHash().equals(request.settingsHash())
+                || plan.validation().disposition() != ValidationReport.Disposition.REVIEW_REQUIRED
+                || !plan.canonicalHash().equals(parent.immutableIdentity())
+                || plan.moveChordFacts() == null || plan.moveChordPermit() == null
+                || !plan.moveChordPermit().isPublishedFor(stage, parent.id())
+                || review.finalPointIds().filter(ids -> LegacyMoveChordAuthority.sameOccurrences(ids, way, range)).isEmpty()
+                || !plan.routeIdentity().equals(nativeId) || parent.correspondence().size() != range.size()
+                || !(plan.after().primitives().get(way.key()) instanceof DetachedWay proposed)
+                || !proposed.nodeKeys().equals(way.nodeKeys())) {
+            return null;
+        }
+        for (int index = 0; index < points.size(); index++) {
+            int occurrence = range.firstIndex() + index;
+            if (parent.correspondence().get(index).originalOccurrence() != occurrence
+                    || !(plan.after().primitives().get(proposed.nodeKeys().get(occurrence)) instanceof DetachedNode node)
+                    || plan.metricFrame().toMetric(node.coordinate()).distanceTo(points.get(index)) > 1e-7) {
+                return null;
+            }
+        }
+        return REVIEWED_MOVE_GEOMETRY;
     }
     private static void requireOriginalSource(RefinementRootAuthority root,RefinementPayload payload) {
         var source=payload.sourceSelection().orElseThrow(()->new Refused(Reason.SOURCE_PROVENANCE_UNAVAILABLE));

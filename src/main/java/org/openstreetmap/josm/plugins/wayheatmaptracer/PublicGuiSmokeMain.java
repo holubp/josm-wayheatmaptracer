@@ -497,18 +497,27 @@ public final class PublicGuiSmokeMain {
         var rootFindings=onEventThread(()->displayedFindings(preview));
         var rootGeometry=onEventThread(owner::selectedGeometry);
         requireUnchanged(fixture,original,originalUndo);
-        boolean bFirst=System.getProperty("wayheatmaptracer.guiSmoke.refinementOrder","A_B").endsWith("B_A");
+        String order = System.getProperty("wayheatmaptracer.guiSmoke.refinementOrder", "A_B");
+        boolean bFirst = order.endsWith("B_A");
+        boolean promote = "MOVE_TO_PRECISE".equals(order);
+        AlignmentMode refinedMode = promote ? AlignmentMode.PRECISE_SHAPE : requestedMode;
         var first=bFirst?StageKind.REFINE_B:StageKind.REFINE_A;
         var second=bFirst?StageKind.REFINE_A:StageKind.REFINE_B;
         checkDialogLayout(preview);
-        keyboardAndAwaitStage(report,preview,owner,bFirst?"refineB":"refineA",first);
+        if (promote) {
+            try (var admissions = PipelineAdmissionObserver.openForTesting(value -> {})) {
+                keyboardAndAwaitObservedStage(report, preview, owner, "refineA-menu", first, admissions);
+            }
+        } else keyboardAndAwaitStage(report,preview,owner,bFirst?"refineB":"refineA",first);
         checkDialogLayout(preview);
         if (onEventThread(() -> requiredNamed(preview.getContentPane(), "candidate", JComboBox.class).getItemCount() > 1)) {
             checkConstrainedDetectorKeyboard(preview, owner);
         }
         onEventThread(()->{
-            checkedMode(requestedMode,owner.currentNative().orElseThrow().operation().orElseThrow().ticket().mode());
+            checkedMode(refinedMode,owner.currentNative().orElseThrow().operation().orElseThrow().ticket().mode());
             requireExactLegacyParent(owner,rootReview,rootChoice,rootCandidate,rootGeometry);
+            if (promote && !owner.currentNative().orElseThrow().operation().orElseThrow().ticket().preciseTransition())
+                throw new IllegalStateException("Precise menu did not issue an explicit transition");
             var choices=requiredNamed(preview.getContentPane(),"candidate",JComboBox.class);
             var beforeChoice=owner.selectedChoiceIdentity();int beforeCalls=owner.actualNativeCalls();var beforeSources=ManagedTileRuntime.initializedCoordinator().stats();
             if(choices.getItemCount()>1) {
@@ -529,6 +538,7 @@ public final class PublicGuiSmokeMain {
             map.zoomTo(center.add(4*scale,-3*scale),scale*.9);
             requireOverlayGeometry(action,firstGeometry);
             requiredNamed(preview.getContentPane(),"undo",javax.swing.JButton.class).doClick();
+            checkedMode(requestedMode,owner.effectiveMode());
             if(!owner.selectedChoiceIdentity().equals(rootChoice)||!owner.selectedGeometry().equals(rootGeometry)||!displayedFindings(preview).equals(rootFindings))throw new IllegalStateException("Undo did not restore exact Legacy selection/geometry");
             var originalChoices=requiredNamed(preview.getContentPane(),"candidate",JComboBox.class);
             if(originalChoices.getItemCount()!=rootReview.choices().size())throw new IllegalStateException("Undo did not restore the complete original detector chooser");
@@ -538,6 +548,7 @@ public final class PublicGuiSmokeMain {
             }
             if(!owner.selectedChoiceIdentity().equals(initialChoice))throw new IllegalStateException("Another original detector was unavailable after Undo");
             requiredNamed(preview.getContentPane(),"redo",javax.swing.JButton.class).doClick();
+            checkedMode(refinedMode,owner.effectiveMode());
             if(!owner.selectedChoiceIdentity().equals(firstChoice)||!owner.selectedGeometry().equals(firstGeometry)
                 ||!displayedFindings(preview).equals(firstFindings))throw new IllegalStateException("Redo did not restore exact candidate/findings");
             requireOverlayGeometry(action,firstGeometry);
@@ -546,10 +557,11 @@ public final class PublicGuiSmokeMain {
         if(owner.actualNativeCalls()!=firstCalls||!ManagedTileRuntime.initializedCoordinator().stats().equals(firstSource))throw new IllegalStateException("Cached navigation performed extra native/source work");
         var firstStage=onEventThread(owner::currentStage);
         requireUnchanged(fixture,original,originalUndo);
-        clickAndAwaitStage(report,preview,owner,bFirst?"refineA":"refineB",second);
+        if (promote) pointerAndAwaitStage(preview, owner, "refineB", second);
+        else clickAndAwaitStage(report,preview,owner,bFirst?"refineA":"refineB",second);
         var plan=onEventThread(()->{
             var stage=owner.currentStage();
-            checkedMode(requestedMode,owner.currentNative().orElseThrow().operation().orElseThrow().ticket().mode());
+            checkedMode(refinedMode,owner.currentNative().orElseThrow().operation().orElseThrow().ticket().mode());
             if(!stage.parent().orElseThrow().equals(firstStage.id())||!stage.parentChoice().orElseThrow().value().equals(firstChoice))throw new IllegalStateException("Chained refinement did not pin selected parent");
             if(owner.actualNativeCalls()<=firstCalls)throw new IllegalStateException("Opposite engine was not executed");
             var actual=owner.currentNative().orElseThrow();
@@ -558,7 +570,7 @@ public final class PublicGuiSmokeMain {
             requireOverlayGeometry(action,owner.selectedGeometry());return actual.plan();
         });
         String secondOutcome=onEventThread(()->owner.currentNative().orElseThrow().operation().orElseThrow().outcome().name());
-        String appliedMode=onEventThread(()->checkedMode(requestedMode,owner.currentNative().orElseThrow().operation().orElseThrow().ticket().mode()).name());
+        String appliedMode=onEventThread(()->checkedMode(refinedMode,owner.currentNative().orElseThrow().operation().orElseThrow().ticket().mode()).name());
         var finalFindings=onEventThread(()->displayedFindings(preview));
         var finalGeometry=onEventThread(owner::selectedGeometry);String finalChoice=onEventThread(owner::selectedChoiceIdentity);
         int finalCalls=owner.actualNativeCalls();var finalSource=ManagedTileRuntime.initializedCoordinator().stats();
@@ -574,6 +586,12 @@ public final class PublicGuiSmokeMain {
         requireUnchanged(fixture,original,originalUndo);
         if(onEventThread(()->requiredNamed(preview.getContentPane(),"legacy-confirm",javax.swing.JButton.class).isVisible()))confirmStepwise(preview);
         var appliedExpected=onEventThread(()->snapshotExport(owner,requestedMode,originalCoordinates,rootChoice,rootGeometry,firstStage,firstChoice,firstGeometry));
+        String focusedArchive = null;
+        if (promote) {
+            Path focused = report.resolveSibling("stepwise-focused-reviewed.zip");
+            Files.copy(exportThroughFocusedPreview(preview), focused, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            focusedArchive = checkStepwiseArchive(focused, appliedExpected, "review-confirmed", null);
+        }
         var appliedClosed=observeClose(preview);
         onEventThread(()->{
             var apply=requiredNamed(preview.getContentPane(),"legacy-apply",javax.swing.JButton.class);
@@ -585,11 +603,11 @@ public final class PublicGuiSmokeMain {
         onEventThread(()->{
             if(preview.isDisplayable())throw new IllegalStateException("Applied review window remained open");
             if(UndoRedoHandler.getInstance().getUndoCommands().size()!=originalUndo+1)throw new IllegalStateException("Final Apply did not add exactly one command");
-            var applied=checkedAppliedGeometry(requestedMode,originalNodes,fixture.selectedWay().getNodes());
+            var applied=checkedAppliedGeometry(refinedMode,originalNodes,fixture.selectedWay().getNodes());
             if(!applied.equals(plan.finalPreviewWays().get(plan.selectedWayKey())))throw new IllegalStateException("Applied geometry differs from stored final preview");
             UndoRedoHandler.getInstance().undo();requireUnchanged(fixture,original,originalUndo);
             UndoRedoHandler.getInstance().redo();
-            var redo=checkedAppliedGeometry(requestedMode,originalNodes,fixture.selectedWay().getNodes());
+            var redo=checkedAppliedGeometry(refinedMode,originalNodes,fixture.selectedWay().getNodes());
             if(!redo.equals(applied))throw new IllegalStateException("Command Redo changed stored final coordinates");
             UndoRedoHandler.getInstance().undo();requireUnchanged(fixture,original,originalUndo);return null;
         });
@@ -643,12 +661,13 @@ public final class PublicGuiSmokeMain {
         }
         if(savedEngine==TrackerMode.LEGACY_V02&&requestedMode==AlignmentMode.PRECISE_SHAPE&&!bFirst)
             exerciseSmoothThenRefineGui(report,action,session,fixture,original,originalUndo,StageKind.REFINE_B);
+        String mixedEvidence = promote ? ",\"pointerEntry\":true,\"keyboardPreciseEntry\":true,\"focusedReviewedArchive\":\"stepwise-focused-reviewed.zip\",\"focusedReviewedArchiveSha256\":\"" + focusedArchive + "\"" : "";
         String entryEvidence = savedEngine == TrackerMode.LEGACY_V02 ? "" :
             ",\"keyboardEntry\":\"" + entryActionKey(savedEngine) + "\",\"settingsAcceptedWithoutNotice\":true";
-        writeTerminalSummary(report,"{\"schema\":\"wayheatmaptracer-public-gui-smoke-1\",\"status\":\"PASS\",\"engine\":\"LEGACY_V02\",\"savedEngine\":\""+savedEngine.name()+"\""+entryEvidence+",\"stepwise\":true,\"order\":\""+(bFirst?"B_A":"A_B")+"\",\"mode\":\""+appliedMode+"\",\"firstOutcome\":\""+firstOutcome+"\",\"secondOutcome\":\""+secondOutcome+"\",\"actualNativeCalls\":"+owner.actualNativeCalls()+",\"modeless\":true,\"cachedUndoRedo\":true,\"panZoomOverlay\":true,\"oneCommandApply\":true,\"commandUndoRedo\":true,\"cancelSettled\":true,\"nativeCancellationEntered\":true,\"nativeCancellationObserved\":true,\"nativePhysicalReturned\":true,\"noninitialLegacyParent\":true,\"allStageFindingsRestored\":true,\"archiveBuild\":\"runtime-stepwise-refinement-v1\",\"appliedArchive\":\"stepwise-applied.zip\",\"cancelledArchive\":\"stepwise-cancelled.zip\",\"appliedArchiveSha256\":\""+appliedArchive+"\",\"cancelledArchiveSha256\":\""+cancelledArchive+"\"}\n");
+        writeTerminalSummary(report,"{\"schema\":\"wayheatmaptracer-public-gui-smoke-1\",\"status\":\"PASS\",\"engine\":\"LEGACY_V02\",\"savedEngine\":\""+savedEngine.name()+"\""+entryEvidence+mixedEvidence+",\"stepwise\":true,\"order\":\""+order+"\",\"mode\":\""+appliedMode+"\",\"firstOutcome\":\""+firstOutcome+"\",\"secondOutcome\":\""+secondOutcome+"\",\"actualNativeCalls\":"+owner.actualNativeCalls()+",\"modeless\":true,\"cachedUndoRedo\":true,\"panZoomOverlay\":true,\"oneCommandApply\":true,\"commandUndoRedo\":true,\"cancelSettled\":true,\"nativeCancellationEntered\":true,\"nativeCancellationObserved\":true,\"nativePhysicalReturned\":true,\"noninitialLegacyParent\":true,\"allStageFindingsRestored\":true,\"archiveBuild\":\"runtime-stepwise-refinement-v1\",\"appliedArchive\":\"stepwise-applied.zip\",\"cancelledArchive\":\"stepwise-cancelled.zip\",\"appliedArchiveSha256\":\""+appliedArchive+"\",\"cancelledArchiveSha256\":\""+cancelledArchive+"\"}\n");
     }
 
-    private record ExpectedExport(AlignmentMode mode,
+    private record ExpectedExport(AlignmentMode rootMode,AlignmentMode mode,
             org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementModels.StageId current,
             org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementModels.CandidateId choice, String candidateIdentity,
             org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementModels.StageId root,
@@ -658,18 +677,21 @@ public final class PublicGuiSmokeMain {
             List<org.openstreetmap.josm.data.coor.EastNorth> currentGeometry, List<GeographicPoint> original,
             org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementAttemptDiagnostics.Availability availability,
             java.util.Optional<org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementOperationReceipt> receipt,
-            java.util.Optional<org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementAttemptDiagnostics> diagnostic) { }
+            java.util.Optional<org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementAttemptDiagnostics> diagnostic,
+            java.util.Map<StageId, org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementModels.Invocation> invocations) { }
     private static ExpectedExport snapshotExport(LegacyRefinementWorkflow owner,AlignmentMode mode,List<GeographicPoint> original,
             String rootChoice,List<org.openstreetmap.josm.data.coor.EastNorth> rootGeometry,
             org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementModels.Stage parent,
-            String parentChoice,List<org.openstreetmap.josm.data.coor.EastNorth> parentGeometry) {
+            String parentChoice,List<org.openstreetmap.josm.data.coor.EastNorth> parentGeometry) throws Exception {
         var stage=owner.currentStage();
         var root=parent==null?stage.id():parent.parent().orElseThrow();
         String identity=stage.candidates().stream().filter(c->c.id().equals(stage.selected())).findFirst().orElseThrow().immutableIdentity();
-        return new ExpectedExport(mode,stage.id(),stage.selected(),identity,root,rootChoice,List.copyOf(rootGeometry),
+        return new ExpectedExport(mode,owner.effectiveMode(),stage.id(),stage.selected(),identity,root,rootChoice,List.copyOf(rootGeometry),
             parent==null?null:parent.id(),parentChoice,parentGeometry==null?null:List.copyOf(parentGeometry),
             List.copyOf(owner.selectedGeometry()),List.copyOf(original),owner.attemptDiagnosticsAvailability(),
-            owner.latestAttemptDiagnostics().flatMap(d->d.pipeline()),owner.latestAttemptDiagnostics());
+            owner.latestAttemptDiagnostics().flatMap(d->d.pipeline()),owner.latestAttemptDiagnostics(),
+            mode != owner.effectiveMode() ? retainedHistory(owner).stream().filter(v -> v.invocation().isPresent())
+                .collect(java.util.stream.Collectors.toUnmodifiableMap(v -> v.id(), v -> v.invocation().orElseThrow())) : java.util.Map.of());
     }
     static void requireLatestAttemptBinding(
             java.util.Optional<org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementAttemptDiagnostics> expected,
@@ -705,6 +727,11 @@ public final class PublicGuiSmokeMain {
                 ||!availability.equals(object.getString("latestAttemptAvailability"))||!stage.equals(object.getString("currentStage"))
                 ||!choice.equals(object.getString("currentChoice"))||!geometry.equals(object.getString("currentGeometry"))
                 ||!hash.equals(object.getString("currentGeometrySha256")))throw new IllegalStateException("Review status binding differs");
+            if ("review-confirmed".equals(state)) {
+                var reviewed = object.getJsonObject("reviewed");
+                if (reviewed == null || !stage.equals(reviewed.getString("stage")) || !choice.equals(reviewed.getString("choice")))
+                    throw new IllegalStateException("Reviewed status identity differs");
+            }
             if(!object.containsKey("applied"))throw new IllegalStateException("Applied status missing");
             if(applied) {
                 var key=object.getJsonObject("applied");
@@ -736,17 +763,38 @@ public final class PublicGuiSmokeMain {
             throw unavailable;
         }
         requireClosedExportAccounting(observations[0],observations[1],observations[2],true,observations[3]!=0,observations[4]!=0,observations[5]!=0);
+        String identity = checkStepwiseArchive(path, archive, expected, state, applied);
+        DiagnosticsRegistry.setLastBundle(null);
+        onEventThread(()->{if(owner.workflowOwnedBytes()!=0||owner.registryOwnedBytes()!=0||owner.ownedBytes()!=0)throw new IllegalStateException("Retired export retained memory");return null;});
+        return identity;
+    }
+
+    private static String checkStepwiseArchive(Path path, ExpectedExport expected, String state,
+            List<GeographicPoint> applied) throws Exception {
+        return checkStepwiseArchive(path, Format15ArchiveReader.read(path), expected, state, applied);
+    }
+
+    private static String checkStepwiseArchive(Path path, Format15Archive archive, ExpectedExport expected,
+            String state, List<GeographicPoint> applied) throws Exception {
         if(archive.formatVersion()!=15||!archive.buildIdentity().equals("runtime-stepwise-refinement-v1"))throw new IllegalStateException("Export format or build identity differs");
         var bundle=new org.openstreetmap.josm.plugins.wayheatmaptracer.diagnostics.replay.format15.Format15Bundle(
             archive.buildIdentity(),archive.sourceIdentityHash(),archive.parameterHash(),archive.artifacts());
         var lineage=org.openstreetmap.josm.plugins.wayheatmaptracer.diagnostics.replay.format15.RefinementLineageCodec
             .readBound(bundle,expected.current(),expected.choice()).orElseThrow();
-        requireExportIdentity(expected.mode(),lineage.binding().mode(),expected.current().value().toString(),
+        requireExportIdentity(expected.mode(),lineage.effectiveMode(expected.current()),expected.current().value().toString(),
             lineage.binding().current().value().toString(),expected.choice().value(),lineage.binding().currentChoice().value(),
             archive.artifact(lineage.originalOsm().geometry().artifact()).isPresent(),lineage.latestAttempt().equals(expected.receipt()));
-        if(!lineage.binding().root().equals(expected.root())
+        if(lineage.binding().mode()!=expected.rootMode() || !lineage.binding().root().equals(expected.root())
             ||!lineage.latestPublication().map(p->p.diagnostic()).equals(expected.diagnostic()))
             throw new IllegalStateException("Export lineage or receipt availability differs");
+        if (!expected.invocations().isEmpty()) {
+            if (!lineage.mixedHistory().orElseThrow().invocations().equals(expected.invocations()))
+                throw new IllegalStateException("Mixed invocation mode, selected preview or edit authority differs");
+            var status = parseReviewStatus(new String(archive.artifact("review-state.json").orElseThrow().bytes(), StandardCharsets.UTF_8));
+            if (!"unavailable".equals(status.getString("nativeFrozenInputs")) || !"unavailable".equals(status.getString("chainReplay"))
+                    || archive.artifact("frozen-input.bin").isPresent())
+                throw new IllegalStateException("Mixed runtime export misstates replay availability");
+        }
         var currentStage=lineage.stages().stream().filter(v->v.id().equals(expected.current())).findFirst().orElseThrow();
         var currentCandidate=currentStage.candidates().stream().filter(v->v.id().equals(expected.choice())).findFirst().orElseThrow();
         if(!currentCandidate.immutableIdentity().equals(expected.candidateIdentity()))throw new IllegalStateException("Current candidate identity differs");
@@ -781,10 +829,7 @@ public final class PublicGuiSmokeMain {
                 if(f.length!=3||Integer.parseInt(f[0])!=i||Double.compare(Double.parseDouble(f[1]),point.latitudeDegrees())!=0
                     ||Double.compare(Double.parseDouble(f[2]),point.longitudeDegrees())!=0)throw new IllegalStateException("Applied geometry differs");}
         } else if(archive.artifact("applied-geographic.csv").isPresent())throw new IllegalStateException("Cancelled export claims applied geometry");
-        String identity=java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(path)));
-        DiagnosticsRegistry.setLastBundle(null);
-        onEventThread(()->{if(owner.workflowOwnedBytes()!=0||owner.registryOwnedBytes()!=0||owner.ownedBytes()!=0)throw new IllegalStateException("Retired export retained memory");return null;});
-        return identity;
+        return java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(path)));
     }
     private static void checkExportGeometry(Format15Archive archive,
             org.openstreetmap.josm.plugins.wayheatmaptracer.diagnostics.replay.format15.RefinementLineageCodec.Document lineage,
@@ -817,11 +862,28 @@ public final class PublicGuiSmokeMain {
         var root=history.history().get(0);var pinned=root.candidates().stream().filter(c->c.id().value().equals(choice)).findFirst().orElseThrow();
         var palette=review.originalResult().detectorAttempts().stream().filter(a->a.candidateIds().contains(actual.id())).map(a->a.sourcePalette()).distinct().toList();
         var stored=pinned.payload().nativeGeometry().stream().filter(c->c.id().equals(actual.id())).findFirst().orElseThrow();
-        var expected=new org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.ParentReferenceBinder().bind(history.authority(),root.id(),pinned);
         var receipt=owner.currentNative().orElseThrow().operation().orElseThrow();
-        if(!root.selected().value().equals(choice)||!receipt.ticket().choice().value().equals(choice)||!owner.currentStage().parentChoice().orElseThrow().value().equals(choice)
-            ||!stored.finalPreviewPoints().equals(geometry)||!pinned.nativeCandidateId().equals(actual.id())||palette.size()!=1||!pinned.sourcePalette().equals(palette.get(0))
-            ||!receipt.parentIdentity().equals(expected.canonicalIdentity()))throw new IllegalStateException("Refinement did not bind exact selected Legacy geometry/palette/identity");
+        var authority = history.authority();
+        var stage = owner.currentStage();
+        if (!root.selected().value().equals(choice) || !receipt.ticket().choice().value().equals(choice)
+                || !stage.parentChoice().orElseThrow().value().equals(choice)
+                || !stored.finalPreviewPoints().equals(geometry) || !pinned.nativeCandidateId().equals(actual.id())
+                || palette.size() != 1 || !pinned.sourcePalette().equals(palette.get(0)))
+            throw new IllegalStateException("Refinement did not retain the exact chosen Legacy geometry and palette");
+        if (receipt.ticket().preciseTransition()) {
+            var invocation = stage.invocation().orElseThrow();
+            var target = stage.targetAuthority().orElseThrow();
+            if (!invocation.parentPreviewIdentity().equals(pinned.immutableIdentity())
+                    || !invocation.parentReferenceIdentity().equals(receipt.parentIdentity())
+                    || !invocation.source().equals(org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementModels.AuthorityIdentity.of(authority))
+                    || !invocation.target().orElseThrow().equals(org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementModels.AuthorityIdentity.of(target.edit()))
+                    || target.receipt().snapshot() != owner.currentNative().orElseThrow().plan().before())
+                throw new IllegalStateException("Precise refinement did not retain the exact Move parent and new edit authority");
+        } else {
+            var expected = new org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.ParentReferenceBinder().bind(authority, root.id(), pinned);
+            if (!receipt.parentIdentity().equals(expected.canonicalIdentity()))
+                throw new IllegalStateException("Ordinary refinement did not bind the exact Legacy reference");
+        }
     }
 
     private record LaterExportSnapshot(
@@ -904,6 +966,53 @@ public final class PublicGuiSmokeMain {
         return diagnostic.map(d->d.binding().ticket().parent().equals(stage)&&d.binding().ticket().choice().equals(choice)
             &&d.binding().ticket().kind()==expected).orElse(false);
     }
+    private static void pointerAndAwaitStage(JDialog dialog, LegacyRefinementWorkflow owner,
+            String button, StageKind expected) throws Exception {
+        var ready = new CompletableFuture<Void>();
+        var activated = new AtomicBoolean();
+        Runnable check = () -> {
+            if (!activated.get()) return;
+            if (owner.busy()) {
+                requireComputingView(dialog);
+            } else if (owner.nativeSelected() && owner.currentStage().kind() == expected) {
+                ready.complete(null);
+            } else {
+                ready.completeExceptionally(new IllegalStateException("Pointer entry did not publish the opposite engine"));
+            }
+        };
+        java.beans.PropertyChangeListener changed = event -> SwingUtilities.invokeLater(check);
+        java.awt.event.ActionListener clicked = event -> {
+            activated.set(true);
+            SwingUtilities.invokeLater(check);
+        };
+        var target = onEventThread(() -> requiredNamed(dialog.getContentPane(), button, javax.swing.JButton.class));
+        var stage = onEventThread(() -> requiredNamed(dialog.getContentPane(), "stage", javax.swing.JLabel.class));
+        try {
+            var center = onEventThread(() -> {
+                target.addActionListener(clicked);
+                target.addPropertyChangeListener(changed);
+                stage.addPropertyChangeListener(changed);
+                target.scrollRectToVisible(new java.awt.Rectangle(0, 0, target.getWidth(), target.getHeight()));
+                if (!target.isShowing() || !target.isEnabled()) throw new IllegalStateException("Pointer entry unavailable");
+                var point = target.getLocationOnScreen();
+                point.translate(target.getWidth() / 2, target.getHeight() / 2);
+                return point;
+            });
+            var robot = new java.awt.Robot();
+            robot.mouseMove(center.x, center.y);
+            robot.mousePress(java.awt.event.InputEvent.BUTTON1_DOWN_MASK);
+            robot.mouseRelease(java.awt.event.InputEvent.BUTTON1_DOWN_MASK);
+            ready.get(180, TimeUnit.SECONDS);
+        } finally {
+            onEventThread(() -> {
+                target.removeActionListener(clicked);
+                target.removePropertyChangeListener(changed);
+                stage.removePropertyChangeListener(changed);
+                return null;
+            });
+        }
+    }
+
     private static void clickAndAwaitStage(Path report,JDialog dialog,LegacyRefinementWorkflow owner,String button,StageKind expected) throws Exception {
         clickAndAwaitStage(report,dialog,owner,button,expected,false);
     }
@@ -1356,6 +1465,8 @@ public final class PublicGuiSmokeMain {
         var entry = new java.util.concurrent.atomic.AtomicReference<LegacyRefinementWorkflow.NativeEntry>();
         var ready = new CompletableFuture<Void>();
         var target = onEventThread(() -> requiredNamed(dialog.getContentPane(), button, javax.swing.JButton.class));
+        var menu = target.getComponentPopupMenu();
+        javax.swing.AbstractButton operation = menu == null ? target : requiredNamed(menu, button + "-precise", JMenuItem.class);
         java.awt.event.FocusListener focusListener = new java.awt.event.FocusAdapter() {
             @Override public void focusGained(java.awt.event.FocusEvent event) { focused.complete(null); }
         };
@@ -1389,7 +1500,7 @@ public final class PublicGuiSmokeMain {
         });
         onEventThread(() -> {
             if (!target.isEnabled()) throw new IllegalStateException("Keyboard refinement is disabled");
-            target.addFocusListener(focusListener); target.addKeyListener(keyListener); target.addActionListener(actionListener);
+            target.addFocusListener(focusListener); target.addKeyListener(keyListener); operation.addActionListener(actionListener);
             requiredNamed(dialog.getContentPane(), "quality", javax.swing.JTextArea.class).getDocument().addDocumentListener(documentListener);
             requiredNamed(dialog.getContentPane(), "stage", javax.swing.JLabel.class).addPropertyChangeListener(listener);
             requiredNamed(dialog.getContentPane(), "refineA", javax.swing.JButton.class).addPropertyChangeListener(listener);
@@ -1404,6 +1515,17 @@ public final class PublicGuiSmokeMain {
             robot.keyPress(java.awt.event.KeyEvent.VK_SPACE);
             robot.keyRelease(java.awt.event.KeyEvent.VK_SPACE);
             keyDelivered.get(30, TimeUnit.SECONDS);
+            if (menu != null) {
+                robot.waitForIdle();
+                onEventThread(() -> {
+                    var selected = javax.swing.MenuSelectionManager.defaultManager().getSelectedPath();
+                    if (!menu.isShowing() || selected.length == 0 || selected[selected.length - 1] != operation)
+                        throw new IllegalStateException("Precise menu item was not selected by keyboard");
+                    return null;
+                });
+                robot.keyPress(java.awt.event.KeyEvent.VK_ENTER);
+                robot.keyRelease(java.awt.event.KeyEvent.VK_ENTER);
+            }
             ready.get(180, TimeUnit.SECONDS);
             onEventThread(() -> {
                 var nativeReview = owner.currentNative();
@@ -1421,7 +1543,7 @@ public final class PublicGuiSmokeMain {
             } catch (Exception diagnosticFailure) { failure.addSuppressed(diagnosticFailure); }
             throw failure;
         } finally {
-            onEventThread(() -> { target.removeFocusListener(focusListener); target.removeKeyListener(keyListener); target.removeActionListener(actionListener);
+            onEventThread(() -> { target.removeFocusListener(focusListener); target.removeKeyListener(keyListener); operation.removeActionListener(actionListener);
                 requiredNamed(dialog.getContentPane(), "quality", javax.swing.JTextArea.class).getDocument().removeDocumentListener(documentListener);
                 requiredNamed(dialog.getContentPane(), "stage", javax.swing.JLabel.class).removePropertyChangeListener(listener);
                 requiredNamed(dialog.getContentPane(), "refineA", javax.swing.JButton.class).removePropertyChangeListener(listener); return null; });
@@ -2202,6 +2324,9 @@ public final class PublicGuiSmokeMain {
         }
         if(progress==null||progress.isModal()||!requiredNamed(progress.getContentPane(),"refinement-cancel",javax.swing.JButton.class).isShowing())
             throw new IllegalStateException("Modeless optional-work progress and Cancel are unavailable");
+        var metrics=requiredNamed(progress.getContentPane(),"refinement-progress-metrics",javax.swing.JTextArea.class);
+        if(!metrics.isShowing()||metrics.isEditable()||!metrics.getLineWrap()||metrics.getText().isBlank())
+            throw new IllegalStateException("Refinement progress metrics are unavailable");
         if(!hasEnabledDiagnosticsExport(MainApplication.getMenu().moreToolsMenu))throw new IllegalStateException("Diagnostics menu is inaccessible during optional work");
     }
 
@@ -2861,6 +2986,54 @@ public final class PublicGuiSmokeMain {
         return null;
     }
     private static Path exportThroughActualMenu() throws Exception {
+        return observeExport(() -> onEventThread(() -> {
+            var item = diagnosticsExportItem(MainApplication.getMenu().moreToolsMenu);
+            if (item == null) throw new IllegalStateException("Actual diagnostics menu is unavailable");
+            item.doClick();
+            return null;
+        }));
+    }
+
+    private static Path exportThroughFocusedPreview(JDialog dialog) throws Exception {
+        var focused = new CompletableFuture<Void>();
+        var control = onEventThread(() -> requiredNamed(dialog.getContentPane(), "legacy-apply", javax.swing.JButton.class));
+        var listener = new java.awt.event.FocusAdapter() {
+            @Override public void focusGained(java.awt.event.FocusEvent event) { focused.complete(null); }
+        };
+        int[] keys = onEventThread(() -> {
+            if (!dialog.isShowing() || dialog.isModal()) throw new IllegalStateException("Modeless review is unavailable");
+            var input = dialog.getRootPane().getInputMap(javax.swing.JComponent.WHEN_IN_FOCUSED_WINDOW);
+            var strokes = java.util.Arrays.stream(input.allKeys())
+                .filter(key -> "wayheatmaptracer:export-diagnostics".equals(input.get(key))).toList();
+            if (strokes.size() != 1) throw new IllegalStateException("Preview export shortcut is unavailable or ambiguous");
+            var stroke = strokes.get(0);
+            if (!javax.swing.KeyStroke.getKeyStroke(java.awt.event.KeyEvent.VK_D,
+                    java.awt.event.InputEvent.ALT_DOWN_MASK | java.awt.event.InputEvent.CTRL_DOWN_MASK
+                    | java.awt.event.InputEvent.SHIFT_DOWN_MASK).equals(stroke))
+                throw new IllegalStateException("Unexpected isolated preview export shortcut");
+            control.addFocusListener(listener);
+            control.scrollRectToVisible(new java.awt.Rectangle(0, 0, control.getWidth(), control.getHeight()));
+            dialog.toFront();
+            if (control.isFocusOwner()) focused.complete(null); else control.requestFocusInWindow();
+            return new int[] {java.awt.event.KeyEvent.VK_CONTROL, java.awt.event.KeyEvent.VK_ALT,
+                java.awt.event.KeyEvent.VK_SHIFT, stroke.getKeyCode()};
+        });
+        try {
+            focused.get(30, TimeUnit.SECONDS);
+            return observeExport(() -> {
+                if (!onEventThread(() -> dialog.isFocused() && control.isFocusOwner()))
+                    throw new IllegalStateException("Diagnostics shortcut did not start in the preview");
+                var robot = new java.awt.Robot();
+                for (int key : keys) robot.keyPress(key);
+                for (int i = keys.length - 1; i >= 0; i--) robot.keyRelease(keys[i]);
+                return null;
+            });
+        } finally {
+            onEventThread(() -> { control.removeFocusListener(listener); return null; });
+        }
+    }
+
+    private static Path observeExport(Callable<Void> invoke) throws Exception {
         var exported=new CompletableFuture<Path>();
         AWTEventListener listener=event->{if(event instanceof WindowEvent e&&e.getID()==WindowEvent.WINDOW_OPENED&&e.getWindow() instanceof JDialog dialog&&dialog.isModal()) {
             var fields=new ArrayList<javax.swing.JTextField>();collectTextFields(dialog.getContentPane(),fields);
@@ -2869,7 +3042,7 @@ public final class PublicGuiSmokeMain {
             SwingUtilities.invokeLater(dialog::dispose);
         }};
         Toolkit.getDefaultToolkit().addAWTEventListener(listener,AWTEvent.WINDOW_EVENT_MASK);
-        try{onEventThread(()->{var item=diagnosticsExportItem(MainApplication.getMenu().moreToolsMenu);if(item==null)throw new IllegalStateException("Actual diagnostics menu is unavailable");item.doClick();return null;});return exported.get(30,TimeUnit.SECONDS);}
+        try { invoke.call(); return exported.get(30, TimeUnit.SECONDS); }
         finally{Toolkit.getDefaultToolkit().removeAWTEventListener(listener);}
     }
     private static void collectTextFields(Container parent,List<javax.swing.JTextField> fields) {

@@ -9,6 +9,20 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.*;
 
 /** Phase changes share actual spent work and the existing physical operation owner. */
 class GeometryWorkContextPhaseTest {
+    @Test void progressReportsOnlyCompletedDebitBlocksAcrossPhaseViews() throws Exception {
+        try (var owner = AttemptMemoryLedger.production().rootOwner()) {
+            var work = new GeometryWorkContext(8192, 4096, Long.MAX_VALUE, CancellationProbe.NONE, owner);
+            var observed = GeometryWorkContext.class.getMethod("observedVisits");
+            for (int i = 0; i < 16; i++) work.visit(GeometryWorkContext.Kind.HASH, 256);
+            assertEquals(4096L, observed.invoke(work));
+            var next = phase(work, 8192);
+            for (int i = 0; i < 15; i++) next.visit(GeometryWorkContext.Kind.MAP, 256);
+            assertEquals(4096L, observed.invoke(next));
+            assertEquals(4096L, observed.invoke(work));
+            assertEquals(7938L, next.visits());
+        }
+    }
+
     private static GeometryWorkContext phase(GeometryWorkContext original,long ceiling) throws Exception {
         try{return (GeometryWorkContext)GeometryWorkContext.class.getMethod("phaseView",long.class).invoke(original,ceiling);}
         catch(InvocationTargetException failure){if(failure.getCause() instanceof RuntimeException runtime)throw runtime;throw failure;}

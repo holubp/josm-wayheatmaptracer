@@ -31,15 +31,19 @@ public final class RefinementSmoothingAdapter {
         private final LongScaleNormalFairing.OwnedCaptureRequest proposal;
         private final SmoothingModels.NativeFacts inheritedFacts;
         private final long outputBytes;
+        private final boolean overridableEditRefusal;
         Result(List<MetricPoint> points,Optional<AlignmentEditPlan> plan,Receipt receipt,
-                Optional<Assessment> assessment,AttemptMemoryLedger.Owner owner,LongScaleNormalFairing.OwnedCaptureRequest proposal,SmoothingModels.NativeFacts inheritedFacts,long outputBytes){
+                Optional<Assessment> assessment,AttemptMemoryLedger.Owner owner,LongScaleNormalFairing.OwnedCaptureRequest proposal,
+                SmoothingModels.NativeFacts inheritedFacts,long outputBytes,boolean overridableEditRefusal){
             this.points=points;this.plan=plan;this.receipt=receipt;this.assessment=assessment;this.owner=owner;this.proposal=proposal;this.inheritedFacts=inheritedFacts;this.outputBytes=outputBytes;
+            this.overridableEditRefusal=overridableEditRefusal;
         }
         public List<MetricPoint> points(){return points;}
         public Optional<AlignmentEditPlan> plan(){return plan;}
         public Receipt receipt(){return receipt;}
         public Optional<Assessment> assessment(){return assessment;}
         public SmoothingModels.NativeFacts inheritedFacts(){return inheritedFacts;}
+        public boolean overridableEditRefusal(){return overridableEditRefusal;}
         long publicationWorkspaceBytes() {
             // Detached inventory copies, projected point/assignment wrappers and the single payload.
             return Math.addExact(524_288L+1024L*points.size(),outputBytes);
@@ -47,8 +51,14 @@ public final class RefinementSmoothingAdapter {
         @Override public void close(){if(proposal!=null)proposal.close();if(owner!=null)owner.close();}
     }
     public Result smooth(SmoothingModels.Parent parent,SmoothingModels.Preset strength,GeometryWorkContext work,CancellationProbe cancellation) {
+        return smooth(parent,strength,work,cancellation,Optional.empty());
+    }
+    public Result smooth(SmoothingModels.Parent parent,SmoothingModels.Preset strength,GeometryWorkContext work,
+            CancellationProbe cancellation,Optional<RefinementEditOverride> editOverride) {
         Objects.requireNonNull(parent);Objects.requireNonNull(strength);Objects.requireNonNull(work);Objects.requireNonNull(cancellation);
+        editOverride.ifPresent(grant -> grant.requireMatches(parent.ticket(),parent.reference()));
         long started=work.visits(),proposalWork=0;int trials=0;
+        boolean overridableEditRefusal=false;
         LongScaleNormalFairing.OwnedCaptureRequest proposal=null;AttemptMemoryLedger.Owner owner=null;
         try(var scope=PostprocessingValidationWork.open(work)) {
             cancellation.checkpoint();PostprocessingValidationWork.visit();current(parent);
@@ -56,7 +66,7 @@ public final class RefinementSmoothingAdapter {
                     ||parent.nativeFacts().nativeDisposition().filter(d->d==ValidationReport.Disposition.HARD_BLOCKED).isPresent())
                 return retained(parent,strength,Outcome.RETAINED_UNSAFE,work.visits()-started,0,0,"parent-hard-failure");
             // Existing adaptRefinement explicitly has no qualified copy-destination materializer.
-            if(!parent.reference().root().request().permissions().sharedNodeDisconnectionIntent().isEmpty())
+            if(!parent.reference().editAuthority().request().permissions().sharedNodeDisconnectionIntent().isEmpty())
                 return retained(parent,strength,Outcome.RETAINED_UNSAFE,work.visits()-started,0,0,"disconnection-materialization-unavailable");
             parent.reference().requireComplete();
             var ref=parent.baselineReference();
@@ -94,22 +104,26 @@ public final class RefinementSmoothingAdapter {
                     Assessment assessed;
                     AlignmentEditPlan plan;
                     try {
-                        var evaluated=assessTrial(parent,candidate,work,cancellation,sourceCells,assessmentScratch,graphScratch);
-                        if(evaluated.quality().disposition()==FinalGeometryEvaluator.Disposition.HARD_BLOCKED)continue;
+                        var evaluated=assessTrial(parent,candidate,work,cancellation,sourceCells,assessmentScratch,graphScratch,editOverride);
+                        if(evaluated.quality().disposition()==FinalGeometryEvaluator.Disposition.HARD_BLOCKED) {
+                            overridableEditRefusal|=evaluated.overridableEditRefusal();
+                            continue;
+                        }
                         assessed=inheritReview(parent,evaluated);
                         try(var scratch=work.reserve("baseline-smoothing-plan-scratch",graphScratch);
                             var growing=PostprocessingValidationWork.openGrowingScratch(work)) {
-                            plan=new ModernSingleWayEditPlanAdapter().adaptPostprocessed(parent,assessed.evaluated(),work,assessed.inheritedValidation());
+                            plan=new ModernSingleWayEditPlanAdapter().adaptPostprocessed(parent,assessed.evaluated(),work,assessed.inheritedValidation(),editOverride);
                         }
                     }
                     catch(IllegalArgumentException unsafe){continue;}
                     cancellation.checkpoint();PostprocessingValidationWork.visit();current(parent);
                     var receipt=receipt(parent,strength,Outcome.CHANGED,work.visits()-started,proposalWork,trials,scale,scale==1?"accepted":"safety-backtrack");
-                    var result=new Result(assessed.candidate().points(),Optional.of(plan),receipt,Optional.of(assessed),owner,proposal,parent.nativeFacts(),outputBytes);
+                    var result=new Result(assessed.candidate().points(),Optional.of(plan),receipt,Optional.of(assessed),owner,proposal,parent.nativeFacts(),outputBytes,false);
                     retained.adopt(result);owner=null;proposal=null;return result;
                 }
             }
-            return retained(parent,strength,Outcome.RETAINED_UNSAFE,work.visits()-started,proposalWork,trials,"whole-output-safety");
+            return retained(parent,strength,Outcome.RETAINED_UNSAFE,work.visits()-started,proposalWork,trials,
+                    "whole-output-safety",overridableEditRefusal);
         } catch(java.util.concurrent.CancellationException cancelled) {
             return retained(parent,strength,Outcome.RETAINED_CANCELLED,work.visits()-started,proposalWork,trials,"cancelled");
         } catch(GeometryWorkContext.LimitReached|AttemptMemoryLedger.ResourceLimitException|ArithmeticException limited) {
@@ -139,14 +153,14 @@ public final class RefinementSmoothingAdapter {
     }
     private static ParentBackedComposer.Assessed assessTrial(SmoothingModels.Parent parent,
             ParentBackedComposer.Composed candidate,GeometryWorkContext work,CancellationProbe cancellation,
-            ImageCostField.SegmentSupportBudget sourceCells,long assessmentScratch,long graphScratch) {
+            ImageCostField.SegmentSupportBudget sourceCells,long assessmentScratch,long graphScratch,Optional<RefinementEditOverride> editOverride) {
         // Evaluation and topology are sequential within the composer. Its common detached
         // original geometry and protected assignments are covered by the graph/point workspace.
         try(var scratch=work.reserve("baseline-smoothing-evaluation-scratch",
                     Math.addExact(Math.max(assessmentScratch,graphScratch),1024L*candidate.points().size()));
             var growing=PostprocessingValidationWork.openGrowingScratch(work);
             var routeSamples=parent.image().memoizeRouteSamples(work)) {
-            return new ParentBackedComposer().assessSmoothing(parent,candidate,work,cancellation,sourceCells);
+            return new ParentBackedComposer().assessSmoothing(parent,candidate,work,cancellation,sourceCells,editOverride);
         }
     }
     private static final class StaleSource extends IllegalStateException { }
@@ -160,7 +174,12 @@ public final class RefinementSmoothingAdapter {
             "postprocessing-final-slots-v1",outcome,work,proposal,trials,scale,reason,parent.ticket().mode());
     }
     private static Result retained(SmoothingModels.Parent parent,SmoothingModels.Preset strength,Outcome outcome,long work,long proposal,int trials,String reason) {
-        return new Result(parent.reference().points(),Optional.empty(),receipt(parent,strength,outcome,work,proposal,trials,0,reason),Optional.empty(),null,null,parent.nativeFacts(),0);
+        return retained(parent,strength,outcome,work,proposal,trials,reason,false);
+    }
+    private static Result retained(SmoothingModels.Parent parent,SmoothingModels.Preset strength,Outcome outcome,
+            long work,long proposal,int trials,String reason,boolean overridableEditRefusal) {
+        return new Result(parent.reference().points(),Optional.empty(),receipt(parent,strength,outcome,work,proposal,trials,0,reason),
+                Optional.empty(),null,null,parent.nativeFacts(),0,overridableEditRefusal);
     }
     private static List<MetricPoint> backtrack(List<MetricPoint> parent,List<MetricPoint> requested,double scale,GeometryWorkContext work) {
         var points=new ArrayList<MetricPoint>(parent.size());
@@ -183,15 +202,15 @@ public final class RefinementSmoothingAdapter {
         return new Assessment(new ParentBackedComposer.Assessed(assessed.candidate(),q,assessed.topologyFindings(),assessed.copies()),facts.nativeValidation());
     }
     private static long graphUnits(SmoothingModels.Parent parent,GeometryWorkContext work) {
-        long units=parent.reference().root().network().primitives().size();
-        for(var primitive:parent.reference().root().network().primitives().values()) {
+        long units=parent.reference().editAuthority().network().primitives().size();
+        for(var primitive:parent.reference().editAuthority().network().primitives().values()) {
             work.visit(GeometryWorkContext.Kind.BIND,1);
             units=Math.addExact(units,primitive.tags().size());
             if(primitive instanceof DetachedWay way)units=Math.addExact(units,way.nodeKeys().size());
             if(primitive instanceof DetachedRelation relation)units=Math.addExact(units,relation.members().size());
         }
-        for(var refs:parent.reference().root().network().incomingReferrerWatches().values()){work.visit(GeometryWorkContext.Kind.BIND,1);units=Math.addExact(units,refs.size());}
-        for(var region:List.of(parent.evidence().decisionRegion(),parent.evidence().evidenceRegion(),parent.reference().root().network().closure().editRegion(),parent.reference().root().network().closure().collisionEnvelope()))
+        for(var refs:parent.reference().editAuthority().network().incomingReferrerWatches().values()){work.visit(GeometryWorkContext.Kind.BIND,1);units=Math.addExact(units,refs.size());}
+        for(var region:List.of(parent.evidence().decisionRegion(),parent.evidence().evidenceRegion(),parent.reference().editAuthority().network().closure().editRegion(),parent.reference().editAuthority().network().closure().collisionEnvelope()))
             for(var polygon:region.polygons()){work.visit(GeometryWorkContext.Kind.BIND,1);units=Math.addExact(units,polygon.size());}
         return units;
     }

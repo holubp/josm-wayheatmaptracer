@@ -17,21 +17,30 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.model.LocalMetricFrame;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.MetricPoint;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.MetricRegion;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.PrimitiveKey;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.PostprocessingValidationWork;
 
 /**
  * Repeatable bounded query for live ways intersecting a detached collision envelope.
  *
  * <p>The query scans {@link DataSet#allPrimitives()} directly so every visited primitive and
  * segment is charged to an explicit budget. Snapshot producers and live validators must use the
- * same {@link #DEFINITION} and store its version in the closure descriptor. Geographic segments
+ * same query definition and store its version in the closure descriptor. Geographic segments
  * are clipped to the certified frame domain before the affine local-metric conversion, including
  * across the antimeridian. A remote segment therefore cannot fail merely because its endpoints
  * lie outside that domain.</p>
  */
 public final class CollisionEnvelopeQuery {
-    /** The one query contract understood by the v0.22 live validator. */
+    /** The standard query contract understood by the v0.22 live validator. */
     public static final Definition DEFINITION = new Definition(
         "live-collision-envelope-v2", 250_000, 1_000_000);
+    static final Definition ORIGINAL_LEGACY_MOVE = new Definition(
+        "live-collision-envelope-legacy-move-v1", DEFINITION.maximumExaminedPrimitives(),
+        DEFINITION.maximumExaminedSegments());
+
+    /** Version emitted only by the bound original Legacy Move capture and its recapture. */
+    public static boolean isOriginalLegacyMove(String version) {
+        return ORIGINAL_LEGACY_MOVE.version().equals(version);
+    }
 
     private static final double DEGREES_EPSILON = 1e-12;
     private static final double[] LONGITUDE_SHIFTS = {-360.0, 0.0, 360.0};
@@ -93,6 +102,7 @@ public final class CollisionEnvelopeQuery {
         int segmentCount = 0;
         Set<PrimitiveKey> intersectingWays = new LinkedHashSet<>();
         for (OsmPrimitive primitive : dataSet.allPrimitives()) {
+            PostprocessingValidationWork.visit();
             primitiveCount = chargedIncrement(primitiveCount, definition.maximumExaminedPrimitives(),
                 "primitive");
             if (!(primitive instanceof Way way) || way.isDeleted()) {
@@ -120,12 +130,14 @@ public final class CollisionEnvelopeQuery {
                 appendIncompleteDetail(incompleteDetail, "fewer-than-two-nodes");
             }
             for (Node node : nodes) {
+                PostprocessingValidationWork.visit();
                 if (!node.isLatLonKnown()) {
                     incompleteGeometry = true;
                     appendIncompleteDetail(incompleteDetail, "unknown-node-" + node.getUniqueId());
                 }
             }
             for (int index = 1; index < nodes.size(); index++) {
+                PostprocessingValidationWork.visit();
                 Node start = nodes.get(index - 1);
                 Node end = nodes.get(index);
                 if (!start.isLatLonKnown() || !end.isLatLonKnown()) {

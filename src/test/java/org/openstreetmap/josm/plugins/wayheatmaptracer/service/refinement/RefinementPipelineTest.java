@@ -13,8 +13,165 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.Refine
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.*;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileGeneration;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.FinalGeometryEvaluator;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.GeometryWorkContext;
 
 class RefinementPipelineTest {
+    @Test void shapeOnlyIntervalResourceRefusalKeepsTheOrdinaryCompositionAndMarksItPartial() {
+        var parent = moveParentWithInteriorCutAndTwoRidges();
+        var ticket = ticket(parent, TrackerMode.CORRIDOR_AWARE);
+        var budget = RefinementPipeline.OperationBudget.production(TraceBudgets.defaults());
+        var ledger = AttemptMemoryLedger.production();
+        try (var owner = ledger.rootOwner()) {
+            var work = new GeometryWorkContext(0,owner.limitBytes(),budget.finalDeadlineNanos(),CancellationProbe.NONE,owner);
+            var result = new RefinementPipeline().run(ticket,parent,plan(ticket,parent,true),
+                    new RefinementPipeline.Adapters(sources(parent),RefinementPipeline.productionRunner(),owner),
+                    budget,CancellationProbe.NONE,CancellationProbe.NONE,work,ignored -> {});
+            var whole = result.attempts().stream().filter(a -> a.kind()==RefinementPipeline.AttemptKind.WHOLE)
+                    .findFirst().orElseThrow().run().orElseThrow();
+            assertEquals(Optional.of(ParentTraceReference.Unavailable.FROZEN_INTERIOR),whole.unavailable());
+            assertEquals(0,whole.nativeCalls());
+            assertFalse(result.attempts().stream().anyMatch(a -> a.kind()==RefinementPipeline.AttemptKind.FROZEN));
+            var locals = result.attempts().stream().filter(a -> a.kind()==RefinementPipeline.AttemptKind.INTERVAL).toList();
+            assertEquals(List.of(new OccurrenceRange(0,2),new OccurrenceRange(2,4)),
+                    locals.stream().map(RefinementPipeline.Attempt::range).toList());
+            for (var local : locals) {
+                var finalized = local.run().orElseThrow().finalized().orElseThrow();
+                assertFalse(finalized.inference().alternativesTruncated());
+                assertTrue(finalized.routes().stream()
+                        .anyMatch(route -> route.quality().disposition()!=FinalGeometryEvaluator.Disposition.HARD_BLOCKED));
+            }
+            var first = locals.get(0).run().orElseThrow().finalized().orElseThrow();
+            assertTrue(first.routes().stream().anyMatch(route -> RefinementPipeline.isShapeOnly(route.quality())),
+                    () -> first.routes().stream().map(route -> route.quality().findings()).toList().toString());
+            assertTrue(work.observedLimitRefusal(),"The optional placement must attempt admission");
+            assertEquals(Outcome.PARTIAL,result.outcome());
+            assertTrue(result.truncated());
+
+            var stored = result.candidates().get(0);
+            assertEquals(5,stored.assessed().candidate().points().size());
+            assertEquals(parent.occurrencePosition(2),stored.assessed().candidate().points().get(2));
+            assertEquals(2,stored.sourceSpans().size());
+            assertTrue(stored.sourceSpans().stream().allMatch(span -> span.nativeProvenance().orElseThrow().moveFit().isEmpty()));
+            var accepted = new ModernSingleWayEditPlanAdapter().adaptRefinement(parent,stored.assessed(),
+                    parent.root().evidence(),ticket,Optional.empty());
+            assertEquals(5,accepted.finalPreviewWays().get(accepted.selectedWayKey()).size());
+        }
+        assertEquals(0,ledger.currentBytes());
+    }
+
+    private static ParentTraceReference moveParentWithInteriorCutAndTwoRidges() {
+        var base = RefinementParentFixtures.authority(AlignmentMode.MOVE_EXISTING_NODES);
+        var e = base.evidence();
+        var frame = e.coordinateFrame();
+        var field = e.fields().get("native");
+        int width = field.width(), height = field.height();
+        var scalar = new double[width * height];
+        var valid = new boolean[scalar.length];
+        Arrays.fill(valid, true);
+        for (int y=0; y<height; y++) for (int x=0; x<width; x++) {
+            double fraction = Math.max(0, Math.min(1,(x-20)/60.));
+            double bend = 50 + 5.8*Math.pow(Math.sin(Math.PI*fraction),4);
+            scalar[y*width+x] = .02 + Math.max(.98*Math.exp(-.5*Math.pow((y-50)/1.16,2)),
+                    .93*Math.exp(-.5*Math.pow((y-bend)/1.25,2)));
+        }
+        var evidence = new EvidenceSnapshot("interval-move-ridges",frame,e.transform(),e.resolution(),
+                e.decisionRegion(),e.evidenceRegion(),Map.of("native",
+                    new ScalarEvidenceField(width,height,scalar,valid,field.lineage())),e.sourceIdentity());
+        var before = base.network();
+        var r = base.request();
+        var way = (DetachedWay) before.primitives().get(r.selectedWayKey());
+        var cut = way.nodeKeys().get(2);
+        var closure = before.closure();
+        var nodes = new LinkedHashMap<>(before.primitives());
+        var offCentre = way.nodeKeys().get(1);
+        nodes.put(offCentre,new DetachedNode(offCentre,frame.toGeographic(new MetricPoint(35,49.15)),Map.of(),false,false));
+        var fixed = new HashSet<>(closure.protectedExistingNodeKeys());
+        fixed.add(cut);
+        var editable = new HashSet<>(closure.editableExistingKeys());
+        editable.remove(cut);
+        var movable = new HashSet<>(closure.movableExistingNodeKeys());
+        movable.remove(cut);
+        var intervalClosure = new ClosureDescriptor(closure.scope(),closure.queryVersion(),nodes.keySet(),editable,movable,
+                fixed,Set.of(),closure.editableWayOccurrences(),List.of(),closure.collisionEnvelope(),closure.editRegion(),false,true,true,true);
+        var network = new NetworkSnapshot("interval-move-source",SnapshotRole.CAPTURED_BEFORE,before.datasetIdentity(),
+                before.sourceGeneration(),intervalClosure,nodes,before.incomingReferrerWatches());
+        var points = way.nodeKeys().stream().map(k -> frame.toMetric(((DetachedNode) nodes.get(k)).coordinate())).toList();
+        var profiles = new org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.probabilistic.ProbabilisticProfileFactory()
+                .profileChainage(points,r.configuredSampleStepMeters());
+        var request = new TraceRequest(way.key(),r.selectedRange(),r.engine(),r.geometryMode(),r.permissions(),r.budgets(),
+                evidence.snapshotId(),evidence.canonicalHash(),network.snapshotId(),network.canonicalHash(),r.settingsHash(),
+                r.parameterHash(),r.samplerId(),r.configuredSampleStepMeters(),profiles,evidence.resolution());
+        var root = new RefinementRootAuthority(network,request,evidence,base.effectiveConfig(),base.projectionCode(),base.sourceIdentity());
+        var arcs = List.of(new ParentArc(0,0,0),new ParentArc(1,1,0),new ParentArc(2,2,0),new ParentArc(3,3,0),new ParentArc(4,3,1));
+        return new ParentTraceReference(root,new StageId(UUID.randomUUID()),new CandidateId("protected-cut"),"protected-cut",
+                "blue","protected-cut",points,arcs);
+    }
+
+    @Test void shapeRetryRequiresACompletedMoveRouteWithOnlyTheShapeHardFinding() {
+        var parent = ParentBackedComposerTest.parent(AlignmentMode.MOVE_EXISTING_NODES);
+        var candidate = new ParentBackedComposer().compose("shape-only", parent, List.of());
+        var source = new RefinementSourcePlanner.SourceRequest("blue", "blue", false, "");
+        var shape = FinalGeometryEvaluator.FindingCode.PRECISE_SHAPE_REQUIRED;
+        var lowConfidence = FinalGeometryEvaluator.FindingCode.INSUFFICIENT_DIRECT_SUPPORT;
+        var review = new FinalGeometryEvaluator.Finding(lowConfidence, FinalGeometryEvaluator.Severity.REVIEW, 0, 1, 0);
+        var onlyShape = new FinalGeometryEvaluator.Finding(shape, FinalGeometryEvaluator.Severity.HARD_BLOCK, 0, 1, 0);
+
+        var move = new OperationTicket(new SessionId(UUID.randomUUID()), 1, new StageId(UUID.randomUUID()),
+                new CandidateId("parent"), TrackerMode.CORRIDOR_AWARE, AlignmentMode.MOVE_EXISTING_NODES);
+        var precise = new OperationTicket(move.session(), 2, move.parent(), move.choice(),
+                move.engine(), AlignmentMode.PRECISE_SHAPE);
+        var refused = assessed(candidate, List.of(review, onlyShape), FinalGeometryEvaluator.Disposition.HARD_BLOCKED);
+        var sibling = assessed(candidate, List.of(review), FinalGeometryEvaluator.Disposition.REVIEW_REQUIRED);
+        var retained = new RefinementPipeline.Retained(sibling, List.of(source));
+        var complete = shapeResult(Outcome.COMPLETE, source, List.of(refused, sibling), List.of(retained),
+                Optional.of(TraceWorkUsage.none()));
+        var actual = RefinementPipeline.shapeRefusal(move, complete).orElseThrow();
+        assertEquals(shape, actual.reason());
+        assertEquals(candidate.id(), actual.candidateId());
+        assertEquals(source, actual.source());
+        assertEquals(List.of(retained), complete.candidates());
+        assertTrue(RefinementPipeline.shapeRefusal(precise, complete).isEmpty());
+
+        // An independently assessed route remains a factual option even if a later sibling hits the budget.
+        var partial = shapeResult(Outcome.RESOURCE_LIMIT, source, List.of(refused), List.of(),
+                Optional.of(TraceWorkUsage.none()));
+        assertTrue(RefinementPipeline.shapeRefusal(move, partial).isPresent());
+        for (var outcome : List.of(Outcome.CANCELLED, Outcome.STALE, Outcome.FAILED)) {
+            assertTrue(RefinementPipeline.shapeRefusal(move,
+                    shapeResult(outcome, source, List.of(refused), List.of(), Optional.of(TraceWorkUsage.none()))).isEmpty(), outcome.name());
+        }
+        assertTrue(RefinementPipeline.shapeRefusal(move,
+                shapeResult(Outcome.RESOURCE_LIMIT, source, List.of(refused), List.of(), Optional.empty())).isEmpty());
+
+        for (var extra : List.of(FinalGeometryEvaluator.FindingCode.PROTECTED_ASSIGNMENT_MISMATCH,
+                FinalGeometryEvaluator.FindingCode.PREJUNCTION_CROSSING,
+                FinalGeometryEvaluator.FindingCode.CONTEXT_PROOF_UNAVAILABLE,
+                FinalGeometryEvaluator.FindingCode.OPTIMIZER_FAILURE)) {
+            var unrelated = new FinalGeometryEvaluator.Finding(extra, FinalGeometryEvaluator.Severity.HARD_BLOCK, 0, 1, 0);
+            for (var findings : List.of(List.of(unrelated), List.of(onlyShape, unrelated))) {
+                var mixed = assessed(candidate, findings, FinalGeometryEvaluator.Disposition.HARD_BLOCKED);
+                assertTrue(RefinementPipeline.shapeRefusal(move, shapeResult(Outcome.NO_USABLE_RESULT, source,
+                        List.of(mixed), List.of(), Optional.of(TraceWorkUsage.none()))).isEmpty(), extra.name());
+            }
+        }
+        assertTrue(RefinementPipeline.shapeRefusal(move,
+                shapeResult(Outcome.PARTIAL, source, List.of(sibling), List.of(retained), Optional.of(TraceWorkUsage.none()))).isEmpty());
+        assertTrue(RefinementPipeline.shapeRefusal(move,
+                shapeResult(Outcome.RESOURCE_LIMIT, source, List.of(), List.of(), Optional.of(TraceWorkUsage.none()))).isEmpty());
+    }
+
+    private static ParentBackedComposer.Assessed assessed(ParentBackedComposer.Composed candidate,
+            List<FinalGeometryEvaluator.Finding> findings, FinalGeometryEvaluator.Disposition disposition) {
+        var quality = new FinalGeometryEvaluator.Result(candidate.id(), disposition, findings, 10, 10, 0, 0, 0);
+        return new ParentBackedComposer.Assessed(candidate, quality, List.of());
+    }
+
+    private static RefinementPipeline.Result shapeResult(Outcome outcome, RefinementSourcePlanner.SourceRequest source,
+            List<ParentBackedComposer.Assessed> assessed, List<RefinementPipeline.Retained> retained, Optional<TraceWorkUsage> work) {
+        return new RefinementPipeline.Result(outcome, retained, List.of(), work, false, List.of(), Optional.empty(),
+                List.of(new RefinementPipeline.SourceOutcome(source, assessed, List.of())));
+    }
+
     @Test void scalarPreparationDoesNotReserveUncreatedAssembledCandidates() {
         var parent=ParentBackedComposerTest.parent(AlignmentMode.PRECISE_SHAPE);
         var ticket=ticket(parent,TrackerMode.PROBABILISTIC);
@@ -266,8 +423,19 @@ class RefinementPipelineTest {
                 assertSame(parent.root().network(),nativeRun.reference().root().network());assertEquals(mode,nativeRun.request().geometryMode());
                 var route=nativeRun.finalized().orElseThrow().routes().get(0);
                 if(route.quality().disposition()==FinalGeometryEvaluator.Disposition.HARD_BLOCKED) {
-                    assertTrue(result.candidates().isEmpty());assertFalse(result.rejected().isEmpty());
-                    for(var finding:route.quality().findings())assertTrue(result.rejected().get(0).quality().has(finding.code()),"native refusal reason lost: "+finding.code());
+                    if(engine==TrackerMode.CORRIDOR_AWARE && mode==AlignmentMode.MOVE_EXISTING_NODES) {
+                        assertTrue(RefinementPipeline.isShapeOnly(route.quality()));
+                        var fitted=result.candidates().stream().filter(value->value.sourceSpans().stream()
+                                .anyMatch(span->span.span().nativeId().equals(route.hypothesis().id())
+                                    &&span.nativeProvenance().flatMap(ModernTracePipeline.FinalProvenance::moveFit).isPresent()))
+                                .findFirst().orElseThrow();
+                        assertEquals(route.pointIds(),fitted.assessed().candidate().pointIds());
+                        assertNotEquals(route.hypothesis().points(),fitted.assessed().candidate().points());
+                        assertFalse(fitted.assessed().quality().has(FinalGeometryEvaluator.FindingCode.PRECISE_SHAPE_REQUIRED));
+                    } else {
+                        assertTrue(result.candidates().isEmpty());assertFalse(result.rejected().isEmpty());
+                        for(var finding:route.quality().findings())assertTrue(result.rejected().get(0).quality().has(finding.code()),"native refusal reason lost: "+finding.code());
+                    }
                 } else {
                     assertFalse(result.candidates().isEmpty());
                     assertEquals(parent.frozenAnchors().get(0),result.candidates().get(0).assessed().candidate().points().get(0));
@@ -569,7 +737,15 @@ class RefinementPipelineTest {
         for(var engine:List.of(TrackerMode.CORRIDOR_AWARE,TrackerMode.PROBABILISTIC)) {
             var parent=straightScene(ParentBackedComposerTest.parent(AlignmentMode.MOVE_EXISTING_NODES));var ticket=ticket(parent,engine);
             try(var owner=AttemptMemoryLedger.production().rootOwner()) {
-                var result=new RefinementPipeline().run(ticket,parent,plan(ticket,parent,true),new RefinementPipeline.Adapters(sources(parent),RefinementPipeline.productionRunner(),owner),RefinementPipeline.OperationBudget.production(TraceBudgets.defaults()),CancellationProbe.NONE);
+                var liveWork=new GeometryWorkContext(0,AttemptMemoryLedger.MAX_BYTES,Long.MAX_VALUE,CancellationProbe.NONE,owner);
+                var result=new RefinementPipeline().run(ticket,parent,plan(ticket,parent,true),
+                        new RefinementPipeline.Adapters(sources(parent),RefinementPipeline.productionRunner(),owner),
+                        RefinementPipeline.OperationBudget.production(TraceBudgets.defaults()),CancellationProbe.NONE,
+                        CancellationProbe.NONE,liveWork,completed->{
+                            assertTrue(liveWork.observedMaxProposalNodeDisplacementMeters().orElseThrow()>0,engine.toString());
+                            assertFalse(liveWork.observedProposalNodeDisplacementRefusal());
+                            assertEquals(0,liveWork.visits(),"Observing assessment must not debit auxiliary work");
+                        });
                 assertFalse(result.candidates().isEmpty(),"representable Move "+engine+" outcome="+result.outcome());
                 assertEquals(1,result.attempts().stream().filter(a->a.run().isPresent()).count());
                 var finalGeometry=result.candidates().get(0).assessed().candidate();assertEquals(5,finalGeometry.points().size());

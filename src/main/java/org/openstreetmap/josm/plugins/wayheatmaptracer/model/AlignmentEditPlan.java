@@ -2,6 +2,8 @@ package org.openstreetmap.josm.plugins.wayheatmaptracer.model;
 
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.PostprocessingValidationWork;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.ClosedWayGeometry;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementEditOverride;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.ModernSingleWayEditPlanAdapter.MoveChordPermit;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -29,7 +31,9 @@ public record AlignmentEditPlan(
     ValidationReport validation,
     NetworkSnapshot disconnectionSource,
     Map<Integer, PrimitiveKey> disconnectedOccurrenceReplacements,
-    AlignmentMode disconnectionGeometryMode
+    AlignmentMode disconnectionGeometryMode,
+    LegacyMoveChordAuthority.Facts moveChordFacts,
+    MoveChordPermit moveChordPermit
 ) {
     private static final double MAXIMUM_JUNCTION_RELOCATION_METERS = 20.0;
     private static final double MOVEMENT_DISTANCE_EPSILON_METERS = 1.0e-6;
@@ -43,6 +47,19 @@ public record AlignmentEditPlan(
         this(selectedWayKey, selectedRange, before, after, metricFrame, permissions, settingsHash,
                 evidenceHash, parameterHash, routeIdentity, finalPreviewWays, validation,
                 null, Map.of(), null);
+    }
+
+    /** Preserves historical plans without Move-chord facts or live permission. */
+    public AlignmentEditPlan(PrimitiveKey selectedWayKey, OccurrenceRange selectedRange,
+            NetworkSnapshot before, NetworkSnapshot after, LocalMetricFrame metricFrame,
+            RecoveryPermissions permissions, String settingsHash, String evidenceHash,
+            String parameterHash, String routeIdentity,
+            Map<PrimitiveKey, List<GeographicPoint>> finalPreviewWays, ValidationReport validation,
+            NetworkSnapshot disconnectionSource, Map<Integer, PrimitiveKey> disconnectedOccurrenceReplacements,
+            AlignmentMode disconnectionGeometryMode) {
+        this(selectedWayKey, selectedRange, before, after, metricFrame, permissions, settingsHash,
+                evidenceHash, parameterHash, routeIdentity, finalPreviewWays, validation, disconnectionSource,
+                disconnectedOccurrenceReplacements, disconnectionGeometryMode, null, null);
     }
 
     /** Copies state and proves identity, authority, geometry, preview, and permission invariants. */
@@ -100,7 +117,23 @@ public record AlignmentEditPlan(
         validateSemanticChanges(before, after, writeSet, permissions, selectedWayKey);
         validateOccurrenceAuthority(before, after, writeSet, permissions, selectedWayKey,
                 disconnectedOccurrenceReplacements);
-        validateMetricAuthority(before, after, writeSet, metricFrame);
+        boolean usesMoveChord = validateMetricAuthority(before, after, writeSet, metricFrame,
+                selected, selectedRange, permissions);
+        var measuredChords = usesMoveChord
+                ? LegacyMoveChordAuthority.derive(before, after, selected, selectedRange, metricFrame, permissions) : null;
+        if (!Objects.equals(measuredChords, moveChordFacts) || usesMoveChord && moveChordFacts == null
+                || moveChordPermit != null && moveChordFacts == null) {
+            throw new IllegalArgumentException("Move chord facts differ from the exact plan");
+        }
+        if (usesMoveChord && (validation.disposition() != ValidationReport.Disposition.REVIEW_REQUIRED
+                || !validation.findingCodes().contains(LegacyMoveChordAuthority.REVIEW_FINDING)
+                || !moveChordFacts.overRadiusOccurrences().isEmpty()
+                    && !validation.findingCodes().contains(RefinementEditOverride.REVIEW_FINDING))) {
+            throw new IllegalArgumentException("Move chord beyond the edit corridor requires explicit review");
+        }
+        if (moveChordPermit != null)
+            moveChordPermit.requirePlan(before, after, selectedWayKey, selectedRange, metricFrame, permissions,
+                    settingsHash, evidenceHash, parameterHash, routeIdentity, validation, moveChordFacts);
         Set<PrimitiveKey> affectedWays = affectedWayKeys(before, after, writeSet);
         validateDecisionReferrerPayload(before, after, writeSet, affectedWays,
             selectedWayKey, selectedRange);
@@ -231,6 +264,12 @@ public record AlignmentEditPlan(
         }
         if (before.semanticWitness() != null) {
             encoder.field("semantic-witness").field(before.semanticWitness().canonicalHash());
+        }
+        if (moveChordFacts != null) {
+            encoder.field("legacy-move-chords-v1").field(moveChordFacts.chordStarts().size());
+            moveChordFacts.chordStarts().forEach(encoder::field);
+            encoder.field(moveChordFacts.overRadiusOccurrences().size());
+            moveChordFacts.overRadiusOccurrences().forEach(encoder::field);
         }
         validation.findingCodes().forEach(code -> encoder.field("finding").field(code));
         finalPreviewWays.entrySet().stream().peek(meteredValue -> PostprocessingValidationWork.visit()).sorted(PostprocessingValidationWork.comparator(Map.Entry.comparingByKey())).forEach(entry -> { PostprocessingValidationWork.visit();
@@ -574,8 +613,9 @@ public record AlignmentEditPlan(
             && range.lastIndex() >= rightOccurrence);
     }
 
-    private static void validateMetricAuthority(NetworkSnapshot before, NetworkSnapshot after,
-        Set<PrimitiveKey> writes, LocalMetricFrame frame) {
+    private static boolean validateMetricAuthority(NetworkSnapshot before, NetworkSnapshot after,
+        Set<PrimitiveKey> writes, LocalMetricFrame frame, DetachedWay selected, OccurrenceRange selectedRange,
+        RecoveryPermissions permissions) {
         MetricRegion editRegion = before.closure().editRegion();
         for (PrimitiveKey key : writes) {
             PostprocessingValidationWork.visit();
@@ -597,6 +637,7 @@ public record AlignmentEditPlan(
                 throw new IllegalArgumentException("Removed node lies outside the authorized edit region");
             }
         }
+        boolean usesMoveChord = false;
         for (PrimitiveKey key : affectedWayKeys(before, after, writes)) {
             PostprocessingValidationWork.visit();
             if (!(after.primitives().get(key) instanceof DetachedWay way)) {
@@ -617,11 +658,19 @@ public record AlignmentEditPlan(
                                 after.proposedPortReplacements()) != null) {
                     continue;
                 }
-                if (!editRegion.containsSegment(frame.toMetric(left.coordinate()), frame.toMetric(right.coordinate()))) {
-                    throw new IllegalArgumentException("Changed way segment leaves the authorized edit region");
+                MetricPoint leftPoint = frame.toMetric(left.coordinate());
+                MetricPoint rightPoint = frame.toMetric(right.coordinate());
+                if (!editRegion.containsSegment(leftPoint, rightPoint)) {
+                    if (!key.equals(selected.key()) || !way.nodeKeys().equals(selected.nodeKeys())
+                            || !LegacyMoveChordAuthority.covers(before, selected, selectedRange, permissions, frame,
+                                    index - 1, leftPoint, rightPoint)) {
+                        throw new IllegalArgumentException("Changed way segment leaves the authorized edit region");
+                    }
+                    usesMoveChord = true;
                 }
             }
         }
+        return usesMoveChord;
     }
 
     private static boolean segmentGeometryUnchanged(NetworkSnapshot before, PrimitiveKey wayKey,

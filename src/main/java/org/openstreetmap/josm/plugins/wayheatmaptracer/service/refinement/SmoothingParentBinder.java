@@ -18,7 +18,13 @@ public final class SmoothingParentBinder {
     }
     public Parent bind(RefinementRootAuthority root,OperationTicket ticket,Candidate candidate,
             RetainedSmoothingSource source,GeometryWorkContext work) {
+        return bind(root, ticket, candidate, source, work, null);
+    }
+
+    Parent bind(RefinementRootAuthority root, OperationTicket ticket, Candidate candidate,
+            RetainedSmoothingSource source, GeometryWorkContext work, RefinementOperationBinding operation) {
         Objects.requireNonNull(root);Objects.requireNonNull(ticket);Objects.requireNonNull(candidate);Objects.requireNonNull(work);
+        var edit = operation == null ? root : operation.editAuthority();
         work.visit(GeometryWorkContext.Kind.BIND,1);
         if(source==null)throw new Unavailable(Reason.SELECTED_SOURCE_NOT_RETAINED);
         current(source);
@@ -27,15 +33,16 @@ public final class SmoothingParentBinder {
                 ||source.acquisitionKind()==EvidenceFieldLineage.AcquisitionKind.VISIBLE_RENDER&&source.visibleReceipt().isEmpty())
             throw new Unavailable(Reason.SOURCE_EPOCH_UNAVAILABLE);
         if(ticket.kind()!=StageKind.SMOOTH||ticket.smoothingInput().isEmpty()
-                ||!ticket.smoothingInput().get().unsmoothedChoice().equals(candidate.id())||ticket.mode()!=root.request().geometryMode())
+                ||!ticket.smoothingInput().get().unsmoothedChoice().equals(candidate.id())||ticket.mode()!=edit.request().geometryMode())
             throw new IllegalArgumentException("Smoothing ticket does not bind the exact unsmoothed choice");
         var input=ticket.smoothingInput().get();
         int n=candidate.payload().nativePointCount(candidate.nativeCandidateId(),work);
         long metadata=Math.addExact(candidate.payload().smoothingFactsBytes(candidate.nativeCandidateId(),work),
-            Math.addExact(16384L,Math.multiplyExact(8192L,(long)n+root.network().primitives().size())));
+            Math.addExact(16384L,Math.multiplyExact(8192L,(long)n+edit.network().primitives().size())));
         try(var bindingOwner=work.owner().child("smoothing-parent-binding");
             var admitted=work.reserveOn(bindingOwner,"smoothing-parent-metadata",metadata)) {
-        var reference=new ParentReferenceBinder().bind(root,input.unsmoothedParent(),candidate);
+        var binder = new ParentReferenceBinder();
+        var reference = operation == null ? binder.bind(root, input.unsmoothedParent(), candidate) : binder.bind(operation);
         reference.requireComplete();
         var request=source.source();
         boolean recordedAlias=candidate.payload().nativeSourceBindings().get(request)==source;
@@ -45,7 +52,7 @@ public final class SmoothingParentBinder {
         try{if(recordedAlias)root.requireSelectedAcquisitionEvidence(candidate,source);else root.requireAcquisitionEvidence(source.evidence());}catch(IllegalArgumentException mismatch){throw new Unavailable(Reason.SOURCE_MISMATCH);}
         if(!recordedAlias&&!request.palette().equals(reference.parentPalette())||!mappings.contains(request.mapping()))
             throw new Unavailable(Reason.SOURCE_MISMATCH);
-        var proof=root.frozenGeometryProof().orElseThrow(()->new Unavailable(Reason.FROZEN_PARTITION_UNAVAILABLE));
+        var proof=edit.frozenGeometryProof().orElseThrow(()->new Unavailable(Reason.FROZEN_PARTITION_UNAVAILABLE));
             try{source.retainInto(bindingOwner);}catch(IllegalArgumentException missing){throw new Unavailable(Reason.SELECTED_SOURCE_NOT_RETAINED);}
             var facts=candidate.payload().smoothingFacts(candidate.nativeCandidateId(),source,work);
             var fixed=new TreeSet<Integer>();fixed.add(0);fixed.add(n-1);
@@ -62,19 +69,19 @@ public final class SmoothingParentBinder {
                 int first=left.parentEdge()+(left.fraction()==1?1:0),last=right.parentEdge()+(right.fraction()>0?1:0);
                 for(int i=first;i<=last;i++){work.visit(GeometryWorkContext.Kind.BIND,1);fixed.add(i);}
             }
-            var way=(DetachedWay)root.network().primitives().get(root.request().selectedWayKey());
+            var way=(DetachedWay)edit.network().primitives().get(edit.request().selectedWayKey());
             var ids=new ArrayList<FinalRoutePointId>();var rows=new ArrayList<FinalControlBasis.Row>();
             for(int i=0;i<n;i++) {
                 work.visit(GeometryWorkContext.Kind.BIND,1);rows.add(FinalControlBasis.Row.independent(i));
                 Integer occurrence=slots.get(i);
-                if(root.request().geometryMode()==AlignmentMode.MOVE_EXISTING_NODES) {
-                    occurrence=root.request().selectedRange().firstIndex()+i;
-                    if(n!=root.request().selectedRange().size())throw new Unavailable(Reason.FINAL_SLOT_IDENTITY_UNAVAILABLE);
+                if(edit.request().geometryMode()==AlignmentMode.MOVE_EXISTING_NODES) {
+                    occurrence=edit.request().selectedRange().firstIndex()+i;
+                    if(n!=edit.request().selectedRange().size())throw new Unavailable(Reason.FINAL_SLOT_IDENTITY_UNAVAILABLE);
                 }
                 else if(occurrence!=null&&!fixed.contains(i)
                         &&!candidate.payload().hasExistingAssignment(candidate.nativeCandidateId(),way.nodeKeys().get(occurrence).id()))occurrence=null;
                 ids.add(occurrence==null?new FinalRoutePointId.GeneratedCandidatePoint(candidate.immutableIdentity()+"/postprocessing-final-slots-v1",i):
-                    new FinalRoutePointId.ExistingWayNodeOccurrence(root.request().selectedWayKey(),way.nodeKeys().get(occurrence),occurrence));
+                    new FinalRoutePointId.ExistingWayNodeOccurrence(edit.request().selectedWayKey(),way.nodeKeys().get(occurrence),occurrence));
                 if(i>0&&!source.evidence().evidenceRegion().containsSegment(reference.points().get(i-1),reference.points().get(i)))
                     throw new Unavailable(Reason.SOURCE_COVERAGE_UNAVAILABLE);
             }
@@ -85,7 +92,7 @@ public final class SmoothingParentBinder {
                 ids.clear();ids.addAll(factual);
                 for(int i=0;i<n;i++)if(ids.get(i) instanceof FinalRoutePointId.ExistingWayNodeOccurrence existing) {
                     work.visit(GeometryWorkContext.Kind.BIND,1);
-                    if(!existing.wayKey().equals(root.request().selectedWayKey())||!existing.nodeKey().equals(way.nodeKeys().get(existing.originalOccurrenceIndex()))
+                    if(!existing.wayKey().equals(edit.request().selectedWayKey())||!existing.nodeKey().equals(way.nodeKeys().get(existing.originalOccurrenceIndex()))
                             ||!Objects.equals(slots.get(i),existing.originalOccurrenceIndex()))throw new Unavailable(Reason.FINAL_SLOT_IDENTITY_UNAVAILABLE);
                 }
             }

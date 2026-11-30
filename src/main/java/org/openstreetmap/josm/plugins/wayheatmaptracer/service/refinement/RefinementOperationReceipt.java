@@ -11,7 +11,12 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.Refine
 
 /** Coordinate-free factual summaries copied from the actual Task4 operation, never fabricated executions. */
 public record RefinementOperationReceipt(OperationTicket ticket,String parentIdentity,String originalNetworkHash,
-        Outcome outcome,List<Attempt> attempts,Optional<TraceWorkUsage> actualWork,boolean truncated) {
+        Outcome outcome,List<Attempt> attempts,Optional<TraceWorkUsage> actualWork,boolean truncated,
+        Optional<String> targetNetworkHash) {
+    public RefinementOperationReceipt(OperationTicket ticket,String parentIdentity,String originalNetworkHash,
+            Outcome outcome,List<Attempt> attempts,Optional<TraceWorkUsage> actualWork,boolean truncated) {
+        this(ticket,parentIdentity,originalNetworkHash,outcome,attempts,actualWork,truncated,Optional.empty());
+    }
     public record Attempt(String palette,String mapping,RefinementPipeline.AttemptKind kind,OccurrenceRange range,
             String reason,Optional<Outcome> outcome,OptionalInt nativeCalls,Optional<TraceWorkUsage> actualWork,
             Optional<String> evidenceHash,Optional<String> parameterHash,Optional<String> samplerId,
@@ -49,7 +54,13 @@ public record RefinementOperationReceipt(OperationTicket ticket,String parentIde
             Objects.requireNonNull(aAdmissionRefusal);
         }
     }
-    public RefinementOperationReceipt {attempts=List.copyOf(attempts);}
+    public RefinementOperationReceipt {
+        attempts=List.copyOf(attempts);
+        Objects.requireNonNull(targetNetworkHash);
+        targetNetworkHash.ifPresent(hash -> {
+            if (!hash.matches("[0-9a-f]{64}")) throw new IllegalArgumentException("Target network hash required");
+        });
+    }
     public static RefinementOperationReceipt capture(OperationTicket ticket,ParentTraceReference parent,RefinementPipeline.Result result) {
         var attempts=result.attempts().stream().map(a->{
             var request=a.run().map(RefinementEngineAdapter.Run::request);
@@ -63,7 +74,9 @@ public record RefinementOperationReceipt(OperationTicket ticket,String parentIde
                 nativeRun.flatMap(run->run.result().preparationRefusal()),
                 nativeRun.flatMap(TraceEngineRun::corridorReceipt).flatMap(CorridorExecutionReceipt::admissionRefusal));
         }).toList();
-        return new RefinementOperationReceipt(ticket,parent.canonicalIdentity(),parent.root().network().canonicalHash(),result.outcome(),attempts,result.actualWork(),result.truncated());
+        return new RefinementOperationReceipt(ticket,parent.canonicalIdentity(),parent.root().request().networkContentHash(),result.outcome(),attempts,result.actualWork(),result.truncated(),
+            parent.operationBinding().flatMap(RefinementOperationBinding::publicationAuthority)
+                .map(target -> target.edit().request().networkContentHash()));
     }
     public String description() {
         long whole=attempts.stream().filter(a->a.kind()==RefinementPipeline.AttemptKind.WHOLE).count();

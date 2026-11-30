@@ -34,6 +34,7 @@ public final class ParentTraceReference {
     }
 
     private final RefinementRootAuthority root;
+    private final RefinementOperationBinding binding;
     private final StageId stage;
     private final CandidateId choice;
     private final String nativeId,parentIdentity,identity;
@@ -52,6 +53,7 @@ public final class ParentTraceReference {
     private record SliceProof(List<MetricPoint> enclosingPoints,List<MetricPoint> cutPoints) { }
     private final SliceProof sliceProof;
     private final boolean legacyClosedGuide;
+    private final ParentReferenceBinder.ReviewedMoveGeometry reviewedMoveGeometry;
 
     /** Reads the producer's actual fields; the private chainage buffer is charged without cloning. */
     void inventoryInto(RefinementRootAuthority.Inventory inventory) {
@@ -60,6 +62,10 @@ public final class ParentTraceReference {
         inventory.visit(parentIdentity);inventory.visit(identity);inventory.visit(points);inventory.visit(arcs);inventory.visit(byOccurrence);
         inventory.visit(frozen);inventory.visit(missing);inventory.visit(ambiguous);inventory.visit(range);inventory.visit(operationIdentity);inventory.visit(measuredSampling);
         inventory.visit(sliceProof);
+        if (binding != null && binding.editAuthority() != root) {
+            inventory.put(binding, 256);
+            binding.publicationAuthority().ifPresent(authority -> inventory.put(authority, 0));
+        }
     }
     // Package-private: the validating binder is the only public construction entry.
     ParentTraceReference(RefinementRootAuthority root,StageId stage,CandidateId choice,String nativeId,
@@ -73,27 +79,41 @@ public final class ParentTraceReference {
     ParentTraceReference(RefinementRootAuthority root,StageId stage,CandidateId choice,String nativeId,
             RefinementSourcePlanner.SourceRequest selectedSource,String parentIdentity,List<MetricPoint> points,List<ParentArc> arcs,
             boolean legacyClosedGuide) {
+        this(root,stage,choice,nativeId,selectedSource,parentIdentity,points,arcs,legacyClosedGuide,null);
+    }
+    ParentTraceReference(RefinementRootAuthority root,StageId stage,CandidateId choice,String nativeId,
+            RefinementSourcePlanner.SourceRequest selectedSource,String parentIdentity,List<MetricPoint> points,List<ParentArc> arcs,
+            boolean legacyClosedGuide,ParentReferenceBinder.ReviewedMoveGeometry reviewedMoveGeometry) {
         this(root,stage,choice,nativeId,selectedSource,parentIdentity,points,arcs,root.request().selectedRange(),"stage-reference",Optional.empty(),null,
-            legacyClosedGuide);
+            legacyClosedGuide,reviewedMoveGeometry,null);
     }
     private ParentTraceReference(RefinementRootAuthority root,StageId stage,CandidateId choice,String nativeId,
             RefinementSourcePlanner.SourceRequest selectedSource,String parentIdentity,List<MetricPoint> points,List<ParentArc> arcs,
-            OccurrenceRange range,String operationIdentity,Optional<ProfileChainage> measuredSampling,SliceProof sliceProof,boolean legacyClosedGuide) {
+            OccurrenceRange range,String operationIdentity,Optional<ProfileChainage> measuredSampling,SliceProof sliceProof,
+            boolean legacyClosedGuide,ParentReferenceBinder.ReviewedMoveGeometry reviewedMoveGeometry,
+            RefinementOperationBinding binding) {
         this.measuredSampling=Objects.requireNonNull(measuredSampling);
         this.sliceProof=sliceProof;
         this.legacyClosedGuide=legacyClosedGuide;
+        this.reviewedMoveGeometry=reviewedMoveGeometry;
+        this.binding=binding;
         this.range=Objects.requireNonNull(range);this.operationIdentity=Objects.requireNonNull(operationIdentity);
         if(operationIdentity.isBlank()||range.firstIndex()<root.request().selectedRange().firstIndex()
                 ||range.lastIndex()>root.request().selectedRange().lastIndex())throw new IllegalArgumentException("Reference cannot expand original selection");
         // Projection round trips may differ below the existing 0.1-micrometre binding
         // tolerance. Original immovable vertices have one canonical captured coordinate;
         // do this before chainage, cuts and identity, never as a tolerant composition join.
-        points=canonicalImmovableVertices(root,points,arcs);
+        var edit = binding == null ? root : binding.editAuthority();
+        points=canonicalImmovableVertices(edit,points,arcs,edit != root);
         this.root=root;this.stage=stage;this.choice=choice;this.nativeId=nativeId;
         this.selectedSource=Objects.requireNonNull(selectedSource);
         this.parentIdentity=parentIdentity;this.points=List.copyOf(points);this.arcs=List.copyOf(arcs);
         chainage=new double[points.size()];boolean zeroEdge=false;
-        var editRegion=root.network().closure().editRegion();
+        // An explicitly admitted Move preview can guide the new trace without becoming Precise
+        // edit geometry. The finalizer and full composition still check the target edit region.
+        var guide = binding != null && binding.sourceMode() != binding.targetMode() ? root : edit;
+        var editRegion=guide.network().closure().editRegion();
+        var sourceWay=(DetachedWay)guide.network().primitives().get(guide.request().selectedWayKey());
         for(int i=1;i<points.size();i++) {
             var first=points.get(i-1);var last=points.get(i);
             double length=first.distanceTo(last);
@@ -105,6 +125,10 @@ public final class ParentTraceReference {
             boolean outsideEnvelope=legacyClosedGuide
                 ? sliceProof==null&&(!editRegion.contains(first)||!editRegion.contains(last))
                 : !editRegion.containsSegment(first,last);
+            if(outsideEnvelope&&reviewedMoveGeometry!=null&&points.size()==range.size()) {
+                outsideEnvelope=!LegacyMoveChordAuthority.covers(root.network(),sourceWay,range,root.request().permissions(),
+                        root.evidence().coordinateFrame(),range.firstIndex()+i-1,first,last);
+            }
             if(outsideEnvelope)
                 throw new OutsideEditEnvelope(i - 1, points.size(), first, last);
         }
@@ -119,22 +143,22 @@ public final class ParentTraceReference {
         var uncertain=new TreeSet<Integer>();ParentArc previous=null;
         for(var arc:arcs){if(previous!=null&&chainageAt(arc)<=chainageAt(previous)){uncertain.add(previous.originalOccurrence());uncertain.add(arc.originalOccurrence());}previous=arc;}
         ambiguous=Set.copyOf(uncertain);
-        var disconnections=SharedNodeDisconnectionPlanner.forRequest(root.request(),root.network());
-        var way=(DetachedWay)root.network().primitives().get(root.request().selectedWayKey());
+        var disconnections=SharedNodeDisconnectionPlanner.forRequest(edit.request(),edit.network());
+        var way=(DetachedWay)edit.network().primitives().get(edit.request().selectedWayKey());
         for(int i=originalRange().firstIndex();i<=originalRange().lastIndex();i++) {
             var arc=mapped.get(i);if(arc==null){absent.add(i);continue;}
-            var key=way.nodeKeys().get(i);var node=(DetachedNode)root.network().primitives().get(key);
+            var key=way.nodeKeys().get(i);var node=(DetachedNode)edit.network().primitives().get(key);
             var captured=root.evidence().coordinateFrame().toMetric(node.coordinate());
             var target=interpolate(points.get(arc.parentEdge()),points.get(arc.parentEdge()+1),arc.fraction());
-            boolean relation=root.network().incomingReferrerWatches().getOrDefault(key,Set.of()).stream()
-                .anyMatch(k->k.type()==PrimitiveKey.Type.RELATION&&(!(root.network().primitives().get(k) instanceof DetachedRelation other)||!other.deleted()));
-            boolean immovable=(root.network().closure().protectedExistingNodeKeys().contains(key)||!node.tags().isEmpty()||relation)
+            boolean relation=edit.network().incomingReferrerWatches().getOrDefault(key,Set.of()).stream()
+                .anyMatch(k->k.type()==PrimitiveKey.Type.RELATION&&(!(edit.network().primitives().get(k) instanceof DetachedRelation other)||!other.deleted()));
+            boolean immovable=(edit.network().closure().protectedExistingNodeKeys().contains(key)||!node.tags().isEmpty()||relation)
                 &&!disconnections.mayPosition(i);
             if(immovable&&target.distanceTo(captured)>1e-7)
                 throw new IllegalArgumentException("Parent moved an originally immovable anchor");
-            boolean shared=!disconnections.replacements().containsKey(i)&&root.network().incomingReferrerWatches().getOrDefault(key,Set.of()).stream()
+            boolean shared=!disconnections.replacements().containsKey(i)&&edit.network().incomingReferrerWatches().getOrDefault(key,Set.of()).stream()
                 .anyMatch(k->k.type()==PrimitiveKey.Type.WAY&&!k.equals(way.key())
-                    &&(!(root.network().primitives().get(k) instanceof DetachedWay other)||!other.deleted()));
+                    &&(!(edit.network().primitives().get(k) instanceof DetachedWay other)||!other.deleted()));
             if(immovable||shared||i==originalRange().firstIndex()||i==originalRange().lastIndex())fixed.put(i,immovable?captured:target);
         }
         byOccurrence=Map.copyOf(mapped);frozen=Map.copyOf(fixed);missing=List.copyOf(absent);
@@ -148,6 +172,11 @@ public final class ParentTraceReference {
                 stage.value().toString(),choice.value(),nativeId,selectedSource.palette(),selectedSource.mapping(),
                 Boolean.toString(selectedSource.aggregate()),parentIdentity,range.firstIndex()+":"+range.lastIndex(),operationIdentity))
             field(canonical,value);
+        if (edit != root) {
+            field(canonical, edit.network().canonicalHash());
+            field(canonical, edit.frozenGeometryIdentity());
+            field(canonical, edit.request().settingsHash());
+        }
         field(canonical,Integer.toString(points.size()));field(canonical,Integer.toString(arcs.size()));
         for(var point:points){field(canonical,Double.toHexString(point.xMeters()));field(canonical,Double.toHexString(point.yMeters()));}
         for(var arc:arcs){field(canonical,Integer.toString(arc.originalOccurrence()));field(canonical,Integer.toString(arc.parentEdge()));field(canonical,Double.toHexString(arc.fraction()));}
@@ -179,7 +208,19 @@ public final class ParentTraceReference {
         identity=hash(canonical.toString());
     }
     public RefinementRootAuthority root(){return root;}
-    private static List<MetricPoint> canonicalImmovableVertices(RefinementRootAuthority root,List<MetricPoint> source,List<ParentArc> arcs) {
+    public RefinementRootAuthority editAuthority(){return binding == null ? root : binding.editAuthority();}
+    public Optional<RefinementOperationBinding> operationBinding(){return Optional.ofNullable(binding);}
+
+    ParentTraceReference withBinding(RefinementOperationBinding operation) {
+        if (!stage.equals(operation.referenceStageId()) || !choice.equals(operation.referenceParent().id())
+                || !parentIdentity.equals(operation.referenceIdentity())) {
+            throw new IllegalArgumentException("Reference differs from the operation parent");
+        }
+        return new ParentTraceReference(operation.root(),stage,choice,nativeId,selectedSource,parentIdentity,points,arcs,
+            range,operationIdentity,measuredSampling,sliceProof,legacyClosedGuide,reviewedMoveGeometry,operation);
+    }
+    private static List<MetricPoint> canonicalImmovableVertices(RefinementRootAuthority root,List<MetricPoint> source,
+            List<ParentArc> arcs,boolean preciseTransition) {
         var points=new ArrayList<>(source);var way=(DetachedWay)root.network().primitives().get(root.request().selectedWayKey());
         var disconnections=SharedNodeDisconnectionPlanner.forRequest(root.request(),root.network());
         for(var arc:arcs) {
@@ -194,7 +235,14 @@ public final class ParentTraceReference {
             int vertex=arc.fraction()==0?arc.parentEdge():arc.fraction()==1?arc.parentEdge()+1:-1;
             if(vertex<0)throw new IllegalArgumentException("Originally immovable anchor lacks a retained parent vertex");
             var captured=root.evidence().coordinateFrame().toMetric(node.coordinate());
-            if(points.get(vertex).distanceTo(captured)>1e-7)throw new IllegalArgumentException("Parent moved an originally immovable anchor");
+            if (points.get(vertex).distanceTo(captured)>1e-7) {
+                if (preciseTransition) {
+                    throw new org.openstreetmap.josm.plugins.wayheatmaptracer.service.LiveBPreviewService.PreciseRefinementUnavailable(
+                        org.openstreetmap.josm.plugins.wayheatmaptracer.service.LiveBPreviewService.PreciseRefinementRefusal.PROTECTED_PARENT_GEOMETRY,
+                        "This Move preview changes an occurrence that Precise must keep fixed. Choose another Move preview.");
+                }
+                throw new IllegalArgumentException("Parent moved an originally immovable anchor");
+            }
             points.set(vertex,captured);
         }
         return List.copyOf(points);
@@ -217,10 +265,10 @@ public final class ParentTraceReference {
     public MetricPoint occurrencePosition(int occurrence){var arc=byOccurrence.get(occurrence);if(arc==null)throw new UnavailableException(Unavailable.MAPPING_UNAVAILABLE);return interpolate(points.get(arc.parentEdge()),points.get(arc.parentEdge()+1),arc.fraction());}
     /** Pins generated identities to one explicit operation without changing its selected parent. */
     public ParentTraceReference withSampling(ProfileChainage measured) {
-        return new ParentTraceReference(root,stage,choice,nativeId,selectedSource,parentIdentity,points,arcs,range,operationIdentity,Optional.of(measured),sliceProof,legacyClosedGuide);
+        return new ParentTraceReference(root,stage,choice,nativeId,selectedSource,parentIdentity,points,arcs,range,operationIdentity,Optional.of(measured),sliceProof,legacyClosedGuide,reviewedMoveGeometry,binding);
     }
     public ParentTraceReference forOperation(String operation) {
-        return new ParentTraceReference(root,stage,choice,nativeId,selectedSource,parentIdentity,points,arcs,range,operation,measuredSampling,sliceProof,legacyClosedGuide);
+        return new ParentTraceReference(root,stage,choice,nativeId,selectedSource,parentIdentity,points,arcs,range,operation,measuredSampling,sliceProof,legacyClosedGuide,reviewedMoveGeometry,binding);
     }
     /** Exact edge subdivision for an original-occurrence interval. Missing lineage remains local. */
     public ParentTraceReference slice(OccurrenceRange selected) {
@@ -242,7 +290,7 @@ public final class ParentTraceReference {
             cuts.add(new ParentArc(arc.originalOccurrence(),edge,fraction));
         }
         return new ParentTraceReference(root,stage,choice,nativeId,selectedSource,parentIdentity,cutPoints,cuts,selected,operationIdentity,
-                Optional.empty(),new SliceProof(points,List.copyOf(cutPoints)),legacyClosedGuide);
+                Optional.empty(),new SliceProof(points,List.copyOf(cutPoints)),legacyClosedGuide,reviewedMoveGeometry,binding);
     }
     public void requireComplete(){
         if(!missing.isEmpty())throw new UnavailableException(Unavailable.MAPPING_UNAVAILABLE);
@@ -251,7 +299,7 @@ public final class ParentTraceReference {
     }
     /** Frozen spans retain the selected parent curve, not only its existing endpoint coordinates. */
     public void requireRefinementGeometryAuthority() {
-        var proof=root.frozenGeometryProof().orElseThrow(()->new UnavailableException(Unavailable.FROZEN_GEOMETRY_PROOF_UNAVAILABLE));
+        var proof=editAuthority().frozenGeometryProof().orElseThrow(()->new UnavailableException(Unavailable.FROZEN_GEOMETRY_PROOF_UNAVAILABLE));
         for(var frozen:proof.ranges())if(range.firstIndex()<frozen.lastIndex()&&range.lastIndex()>frozen.firstIndex())
             throw new UnavailableException(Unavailable.FROZEN_GEOMETRY_SPAN);
     }
@@ -269,6 +317,9 @@ public final class ParentTraceReference {
         // validation, request/Gson canonical trees and their string/byte staging coexist.
         long rowBytes=Math.multiplyExact(rows,16384L);
         long bytes=Math.addExact(65536L,Math.multiplyExact(root.retainedBytes(),2L));
+        if (binding != null && editAuthority() != root) {
+            bytes = Math.addExact(bytes, binding.publicationAuthority().orElseThrow().closureBytes());
+        }
         bytes=Math.addExact(bytes,Math.addExact(Math.multiplyExact(points.size(),2048L),Math.multiplyExact(arcs.size(),128L)));
         bytes=Math.addExact(bytes,Math.multiplyExact(4L,evidence.sourceIdentity().length()));
         var transform=evidence.transform();var resampling=evidence.resampling();
@@ -318,7 +369,9 @@ public final class ParentTraceReference {
     TraceRequest request(TrackerMode engine,EvidenceSnapshot evidence,TraceBudgets remaining,double lateralStep,CancellationProbe cancellation) {
         requireRefinementGeometryAuthority();requireComplete();
         if(engine!=TrackerMode.CORRIDOR_AWARE&&engine!=TrackerMode.PROBABILISTIC)throw new IllegalArgumentException("Only A/B refine a parent");
-        var original=root.request();var maximum=original.budgets();
+        if (binding != null && engine != binding.ticket().engine())
+            throw new IllegalArgumentException("Requested engine differs from the bound operation");
+        var original=binding==null?root.request():binding.targetRequest();var maximum=original.budgets();
         if(remaining.maximumStatesPerProfile()!=maximum.maximumStatesPerProfile()||remaining.maximumPairVisits()>maximum.maximumPairVisits()
                 ||remaining.maximumTransitions()>maximum.maximumTransitions()||remaining.maximumRawAlternatives()>maximum.maximumRawAlternatives()
                 ||remaining.maximumDistinctAlternatives()>maximum.maximumDistinctAlternatives())throw new IllegalArgumentException("Remaining work exceeds root policy");
@@ -368,7 +421,7 @@ public final class ParentTraceReference {
     }
     public void requireBinding(TraceRequest request,EvidenceSnapshot evidence,NetworkSnapshot network,CancellationProbe cancel) {
         cancel.checkpoint();
-        if(network!=root.network())throw new IllegalArgumentException("Refinement must retain factual original network object");
+        if(network!=editAuthority().network())throw new IllegalArgumentException("Refinement requires the operation's exact captured network object");
         double step=request.corridorInput().map(CorridorTraceInput::lateralStepMeters).orElse(1.0);
         if(!request.equals(request(request.engine(),evidence,request.budgets(),step,cancel)))throw new IllegalArgumentException("Derived request differs from exact parent binding");
     }

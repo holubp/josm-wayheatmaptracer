@@ -1712,7 +1712,12 @@ public final class ProbabilisticProfileFactory {
             AttemptMemoryLedger.Owner preparation = owner == null ? null : owner.child("bridge-region-membership");
             boolean complete = false;
             try {
-                var decision = evidence.decisionRegion().prepareYMembership(cancellation, this, preparation);
+                var region = evidence.decisionRegion();
+                // Large unions of local corridor polygons otherwise repeat a linear
+                // point-membership scan at every segment event. Edge events stay exact.
+                var decision = region.polygons().size() >= 16
+                    ? region.prepareGroupedYMembership(cancellation, this, preparation)
+                    : region.prepareYMembership(cancellation, this, preparation);
                 cancellation.checkpoint(); chargeFeatures(1L);
                 var captured = evidence.decisionRegion() == evidence.evidenceRegion() ? decision
                         : evidence.evidenceRegion().prepareYMembership(cancellation, this, preparation);

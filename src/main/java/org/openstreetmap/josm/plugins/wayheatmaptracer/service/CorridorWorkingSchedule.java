@@ -11,6 +11,7 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.Cancellat
 
 /** Immutable original-observation to retained-vertex identity; never an eligibility decision. */
 public final class CorridorWorkingSchedule {
+    static final int MAX_BRIDGE_ROWS_WITH_COLLARS = 16;
     private final int originalCount;
     private final List<Integer> originalRows;
     private final int[] workingRows;
@@ -18,7 +19,7 @@ public final class CorridorWorkingSchedule {
     private final int right;
 
     private CorridorWorkingSchedule(int originalCount,int left,int right) {
-        if(originalCount<=0||left<0||right>=originalCount||right<=left+1||right-left+1>16)
+        if(originalCount<=0||left<0||right>=originalCount||right<=left+1||right-left+1>MAX_BRIDGE_ROWS_WITH_COLLARS)
             throw new IllegalArgumentException("Bridge schedule requires bounded original collars");
         this.originalCount=originalCount;this.left=left;this.right=right;
         var rows=new ArrayList<Integer>();workingRows=new int[originalCount];java.util.Arrays.fill(workingRows,-1);
@@ -195,7 +196,7 @@ public final class CorridorWorkingSchedule {
         int first=-1,last=-1,runs=0;for(int i=0;i<n;i++)if(marked[i]){if(i==0||!marked[i-1])runs++;if(first<0)first=i;last=i;}
         if(first<0)return new Preparation("NO_TRIGGER",null,null,contacts,0,0,0);
         if(track.parent()||!track.childTrackIds().isEmpty())return new Preparation("REFUSED_PARENT_TRACK_IDENTITY",null,null,contacts,0,0,0);
-        if(runs!=1||first<1||last>=n-1||last-first+3>16)return new Preparation("REFUSED_COMPONENT_DOMAIN",null,null,contacts,0,0,0);
+        if(runs!=1||first<1||last>=n-1||last-first+3>MAX_BRIDGE_ROWS_WITH_COLLARS)return new Preparation("REFUSED_COMPONENT_DOMAIN",null,null,contacts,0,0,0);
         var s=bridge(n,first-1,last+1);double lo=profiles.get(s.left).source().cumulativeGroundDistanceMeters(),hi=profiles.get(s.right).source().cumulativeGroundDistanceMeters();
         if(!Double.isFinite(lo)||!Double.isFinite(hi)||hi<lo||hi-lo>20||protection.firstChainage()>lo||protection.lastChainage()<hi
             ||protection.protectedChainages().stream().anyMatch(v->v>lo&&v<hi))return new Preparation("REFUSED_SOURCE_PROTECTION_OR_SPAN",s,null,contacts,0,0,0);

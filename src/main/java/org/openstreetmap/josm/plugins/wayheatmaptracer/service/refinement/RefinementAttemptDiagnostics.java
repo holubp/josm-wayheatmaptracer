@@ -28,7 +28,7 @@ public record RefinementAttemptDiagnostics(Binding binding, Optional<RefinementO
     public enum Availability { NONE, RUNNING, AVAILABLE, UNAVAILABLE_BUDGET }
     public enum Publication { PUBLISHED, NO_CHILD, CANCELLED, STALE, REFUSED, FAILED }
     public enum Phase { PREPARATION, ACQUISITION, SOURCE_PREPARATION, PIPELINE, MATERIALIZATION, PUBLICATION }
-    public enum Cause { NONE, NO_USABLE_RESULT, PLAN_REFUSED, CANCELLED, STALE, RESOURCE_LIMIT, FAILED, PUBLICATION_REFUSED, PRESENTATION_FAILED }
+    public enum Cause { NONE, NO_USABLE_RESULT, PLAN_REFUSED, PRECISE_SHAPE_REQUIRED, CANCELLED, STALE, RESOURCE_LIMIT, FAILED, PUBLICATION_REFUSED, PRESENTATION_FAILED }
     public enum FailureKind {
         OWNERSHIP_RESOURCE_LIMIT, AUXILIARY_RESOURCE_LIMIT, DEADLINE, CAPTURE_RESOURCE_LIMIT,
         INTERVAL_RESOURCE_LIMIT, CORRIDOR_RESOURCE_LIMIT, SESSION_REFUSAL, SOURCE_UNAVAILABLE,
@@ -144,7 +144,14 @@ public record RefinementAttemptDiagnostics(Binding binding, Optional<RefinementO
     public record SourcePreparationWork(Cause cause,long visits,
             Map<org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.GeometryWorkContext.Kind,Long> counters,
             Optional<RefinementSourcePlanner.SourceRequest> failedSource,Optional<NativeWork> nativeWork,
-            Optional<SourceFacts> sourceFacts,OptionalLong maximumVisits,Optional<SourceFailure> failure) {
+            Optional<SourceFacts> sourceFacts,OptionalLong maximumVisits,Optional<SourceFailure> failure,
+            boolean confirmedResourceRetry) {
+        public static final long CONFIRMED_RETRY_VISITS = 128_000_000L;
+        public SourcePreparationWork(Cause cause,long visits,Map<GeometryWorkContext.Kind,Long> counters,
+                Optional<RefinementSourcePlanner.SourceRequest> failedSource,Optional<NativeWork> nativeWork,
+                Optional<SourceFacts> sourceFacts,OptionalLong maximumVisits,Optional<SourceFailure> failure) {
+            this(cause,visits,counters,failedSource,nativeWork,sourceFacts,maximumVisits,failure,false);
+        }
         public SourcePreparationWork(Cause cause,long visits,Map<GeometryWorkContext.Kind,Long> counters,
                 Optional<RefinementSourcePlanner.SourceRequest> failedSource,Optional<NativeWork> nativeWork,
                 Optional<SourceFacts> sourceFacts,OptionalLong maximumVisits) {
@@ -157,8 +164,11 @@ public record RefinementAttemptDiagnostics(Binding binding, Optional<RefinementO
         public SourcePreparationWork {
             Objects.requireNonNull(cause);Objects.requireNonNull(failedSource);Objects.requireNonNull(nativeWork);Objects.requireNonNull(sourceFacts);Objects.requireNonNull(maximumVisits);Objects.requireNonNull(failure);counters=Map.copyOf(counters);
             long ceiling=maximumVisits.orElse(8_000_000L);
-            if(!Set.of(Cause.NONE,Cause.RESOURCE_LIMIT,Cause.CANCELLED,Cause.STALE,Cause.FAILED).contains(cause)||ceiling<0||ceiling>64_000_000L||visits<0||visits>ceiling
-                    ||counters.size()!=org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.GeometryWorkContext.Kind.values().length
+            boolean placementMeasured=counters.containsKey(GeometryWorkContext.Kind.MOVE_FIT);
+            int expectedCounters=GeometryWorkContext.Kind.values().length-(placementMeasured?0:1);
+            if(!Set.of(Cause.NONE,Cause.RESOURCE_LIMIT,Cause.CANCELLED,Cause.STALE,Cause.FAILED).contains(cause)
+                    ||ceiling<0||(confirmedResourceRetry?ceiling!=CONFIRMED_RETRY_VISITS:ceiling>64_000_000L)||visits<0||visits>ceiling
+                    ||counters.size()!=expectedCounters
                     // Acquisition can fail before any detector source is attempted; keep it unavailable.
                     ||cause==Cause.NONE&&(failedSource.isPresent()||failure.isPresent()))throw new IllegalArgumentException("Invalid auxiliary source work");
             failure.ifPresent(observed -> {
@@ -167,7 +177,14 @@ public record RefinementAttemptDiagnostics(Binding binding, Optional<RefinementO
                     throw new IllegalArgumentException("Source failure does not match its observed work");
                 }
             });
-            long sum=0;for(var kind:org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.GeometryWorkContext.Kind.values()) {var count=counters.get(kind);if(count==null||count<0)throw new IllegalArgumentException("Invalid auxiliary counter");sum=Math.addExact(sum,count);}if(sum!=visits)throw new IllegalArgumentException("Auxiliary counter sum differs");
+            long sum=0;
+            for (var kind : GeometryWorkContext.Kind.values()) {
+                if (kind==GeometryWorkContext.Kind.MOVE_FIT && !placementMeasured) continue;
+                var count=counters.get(kind);
+                if(count==null||count<0)throw new IllegalArgumentException("Invalid auxiliary counter");
+                sum=Math.addExact(sum,count);
+            }
+            if(sum!=visits)throw new IllegalArgumentException("Auxiliary counter sum differs");
             if(sourceFacts.isPresent()&&sourceFacts.orElseThrow().captureAuxiliaryVisits().orElse(0)>visits)throw new IllegalArgumentException("Capture work exceeds total source work");
         }
     }
@@ -183,7 +200,7 @@ public record RefinementAttemptDiagnostics(Binding binding, Optional<RefinementO
         public SourceFacts {
             Objects.requireNonNull(ticket);Objects.requireNonNull(sourceKind);Objects.requireNonNull(coverage);Objects.requireNonNull(frameRole);Objects.requireNonNull(captureAuxiliaryVisits);
             for(String value:List.of(sourceIdentityHash,planHash,frameHash,inputHash))if(!value.matches("[a-f0-9]{64}"))throw new IllegalArgumentException("Checksummed source facts required");
-            if(frameWidth<1||frameHeight<1||outputGridWidth<1||outputGridHeight<1||sourceRevision<0||captureAuxiliaryVisits.orElse(0)<0||captureAuxiliaryVisits.orElse(0)>preparationCeiling(ticket.kind()))
+            if(frameWidth<1||frameHeight<1||outputGridWidth<1||outputGridHeight<1||sourceRevision<0||captureAuxiliaryVisits.orElse(0)<0||captureAuxiliaryVisits.orElse(0)>confirmedPreparationCeiling(ticket.kind()))
                 throw new IllegalArgumentException("Invalid source frame/work facts");
             if(frameRole==InputFrameRole.CAPTURED_INPUT&&coverage!=Coverage.RECAPTURED)throw new IllegalArgumentException("Captured input requires proven recapture coverage");
             if(coverage==Coverage.COVERED&&captureAuxiliaryVisits.isPresent())throw new IllegalArgumentException("Original reuse has no capture work receipt");
@@ -194,9 +211,19 @@ public record RefinementAttemptDiagnostics(Binding binding, Optional<RefinementO
         static NativeWork capture(RefinementPipeline.Result result){int calls=0;boolean known=true;for(var attempt:result.attempts()){var count=attempt.nativeCallAvailability();if(count.isEmpty())known=false;else calls=Math.addExact(calls,count.getAsInt());}return new NativeWork(result.outcome(),result.actualWork(),known?OptionalInt.of(calls):OptionalInt.empty());}
     }
     public record Binding(OperationTicket ticket, StageId rootStage, String rootSourceIdentity,
-            String originalNetworkHash, String rootParameterHash, String frozenGeometryIdentity, String parentIdentity) {
+            String originalNetworkHash, String rootParameterHash, String frozenGeometryIdentity, String parentIdentity,
+            Optional<Invocation> invocation) {
+        public Binding(OperationTicket ticket, StageId rootStage, String rootSourceIdentity,
+                String originalNetworkHash, String rootParameterHash, String frozenGeometryIdentity, String parentIdentity) {
+            this(ticket, rootStage, rootSourceIdentity, originalNetworkHash, rootParameterHash, frozenGeometryIdentity,
+                parentIdentity, Optional.empty());
+        }
         public Binding {
-            Objects.requireNonNull(ticket);Objects.requireNonNull(rootStage);
+            Objects.requireNonNull(ticket);Objects.requireNonNull(rootStage);Objects.requireNonNull(invocation);
+            invocation.ifPresent(value -> {
+                if (!ticket.equals(value.ticket()) || !parentIdentity.equals(value.parentReferenceIdentity()))
+                    throw new IllegalArgumentException("Diagnostic invocation differs from its actual parent");
+            });
             for(String value:List.of(rootSourceIdentity,originalNetworkHash,rootParameterHash,frozenGeometryIdentity,parentIdentity))
                 if(value==null||value.isBlank()||value.length()>4096)throw new IllegalArgumentException("Bounded factual diagnostic identity required");
         }
@@ -204,15 +231,26 @@ public record RefinementAttemptDiagnostics(Binding binding, Optional<RefinementO
     public RefinementAttemptDiagnostics {
         Objects.requireNonNull(binding);Objects.requireNonNull(pipeline);Objects.requireNonNull(publication);Objects.requireNonNull(phase);Objects.requireNonNull(cause);Objects.requireNonNull(sourcePreparation);
         if(materializationRefusals<0)throw new IllegalArgumentException("Negative observed refusal count");
-        sourcePreparation.ifPresent(work->{if(work.maximumVisits().orElse(8_000_000L)>preparationCeiling(binding.ticket().kind()))throw new IllegalArgumentException("Preparation ceiling does not belong to this operation kind");});
+        sourcePreparation.ifPresent(work->{
+            var kind=binding.ticket().kind();
+            long allowed=work.confirmedResourceRetry()?confirmedPreparationCeiling(kind):preparationCeiling(kind);
+            if(work.maximumVisits().orElse(8_000_000L)>allowed)
+                throw new IllegalArgumentException("Preparation ceiling does not belong to this operation kind");
+        });
         sourcePreparation.flatMap(SourcePreparationWork::sourceFacts).ifPresent(facts->{
             if(!facts.ticket().equals(binding.ticket())||!facts.sourceIdentityHash().equals(sourceIdentityHash(binding.rootSourceIdentity())))
                 throw new IllegalArgumentException("Source facts belong to another attempt");
         });
         pipeline.ifPresent(receipt->{if(!receipt.ticket().equals(binding.ticket())||!receipt.parentIdentity().equals(binding.parentIdentity())
-            ||!receipt.originalNetworkHash().equals(binding.originalNetworkHash()))throw new IllegalArgumentException("Attempt receipt binding differs");});
+            ||!receipt.originalNetworkHash().equals(binding.originalNetworkHash())
+            ||receipt.targetNetworkHash().isPresent() && !receipt.targetNetworkHash().equals(binding.invocation()
+                .flatMap(Invocation::target).map(AuthorityIdentity::networkHash)))throw new IllegalArgumentException("Attempt receipt binding differs");});
     }
     private static long preparationCeiling(StageKind kind){return kind==StageKind.REFINE_A||kind==StageKind.REFINE_B||kind==StageKind.SMOOTH?64_000_000L:8_000_000L;}
+    private static long confirmedPreparationCeiling(StageKind kind) {
+        long ordinary=preparationCeiling(kind);
+        return ordinary==64_000_000L?SourcePreparationWork.CONFIRMED_RETRY_VISITS:ordinary;
+    }
     private static String sourceIdentityHash(String identity) {
         try {
             return HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
@@ -242,6 +280,7 @@ public record RefinementAttemptDiagnostics(Binding binding, Optional<RefinementO
             // Bound the copy before capture. Everything counted is an existing factual result leaf.
             long estimate=16384+textBytes(binding.rootSourceIdentity())+textBytes(binding.originalNetworkHash())
                 +textBytes(binding.rootParameterHash())+textBytes(binding.frozenGeometryIdentity())+textBytes(binding.parentIdentity())+textBytes(binding.ticket().choice().value());
+            if (estimate > bytes) { unavailable=true; return Optional.empty(); }
             for(var attempt:result.attempts()) {
                 estimate=add(estimate,4096L+textBytes(attempt.reason())+textBytes(attempt.source().palette())+textBytes(attempt.source().mapping()));
                 if(attempt.run().isPresent()) {
@@ -251,7 +290,12 @@ public record RefinementAttemptDiagnostics(Binding binding, Optional<RefinementO
                 }
                 if(estimate>bytes){unavailable=true;return Optional.empty();}
             }
-            return Optional.of(RefinementOperationReceipt.capture(binding.ticket(),parent,result));
+            try {
+                return Optional.of(RefinementOperationReceipt.capture(binding.ticket(),parent,result));
+            } catch (IllegalArgumentException | AttemptMemoryLedger.ResourceLimitException unavailableReceipt) {
+                unavailable = true;
+                return Optional.empty();
+            }
         }
         boolean retain(RefinementAttemptDiagnostics value) {
             return retain(value,Optional.empty(),Optional.empty());

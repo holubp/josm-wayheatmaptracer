@@ -16,9 +16,11 @@ import javax.swing.SwingUtilities;
 import org.openstreetmap.josm.data.osm.DataSet;
 import org.openstreetmap.josm.data.osm.Node;
 import org.openstreetmap.josm.data.osm.OsmPrimitive;
+import org.openstreetmap.josm.data.osm.OsmPrimitiveType;
 import org.openstreetmap.josm.data.osm.Relation;
 import org.openstreetmap.josm.data.osm.RelationMember;
 import org.openstreetmap.josm.data.osm.Way;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.model.AlignmentMode;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.ClosureDescriptor;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.DetachedNode;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.DetachedPrimitive;
@@ -36,7 +38,9 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.model.OccurrenceRange;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.PrimitiveKey;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.RecoveryPermissions;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.SnapshotRole;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.LiveBPreviewService.PreciseRefinementReceiptPermit;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.SelectionIntegrity;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.PostprocessingValidationWork;
 
 /** Captures one bounded, detached network snapshot from JOSM's EDT. */
 public final class NetworkSnapshotCapture {
@@ -210,19 +214,90 @@ public final class NetworkSnapshotCapture {
         private final Specification specification;
         private final NetworkSnapshot snapshot;
         private final Set<PrimitiveKey> originalLegacyMovable;
+        private final CollisionEnvelopeQuery.Definition collisionQuery;
+        private final List<Integer> selectedVersions;
+        private final boolean nativeMove;
+        private final CapturedSnapshot preciseOriginal;
 
         private CapturedSnapshot(DataSet dataSet, Specification specification,
-                NetworkSnapshot snapshot) { this(dataSet,specification,snapshot,Set.of()); }
-        private CapturedSnapshot(DataSet dataSet, Specification specification,
-                NetworkSnapshot snapshot, Set<PrimitiveKey> originalLegacyMovable) {
+                NetworkSnapshot snapshot, Set<PrimitiveKey> originalLegacyMovable,
+                CollisionEnvelopeQuery.Definition collisionQuery, boolean nativeMove) {
             this.dataSet = dataSet;
             this.specification = specification;
             this.snapshot = snapshot;
             this.originalLegacyMovable = Set.copyOf(originalLegacyMovable);
+            this.collisionQuery = collisionQuery;
+            this.nativeMove = nativeMove;
+            this.preciseOriginal = null;
+            selectedVersions = currentSelectedVersions();
         }
+
+        private CapturedSnapshot(CapturedSnapshot target, CapturedSnapshot original) {
+            dataSet = target.dataSet;
+            specification = target.specification;
+            snapshot = target.snapshot;
+            originalLegacyMovable = target.originalLegacyMovable;
+            collisionQuery = target.collisionQuery;
+            selectedVersions = target.selectedVersions;
+            nativeMove = false;
+            preciseOriginal = original;
+        }
+
         NetworkSnapshot recapture(DataSet actual) {
             if(actual!=dataSet)throw new IllegalStateException("Original capture dataset changed");
-            return capture(actual,specification,DEFAULT_LIMITS,originalLegacyMovable);
+            var lock = dataSet.getReadLock();
+            lock.lock();
+            try {
+                if (!selectedVersions.equals(currentSelectedVersions())) {
+                    throw new IllegalStateException("Original selected OSM versions changed");
+                }
+                return capture(actual,specification,DEFAULT_LIMITS,originalLegacyMovable,collisionQuery);
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        private List<Integer> currentSelectedVersions() {
+            var selected = dataSet.getPrimitiveById(specification.selectedWayKey().id(), OsmPrimitiveType.WAY);
+            if (!(selected instanceof Way way)) {
+                throw new IllegalStateException("Original selected way is unavailable");
+            }
+            var versions = new ArrayList<Integer>(way.getNodesCount() + 1);
+            versions.add(way.getVersion());
+            for (var node : way.getNodes()) {
+                PostprocessingValidationWork.visit();
+                versions.add(node.getVersion());
+            }
+            return List.copyOf(versions);
+        }
+
+        /** Proves that two live captures used the same original selected way and occurrence states. */
+        public void requireSameSelectedSource(CapturedSnapshot target) {
+            var wayKey = specification.selectedWayKey();
+            if (target.dataSet != dataSet || target.snapshot == snapshot
+                    || !specification.datasetIdentity().equals(target.specification.datasetIdentity())
+                    || specification.sourceGeneration() != target.specification.sourceGeneration()
+                    || !wayKey.equals(target.specification.selectedWayKey())
+                    || !specification.selectedRange().equals(target.specification.selectedRange())
+                    || !specification.metricFrame().equals(target.specification.metricFrame())
+                    || !specification.permissions().equals(target.specification.permissions())
+                    || !selectedVersions.equals(target.selectedVersions)) {
+                throw new IllegalStateException("Precise capture differs from the original selected source");
+            }
+            var way = (DetachedWay) snapshot.primitives().get(wayKey);
+            requireSameSourcePrimitive(wayKey, target);
+            for (var key : way.nodeKeys()) {
+                PostprocessingValidationWork.visit();
+                requireSameSourcePrimitive(key, target);
+            }
+        }
+
+        private void requireSameSourcePrimitive(PrimitiveKey key, CapturedSnapshot target) {
+            if (!Objects.equals(snapshot.primitives().get(key), target.snapshot.primitives().get(key))
+                    || !Objects.equals(snapshot.incomingReferrerWatches().get(key),
+                            target.snapshot.incomingReferrerWatches().get(key))) {
+                throw new IllegalStateException("Original selected way geometry or referrers changed");
+            }
         }
 
         /** Returns the exact immutable capture specification. */
@@ -246,6 +321,22 @@ public final class NetworkSnapshotCapture {
         boolean belongsTo(DataSet candidate) {
             return dataSet == candidate;
         }
+
+        boolean restrictsShapeInsertion() {
+            return nativeMove || isOriginalLegacyMoveCapture();
+        }
+
+        boolean requiresExactPlan() {
+            return preciseOriginal != null;
+        }
+
+        void requirePairedOriginalCurrent(DataSet actual) {
+            if (preciseOriginal != null) preciseOriginal.requireCurrent(actual);
+        }
+
+        boolean isOriginalLegacyMoveCapture() {
+            return collisionQuery == CollisionEnvelopeQuery.ORIGINAL_LEGACY_MOVE;
+        }
     }
 
     /** Captures using the production limits. */
@@ -257,8 +348,37 @@ public final class NetworkSnapshotCapture {
      * Captures and returns an unforgeable receipt binding the specification, result, and dataset.
      */
     public static CapturedSnapshot captureBound(DataSet dataSet, Specification specification) {
-        NetworkSnapshot snapshot = capture(dataSet, specification, DEFAULT_LIMITS);
-        return new CapturedSnapshot(dataSet, specification, snapshot);
+        return captureBound(dataSet, specification, false);
+    }
+
+    /** Keeps native Move's live insertion policy on the receipt without altering frozen transport. */
+    public static CapturedSnapshot captureNativeBound(DataSet dataSet, Specification specification, AlignmentMode mode) {
+        return captureBound(dataSet, specification, Objects.requireNonNull(mode) == AlignmentMode.MOVE_EXISTING_NODES);
+    }
+
+    /** Pairs the approved target and original Move receipts without recapturing either graph. */
+    public static CapturedSnapshot sealPreciseRefinement(DataSet dataSet, CapturedSnapshot original,
+            CapturedSnapshot target, PreciseRefinementReceiptPermit permit) {
+        if (permit == null || !permit.authorizes(dataSet, original, target)
+                || !original.belongsTo(dataSet) || !target.belongsTo(dataSet)
+                || !original.restrictsShapeInsertion() || target.restrictsShapeInsertion()) {
+            throw new IllegalArgumentException("Precise receipt requires its exact live refinement capture");
+        }
+        original.requireSameSelectedSource(target);
+        return new CapturedSnapshot(target, original);
+    }
+
+    private static CapturedSnapshot captureBound(DataSet dataSet, Specification specification, boolean nativeMove) {
+        Objects.requireNonNull(dataSet);
+        var lock = dataSet.getReadLock();
+        lock.lock();
+        try {
+            NetworkSnapshot snapshot = capture(dataSet, specification, DEFAULT_LIMITS);
+            return new CapturedSnapshot(dataSet, specification, snapshot, Set.of(),
+                CollisionEnvelopeQuery.DEFINITION, nativeMove);
+        } finally {
+            lock.unlock();
+        }
     }
 
     /**
@@ -273,13 +393,65 @@ public final class NetworkSnapshotCapture {
                 || selection.startIndex()!=specification.selectedRange().firstIndex() || selection.endIndex()!=specification.selectedRange().lastIndex()
                 || config.heatmap().adjustJunctionNodes() != (specification.permissions().junctionPolicy()==JunctionPolicy.LEGACY_BOUNDED_MOVE))
             throw new IllegalArgumentException("Original Legacy selection and movement intent differ from capture");
-        var permitted=new LinkedHashSet<PrimitiveKey>();
-        for(var node:selection.segmentNodes())if(!selection.fixedNodes().contains(node)&&!node.hasKeys()
-                &&node.getReferrers().stream().noneMatch(ref->ref instanceof Relation))permitted.add(key(node));
-        if(!permitted.containsAll(specification.movableExistingNodeKeys()))
-            throw new IllegalArgumentException("Original Legacy capture cannot grant protected or foreign movement");
-        var snapshot=capture(dataSet,specification,DEFAULT_LIMITS,permitted);
-        return new CapturedSnapshot(dataSet,specification,snapshot,permitted);
+        var lock = dataSet.getReadLock();
+        lock.lock();
+        try {
+            var selectedNodes = selection.segmentNodes();
+            if (selection.endIndex() >= selection.way().getNodesCount()
+                    || !selection.way().getNodes().subList(selection.startIndex(), selection.endIndex() + 1)
+                            .equals(selectedNodes)) {
+                throw new IllegalArgumentException("Original Legacy selection differs from live way geometry");
+            }
+            var permitted=new LinkedHashSet<PrimitiveKey>();
+            for(var node:selectedNodes)if(!selection.fixedNodes().contains(node)&&!node.hasKeys()
+                    &&node.getReferrers().stream().noneMatch(ref->ref instanceof Relation))permitted.add(key(node));
+            if(!permitted.containsAll(specification.movableExistingNodeKeys()))
+                throw new IllegalArgumentException("Original Legacy capture cannot grant protected or foreign movement");
+            var query = CollisionEnvelopeQuery.DEFINITION;
+            if (config.heatmap().alignmentMode() == org.openstreetmap.josm.plugins.wayheatmaptracer.model.AlignmentMode.MOVE_EXISTING_NODES) {
+                specification = originalLegacyMoveSpecification(specification, selection);
+                query = CollisionEnvelopeQuery.ORIGINAL_LEGACY_MOVE;
+            }
+            var snapshot=captureLocked(dataSet,specification,DEFAULT_LIMITS,permitted,query);
+            return new CapturedSnapshot(dataSet, specification, snapshot, permitted, query, false);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private static Specification originalLegacyMoveSpecification(Specification specification,
+            org.openstreetmap.josm.plugins.wayheatmaptracer.model.SelectionContext selection) {
+        if (specification.mayCreateNodes() || !specification.removableExistingNodeKeys().isEmpty()
+                || !specification.permissions().sharedNodeDisconnectionIntent().isEmpty()
+                || specification.permissions().widerDiscovery()
+                || specification.permissions().reconstructIncidentWays()
+                || specification.permissions().junctionPolicy() == JunctionPolicy.REATTACH) {
+            throw new IllegalArgumentException("Original Legacy Move permits only existing-node movement");
+        }
+        var frame = specification.metricFrame();
+        var points = selection.segmentNodes().stream()
+                .map(node -> frame.toMetric(new GeographicPoint(node.lat(), node.lon()))).toList();
+        double radius = specification.permissions().ordinaryRadiusMeters();
+        var decision = org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.MetricCorridorRegion
+                .aroundPolyline(points, radius);
+        if (!decision.equals(specification.editRegion())) {
+            throw new IllegalArgumentException("Original Legacy Move edit region differs from the selected route");
+        }
+        var expanded = org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.MetricCorridorRegion
+                .aroundPolyline(points, org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementEditOverride
+                        .MAXIMUM_RADIUS_MULTIPLIER * radius);
+        // The wider rectangles subsume the narrow originals. Keep every additional context polygon.
+        var originalPolygons = Set.copyOf(decision.polygons());
+        var polygons = new java.util.ArrayList<>(expanded.polygons());
+        specification.collisionEnvelope().polygons().stream().filter(p -> !originalPolygons.contains(p))
+                .forEach(polygons::add);
+        return new Specification(specification.snapshotId(), specification.datasetIdentity(),
+                specification.sourceGeneration(), specification.selectedWayKey(), specification.selectedRange(),
+                frame, new MetricRegion(polygons), specification.editRegion(), specification.editableWayOccurrences(),
+                specification.editableExistingKeys(), specification.movableExistingNodeKeys(),
+                specification.removableExistingNodeKeys(), specification.explicitlyProtectedNodeKeys(),
+                false, specification.permissions(), specification.readOnlyPorts(), specification.fixedReceiverGeometry(),
+                specification.disconnectionSource());
     }
 
     /**
@@ -319,10 +491,10 @@ public final class NetworkSnapshotCapture {
     }
 
     static NetworkSnapshot capture(DataSet dataSet, Specification specification, Limits limits) {
-        return capture(dataSet,specification,limits,Set.of());
+        return capture(dataSet,specification,limits,Set.of(),CollisionEnvelopeQuery.DEFINITION);
     }
     private static NetworkSnapshot capture(DataSet dataSet, Specification specification, Limits limits,
-            Set<PrimitiveKey> originalLegacyMovable) {
+            Set<PrimitiveKey> originalLegacyMovable, CollisionEnvelopeQuery.Definition collisionQuery) {
         if (!SwingUtilities.isEventDispatchThread()) {
             throw new IllegalStateException("Network snapshot capture must execute on the EDT");
         }
@@ -332,18 +504,18 @@ public final class NetworkSnapshotCapture {
         Lock readLock = dataSet.getReadLock();
         readLock.lock();
         try {
-            return captureLocked(dataSet, specification, limits, originalLegacyMovable);
+            return captureLocked(dataSet, specification, limits, originalLegacyMovable, collisionQuery);
         } finally {
             readLock.unlock();
         }
     }
 
     private static NetworkSnapshot captureLocked(DataSet dataSet, Specification specification,
-        Limits limits, Set<PrimitiveKey> originalLegacyMovable) {
+        Limits limits, Set<PrimitiveKey> originalLegacyMovable, CollisionEnvelopeQuery.Definition collisionQuery) {
         Inventory inventory = Inventory.scan(dataSet, limits);
         validateAuthority(dataSet, specification, inventory, originalLegacyMovable);
         CollisionEnvelopeQuery.Result query = CollisionEnvelopeQuery.execute(
-            dataSet, specification.metricFrame(), specification.collisionEnvelope());
+            dataSet, specification.metricFrame(), specification.collisionEnvelope(), collisionQuery);
         Materializer materializer = new Materializer(dataSet, inventory, limits);
         materializer.include(specification.selectedWayKey());
         query.intersectingWayKeys().stream().sorted().forEach(materializer::include);
@@ -833,6 +1005,7 @@ public final class NetworkSnapshotCapture {
             Inventory inventory = new Inventory(dataSet, limits);
             int examinedPrimitives = 0;
             for (OsmPrimitive primitive : dataSet.allPrimitives()) {
+                PostprocessingValidationWork.visit();
                 if (examinedPrimitives >= limits.maximumExaminedPrimitives()) {
                     throw new IllegalStateException("Network capture primitive budget exceeded");
                 }
@@ -876,6 +1049,7 @@ public final class NetworkSnapshotCapture {
         }
 
         private void addReferrer(PrimitiveKey target, PrimitiveKey referrer) {
+            PostprocessingValidationWork.visit();
             if (incoming.computeIfAbsent(target, ignored -> new LinkedHashSet<>()).add(referrer)) {
                 if (storedReferrers >= limits.maximumExaminedReferences()) {
                     throw new IllegalStateException("Network capture referrer index budget exceeded");
@@ -972,13 +1146,17 @@ public final class NetworkSnapshotCapture {
 
         Map<PrimitiveKey, DetachedPrimitive> detach() {
             Map<PrimitiveKey, DetachedPrimitive> result = new LinkedHashMap<>();
-            included.stream().sorted().forEach(key -> result.put(key, detach(inventory.require(key))));
+            included.stream().sorted(PostprocessingValidationWork.naturalOrder()).forEach(key -> {
+                PostprocessingValidationWork.visit();
+                result.put(key, detach(inventory.require(key)));
+            });
             return Map.copyOf(result);
         }
 
         Map<PrimitiveKey, Set<PrimitiveKey>> watches() {
             long total = 0;
-            for (PrimitiveKey key : included.stream().sorted().toList()) {
+            for (PrimitiveKey key : included.stream().sorted(PostprocessingValidationWork.naturalOrder()).toList()) {
+                PostprocessingValidationWork.visit();
                 Set<PrimitiveKey> refs = inventory.referrers(key);
                 total += refs.size();
                 if (total > limits.maximumWatchIdentities()) {
@@ -986,7 +1164,8 @@ public final class NetworkSnapshotCapture {
                 }
             }
             Map<PrimitiveKey, Set<PrimitiveKey>> result = new LinkedHashMap<>();
-            for (PrimitiveKey key : included.stream().sorted().toList()) {
+            for (PrimitiveKey key : included.stream().sorted(PostprocessingValidationWork.naturalOrder()).toList()) {
+                PostprocessingValidationWork.visit();
                 Set<PrimitiveKey> refs = inventory.referrers(key);
                 result.put(key, Set.copyOf(refs));
             }
@@ -1003,6 +1182,7 @@ public final class NetworkSnapshotCapture {
                             .sorted().forEach(pending::addLast));
             long watched = core.incomingReferrerWatches().values().stream().mapToLong(Set::size).sum();
             while (!pending.isEmpty()) {
+                PostprocessingValidationWork.visit();
                 PrimitiveKey relationKey = pending.removeFirst();
                 if (relations.containsKey(relationKey)) continue;
                 Relation relation = (Relation) inventory.require(relationKey);
@@ -1018,6 +1198,7 @@ public final class NetworkSnapshotCapture {
                 }
                 List<NonTransportSemanticWitness.Member> members = new ArrayList<>();
                 for (RelationMember member : relation.getMembers()) {
+                    PostprocessingValidationWork.visit();
                     OsmPrimitive primitive = member.getMember();
                     boolean complete = memberCompleteness.computeIfAbsent(key(primitive),
                             ignored -> semanticMemberComplete(primitive));
@@ -1040,6 +1221,7 @@ public final class NetworkSnapshotCapture {
                 inventory.chargeExaminedReferences(way.getNodesCount());
                 if (way.getNodesCount() < 2) return false;
                 for (Node node : way.getNodes()) {
+                    PostprocessingValidationWork.visit();
                     if (node.getDataSet() != dataSet || node.isDeleted() || node.isIncomplete()
                             || !node.isLatLonKnown()) return false;
                 }
@@ -1062,6 +1244,7 @@ public final class NetworkSnapshotCapture {
             if (primitive instanceof Way way) {
                 List<PrimitiveKey> nodes = new ArrayList<>(way.getNodesCount());
                 for (int index = 0; index < way.getNodesCount(); index++) {
+                    PostprocessingValidationWork.visit();
                     nodes.add(key(way.getNode(index)));
                 }
                 return new DetachedWay(key, nodes, tags, false, way.isModified());
@@ -1069,6 +1252,7 @@ public final class NetworkSnapshotCapture {
             Relation relation = (Relation) primitive;
             List<DetachedRelationMember> members = new ArrayList<>(relation.getMembersCount());
             for (int index = 0; index < relation.getMembersCount(); index++) {
+                PostprocessingValidationWork.visit();
                 RelationMember member = relation.getMember(index);
                 members.add(new DetachedRelationMember(key(member.getMember()), member.getRole()));
             }

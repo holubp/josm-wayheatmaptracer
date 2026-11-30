@@ -38,6 +38,7 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.model.GeometryCleanupConf
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.GeometryCleanupMode;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.GeometryCleanupPreset;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.JunctionPolicy;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.model.LegacyMoveChordAuthority;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.LocalMetricFrame;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.MetricPoint;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.MetricRegion;
@@ -447,17 +448,18 @@ public final class FrozenReplayCodec {
             throw new IllegalArgumentException("Edit plan is required");
         }
         boolean explicit = !plan.permissions().sharedNodeDisconnectionIntent().isEmpty();
+        var moveChords = plan.moveChordFacts();
         try {
             BoundedByteArrayOutputStream bytes = new BoundedByteArrayOutputStream(
                 Format15Safety.MAX_ARTIFACT_BYTES);
             try (DataOutputStream out = new DataOutputStream(bytes)) {
                 out.writeInt(0x57544550);
-                boolean semantic = explicit || plan.before().semanticWitness() != null
+                boolean semantic = moveChords != null || explicit || plan.before().semanticWitness() != null
                         || plan.after().semanticWitness() != null;
-                boolean payloadFact = hasPayloadCompletenessFact(plan.before())
+                boolean payloadFact = moveChords != null || hasPayloadCompletenessFact(plan.before())
                         || hasPayloadCompletenessFact(plan.after())
                         || hasPayloadCompletenessFact(plan.disconnectionSource());
-                out.writeInt(payloadFact ? 5 : explicit ? 4 : semantic ? 3
+                out.writeInt(moveChords != null ? 6 : payloadFact ? 5 : explicit ? 4 : semantic ? 3
                         : plan.metricFrame().hasCompleteNumericalIdentity() ? 2 : 1);
                 if (payloadFact) out.writeBoolean(explicit);
                 if (semantic) out.writeBoolean(plan.metricFrame().hasCompleteNumericalIdentity());
@@ -491,6 +493,10 @@ public final class FrozenReplayCodec {
                     en(out, plan.disconnectionGeometryMode());
                     occurrenceMap(out, plan.disconnectedOccurrenceReplacements());
                 }
+                if (moveChords != null) {
+                    writeOccurrences(out, moveChords.chordStarts());
+                    writeOccurrences(out, moveChords.overRadiusOccurrences());
+                }
                 str(out, plan.canonicalHash());
             }
             return bytes.toByteArray();
@@ -511,7 +517,7 @@ public final class FrozenReplayCodec {
                 throw new IllegalArgumentException("Unsupported edit plan codec version");
             }
             int version = in.readInt();
-            if (version < 1 || version > 5) {
+            if (version < 1 || version > 6) {
                 throw new IllegalArgumentException("Unsupported edit plan codec version");
             }
             boolean explicit = version >= 5 ? in.readBoolean() : version >= 4;
@@ -548,13 +554,15 @@ public final class FrozenReplayCodec {
                 mode = en(in, AlignmentMode.class);
                 replacements = occurrenceMap(in);
             }
+            var moveChords = version >= 6
+                    ? new LegacyMoveChordAuthority.Facts(readOccurrences(in), readOccurrences(in)) : null;
             String expectedHash = Format15Safety.requiredHash(str(in), "planHash");
             if (in.read() != -1) {
                 throw new IllegalArgumentException("Edit plan artifact has trailing data");
             }
             AlignmentEditPlan plan = new AlignmentEditPlan(selectedWay, selectedRange,
                 before, after, metricFrame, permissions, settings, evidence,
-                parameters, route, previews, validation, source, replacements, mode);
+                parameters, route, previews, validation, source, replacements, mode, moveChords, null);
             if (!expectedHash.equals(plan.canonicalHash())) {
                 throw new IllegalArgumentException("Edit plan artifact identity mismatch");
             }
@@ -564,6 +572,18 @@ public final class FrozenReplayCodec {
         } finally {
             DECODE_ADMISSION.remove();
         }
+    }
+
+    private static void writeOccurrences(DataOutputStream out, List<Integer> occurrences) throws IOException {
+        count(out, occurrences.size());
+        for (int occurrence : occurrences) out.writeInt(occurrence);
+    }
+
+    private static List<Integer> readOccurrences(DataInputStream in) throws IOException {
+        int size = count(in);
+        List<Integer> occurrences = new ArrayList<>(size);
+        for (int index = 0; index < size; index++) occurrences.add(in.readInt());
+        return occurrences;
     }
 
     private static void request(DataOutputStream out, TraceRequest r, boolean payloadFactSchema) throws IOException {

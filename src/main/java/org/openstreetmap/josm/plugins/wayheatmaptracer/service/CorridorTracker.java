@@ -1,6 +1,7 @@
 package org.openstreetmap.josm.plugins.wayheatmaptracer.service;
 
 import java.awt.geom.Point2D;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -56,18 +57,28 @@ public final class CorridorTracker {
         if (seeds.isEmpty()) {
             return List.of();
         }
-        if(memoryOwner!=null) {
-            long maximumBands=profiles.stream().mapToLong(profile->profile.bands().size()).max().orElse(0);
-            // Both directions, old/new 24-state fronts and their copied full-path maps, plus all
-            // completed seed paths. This bounds reachable allocation, not cumulative garbage.
-            long paths=Math.addExact(seeds.size(),Math.multiplyExact(MAX_STATES_PER_SEED,maximumBands+3));
-            memoryOwner.reserve(Math.addExact(65536L,Math.multiplyExact(Math.multiplyExact(profiles.size(),paths),512L)));
+        if (memoryOwner != null) {
+            // Completed tracks retain one immutable map per seed until grouping finishes.
+            memoryOwner.reserve(4096L + 512L * seeds.size() + 128L * seeds.size() * profiles.size());
         }
+        long maximumBands = profiles.stream().mapToLong(profile -> profile.bands().size()).max().orElse(0);
+        // Prior rows retain at most one link per surviving state. The two directional
+        // searches cover disjoint rows. Charge the current expansion and sorting work
+        // plus the temporary maps used to reconstruct and merge the winning paths.
+        long scratchBytes = 65536L + (64L * (MAX_STATES_PER_SEED + 1) + 512L) * profiles.size()
+            + 256L * MAX_STATES_PER_SEED * (maximumBands + 3);
+        try (var scratch = memoryOwner == null ? null : memoryOwner.reserve(scratchBytes)) {
+            return trackSeeds(profiles, sourcePixelSizePx, scaleEvidence, seeds);
+        }
+    }
+
+    private List<CorridorTrack> trackSeeds(List<CorridorProfile> profiles, double sourcePixelSizePx,
+            Map<String, BandScaleEvidence> scaleEvidence, List<Seed> seeds) {
         double sourcePixel = validSourcePixel(sourcePixelSizePx);
         List<CorridorTrack> tracks = new ArrayList<>();
         int trackIndex = 1;
         for (Seed seed : seeds) {
-            PathState best = solveSeed(profiles, seed.profileIndex(), seed.band(), sourcePixel, scaleEvidence);
+            SeedResult best = solveSeed(profiles, seed.profileIndex(), seed.band(), sourcePixel, scaleEvidence);
             int minimumSupport = Math.max(2, (int) Math.ceil(profiles.size() * 0.03));
             if (best.points().size() < minimumSupport) {
                 continue;
@@ -102,31 +113,28 @@ public final class CorridorTracker {
         if (!seed.hasMeasuredCenter()) {
             throw new IllegalArgumentException("A boundary-censored core cannot seed a positional corridor track");
         }
-        PathState state = solveSeed(profiles, seedProfile, seed, validSourcePixel(sourcePixelSizePx), Map.of());
+        SeedResult state = solveSeed(profiles, seedProfile, seed, validSourcePixel(sourcePixelSizePx), Map.of());
         return new CorridorTrack("seed-track", state.points(), state.score(),
             state.points().size() / (double) profiles.size(), false, List.of(), "");
     }
 
-    private PathState solveSeed(
+    private SeedResult solveSeed(
         List<CorridorProfile> profiles,
         int seedProfile,
         CorridorBand seed,
         double sourcePixel,
         Map<String, BandScaleEvidence> scaleEvidence
     ) {
-        Map<Integer, CorridorTrackPoint> seedPoints = new LinkedHashMap<>();
-        seedPoints.put(seedProfile, new CorridorTrackPoint(seedProfile, seed, false));
+        PathLink seedLink = new PathLink(seedProfile, seed, false, false, null);
         Point2D.Double seedCenter = centerPoint(profiles.get(seedProfile), seed);
         PathState seedState = new PathState(seedProfile, -1, seed, seedCenter, null, Double.NaN,
-            bandReward(seed), 0, seedPoints);
+            bandReward(seed), 0, seedLink);
         PathState forward = advance(profiles, seedState, seedProfile + 1, profiles.size(), 1, sourcePixel,
             scaleEvidence);
         PathState backward = advance(profiles, seedState, seedProfile - 1, -1, -1, sourcePixel,
             scaleEvidence);
-        Map<Integer, CorridorTrackPoint> merged = mergeTrackPoints(backward.points(), forward.points());
-        return new PathState(forward.lastProfileIndex(), forward.previousProfileIndex(), forward.band(),
-            forward.centerPoint(), forward.previousCenterPoint(), forward.previousOffsetPx(),
-            forward.score() + backward.score() - bandReward(seed), 0, merged);
+        var merged = mergeTrackPoints(reconstruct(backward.path()), reconstruct(forward.path()));
+        return new SeedResult(forward.score() + backward.score() - bandReward(seed), merged);
     }
 
     private PathState advance(
@@ -226,19 +234,23 @@ public final class CorridorTracker {
         double uncertainty = observation.uncertaintyPx() / sourcePixel;
         double cost = displacement * 0.75 + widthChange * 0.35 + acceleration * 0.18
             + uncertainty * 0.10 + state.gapCount() * 0.35;
-        Map<Integer, CorridorTrackPoint> points = new LinkedHashMap<>(state.points());
         boolean bridged = state.gapCount() > 0;
-        if (bridged && direction < 0) {
-            CorridorTrackPoint higherBoundary = points.get(state.lastProfileIndex());
-            if (higherBoundary == null) {
-                throw new IllegalStateException("Backward bridge lost its higher-index observed boundary");
-            }
-            points.put(state.lastProfileIndex(), new CorridorTrackPoint(
-                higherBoundary.profileIndex(), higherBoundary.band(), true));
-        }
-        points.put(profileIndex, new CorridorTrackPoint(profileIndex, observation, bridged && direction > 0));
+        var path = new PathLink(profileIndex, observation, bridged && direction > 0,
+            bridged && direction < 0, state.path());
         return new PathState(profileIndex, state.lastProfileIndex(), observation, center, state.centerPoint(),
-            state.band().centerOffsetPx(), state.score() + bandReward(observation) - cost, 0, points);
+            state.band().centerOffsetPx(), state.score() + bandReward(observation) - cost, 0, path);
+    }
+
+    private Map<Integer, CorridorTrackPoint> reconstruct(PathLink latest) {
+        var points = new ArrayDeque<CorridorTrackPoint>();
+        boolean bridgedByNext = false;
+        for (PathLink link = latest; link != null; link = link.previous()) {
+            points.addFirst(new CorridorTrackPoint(link.profileIndex(), link.band(), link.bridged() || bridgedByNext));
+            bridgedByNext = link.markPreviousBridged();
+        }
+        var ordered = new LinkedHashMap<Integer, CorridorTrackPoint>();
+        for (var point : points) ordered.put(point.profileIndex(), point);
+        return ordered;
     }
 
     private Map<Integer, CorridorTrackPoint> mergeTrackPoints(
@@ -530,13 +542,18 @@ public final class CorridorTracker {
         double previousOffsetPx,
         double score,
         int gapCount,
-        Map<Integer, CorridorTrackPoint> points
+        PathLink path
     ) {
         PathState withGap() {
             return new PathState(lastProfileIndex, previousProfileIndex, band, centerPoint, previousCenterPoint,
-                previousOffsetPx, score - 0.18 * (gapCount + 1), gapCount + 1, points);
+                previousOffsetPx, score - 0.18 * (gapCount + 1), gapCount + 1, path);
         }
     }
+
+    private record PathLink(int profileIndex, CorridorBand band, boolean bridged,
+            boolean markPreviousBridged, PathLink previous) { }
+
+    private record SeedResult(double score, Map<Integer, CorridorTrackPoint> points) { }
 
     private record Seed(int profileIndex, CorridorBand band) {
     }

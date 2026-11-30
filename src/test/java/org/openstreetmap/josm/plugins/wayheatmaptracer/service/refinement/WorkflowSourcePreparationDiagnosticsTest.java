@@ -37,16 +37,100 @@ class WorkflowSourcePreparationDiagnosticsTest {
         assertThrows(IllegalArgumentException.class,()->new LegacyRefinementWorkflow.SourcePreparationControl(8_000_000,AttemptMemoryLedger.MAX_BYTES+1,v->{}));
         assertThrows(IllegalArgumentException.class,()->new LegacyRefinementWorkflow.SourcePreparationControl(-1,AttemptMemoryLedger.MAX_BYTES,v->{}));
     }
+    @Test void preparedMoveResourceRetryKeepsTheExplicitPreciseIntent() throws Exception {
+        var decoder = new TileDecoderClassifier();
+        var workers = new LinkedBlockingQueue<Runnable>();
+        var publications = new LinkedBlockingQueue<Runnable>();
+        var workflow = new LegacyRefinementWorkflow[1];
+        var review = new LegacyReviewOwner[1];
+        var offer = new java.util.concurrent.atomic.AtomicReference<LegacyRefinementWorkflow.LimitOffer>();
+        try (var coordinator = new TileFetchCoordinator((request, credentials) -> new TransportResponse(
+                TileFetchStatus.SUCCESS_NETWORK,200,"image/png",ridge(request.address()),null,Duration.ZERO,""),
+                new ManagedTileCache(temp.resolve("precise-retry"),decoder),decoder,TileReliabilityPolicy.defaults())) {
+            try {
+                SwingUtilities.invokeAndWait(() -> {
+                    review[0] = managedReview(coordinator,AlignmentMode.MOVE_EXISTING_NODES);
+                    workflow[0] = new LegacyRefinementWorkflow(review[0],coordinator,review[0]::select,display -> {},status -> {},
+                        workers::add,publications::add,LegacyRefinementWorkflow.SourcePreparationControl.production());
+                    workflow[0].enableRuntimeDiagnostics(() -> null);
+                    workflow[0].attachLimitConfirmation(value -> { offer.set(value); return () -> {}; });
+                    workflow[0].refine(TrackerMode.PROBABILISTIC);
+                });
+                workers.remove().run();
+                SwingUtilities.invokeAndWait(publications.remove());
+                SwingUtilities.invokeAndWait(workflow[0]::cancel);
+                workers.remove().run();
+                SwingUtilities.invokeAndWait(publications.remove());
+
+                var control = LegacyRefinementWorkflow.class.getDeclaredField("sourcePreparationControl");
+                control.setAccessible(true);
+                control.set(workflow[0],new LegacyRefinementWorkflow.SourcePreparationControl(0,AttemptMemoryLedger.MAX_BYTES,visits -> {}));
+                SwingUtilities.invokeAndWait(() -> workflow[0].refine(TrackerMode.PROBABILISTIC,AlignmentMode.PRECISE_SHAPE));
+                assertTrue(workers.isEmpty(),"Capture failed before worker admission");
+                var refused = workflow[0].latestAttemptDiagnostics().orElseThrow();
+                assertEquals(RefinementAttemptDiagnostics.Cause.RESOURCE_LIMIT,refused.cause());
+                assertTrue(refused.binding().ticket().preciseTransition());
+                var beforeRetry = readLatestMixedPublication("before-capture-refusal.zip");
+                assertTrue(beforeRetry.diagnostic().binding().invocation().orElseThrow().target().isEmpty());
+                assertFalse(beforeRetry.parentReferenceBound());
+                var pending = offer.get();
+                assertNotNull(pending);
+                var allow = new org.openstreetmap.josm.plugins.wayheatmaptracer.ui.RefinementLimitConfirmation.Decision(true,false);
+                SwingUtilities.invokeAndWait(() -> { pending.confirm().accept(allow); pending.confirm().accept(allow); });
+                assertEquals(1,workers.size());
+                SwingUtilities.invokeAndWait(workflow[0]::cancel);
+                workers.remove().run();
+                SwingUtilities.invokeAndWait(publications.remove());
+                var retried = workflow[0].latestAttemptDiagnostics().orElseThrow();
+                assertEquals(RefinementAttemptDiagnostics.Cause.CANCELLED,retried.cause());
+                assertEquals(refused.binding().ticket().parent(),retried.binding().ticket().parent());
+                assertEquals(refused.binding().ticket().choice(),retried.binding().ticket().choice());
+                assertTrue(retried.binding().ticket().preciseTransition());
+                assertEquals(AlignmentMode.PRECISE_SHAPE,retried.binding().ticket().mode());
+                assertEquals(AlignmentMode.PRECISE_SHAPE,retried.binding().invocation().orElseThrow().target().orElseThrow().mode());
+                var cancelled = readLatestMixedPublication("captured-but-cancelled.zip");
+                assertEquals(retried,cancelled.diagnostic());
+                assertFalse(cancelled.parentReferenceBound(),"No engine receipt independently binds the numerical reference");
+                SwingUtilities.invokeAndWait(() -> {
+                    assertEquals(AlignmentMode.MOVE_EXISTING_NODES,workflow[0].effectiveMode());
+                    assertFalse(review[0].dataSet().isModified());
+                });
+            } finally {
+                SwingUtilities.invokeAndWait(() -> {
+                    if (workflow[0] != null) workflow[0].close();
+                    if (review[0] != null) review[0].close();
+                    DiagnosticsRegistry.setLastBundle(null);
+                });
+                while (!workers.isEmpty()) workers.remove().run();
+                while (!publications.isEmpty()) SwingUtilities.invokeAndWait(publications.remove());
+            }
+        }
+    }
+
+    private RefinementLineageCodec.LatestPublication readLatestMixedPublication(String name) throws Exception {
+        var path = temp.resolve(name);
+        DiagnosticsRegistry.writeLatest(path.toFile());
+        var archive = Format15ArchiveReader.read(path);
+        var artifact = archive.artifact(RefinementLineageCodec.ARTIFACT).orElseThrow();
+        var document = RefinementLineageCodec.read(artifact);
+        var bundle = new Format15Bundle(archive.buildIdentity(),archive.sourceIdentityHash(),archive.parameterHash(),archive.artifacts());
+        return RefinementLineageCodec.readBound(bundle,document.binding().current(),document.binding().currentChoice())
+            .orElseThrow().latestPublication().orElseThrow();
+    }
+
     @ParameterizedTest @MethodSource("failures")
     void selectedSourceHashFailureExportsOnlyItsCurrentOwnedWork(RefinementAttemptDiagnostics.Cause cause,boolean laterInHash) throws Exception {
         var decoder=new TileDecoderClassifier();var work=new LinkedBlockingQueue<Runnable>();var publications=new LinkedBlockingQueue<Runnable>();
         var workflow=new LegacyRefinementWorkflow[1];var review=new LegacyReviewOwner[1];var data=new DataSet[1];var fired=new AtomicBoolean();var firstCheckpoint=new java.util.concurrent.atomic.AtomicLong(-1);
+        var offer=new java.util.concurrent.atomic.AtomicReference<LegacyRefinementWorkflow.LimitOffer>();
+        var retryChecking=new AtomicBoolean();
         try(var coordinator=new TileFetchCoordinator((request,credentials)->new TransportResponse(TileFetchStatus.SUCCESS_NETWORK,200,"image/png",ridge(request.address()),null,Duration.ZERO,""),new ManagedTileCache(temp.resolve(cause.name()+laterInHash),decoder),decoder,TileReliabilityPolicy.defaults())) {
             long limit=cause==RefinementAttemptDiagnostics.Cause.RESOURCE_LIMIT?(laterInHash?400_000:0):8_000_000;
             long trigger=laterInHash?400_000:256;
             var control=new LegacyRefinementWorkflow.SourcePreparationControl(limit,AttemptMemoryLedger.MAX_BYTES,visits->{
                 firstCheckpoint.compareAndSet(-1,visits);
-                if(cause==RefinementAttemptDiagnostics.Cause.RESOURCE_LIMIT||visits<trigger||!fired.compareAndSet(false,true))return;
+                if((cause==RefinementAttemptDiagnostics.Cause.RESOURCE_LIMIT&&!retryChecking.get())
+                        ||visits<trigger||!fired.compareAndSet(false,true))return;
                 if(cause==RefinementAttemptDiagnostics.Cause.STALE)coordinator.updateActiveGeneration(new ManagedTileGeneration(8));
                 else try{SwingUtilities.invokeAndWait(()->((JButton)find(workflow[0].controls(),"cancel")).doClick());}catch(Exception failure){throw new AssertionError(failure);}
             });
@@ -55,6 +139,7 @@ class WorkflowSourcePreparationDiagnosticsTest {
                     review[0]=managedReview(coordinator);
                     data[0]=review[0].dataSet();
                     workflow[0]=new LegacyRefinementWorkflow(review[0],coordinator,review[0]::select,shown->{},status->{},work::add,publications::add,LegacyRefinementWorkflow.SourcePreparationControl.production());workflow[0].enableRuntimeDiagnostics(()->null);
+                    workflow[0].attachLimitConfirmation(value->{offer.set(value);return ()->{};});
                     ((JButton)find(workflow[0].controls(),"refineB")).doClick();
                 });
                 // Warm the actual root under production limits, then cancel the queued
@@ -98,6 +183,32 @@ class WorkflowSourcePreparationDiagnosticsTest {
                 var archive=Format15ArchiveReader.read(file);var exported=RefinementLineageCodec.read(archive.artifact("refinement-lineage.json").orElseThrow()).latestPublication().orElseThrow().diagnostic();
                 assertEquals(diagnostic,exported,"Export retains the actual phase, cause and counters for the exact current attempt");
                 SwingUtilities.invokeAndWait(()->{assertFalse(workflow[0].busy());assertFalse(data[0].isModified());});
+                if(cause==RefinementAttemptDiagnostics.Cause.RESOURCE_LIMIT&&!laterInHash) {
+                    var pending=offer.get();
+                    assertNotNull(pending,"The actual auxiliary refusal offers a bounded retry");
+                    retryChecking.set(true);
+                    var resourceOnly=new org.openstreetmap.josm.plugins.wayheatmaptracer.ui.RefinementLimitConfirmation.Decision(true,false);
+                    SwingUtilities.invokeAndWait(()->{pending.confirm().accept(resourceOnly);pending.confirm().accept(resourceOnly);});
+                    assertEquals(1,work.size(),"The settled offer is single-use");
+                    work.remove().run();SwingUtilities.invokeAndWait(publications.remove());
+                    var retry=workflow[0].latestAttemptDiagnostics().orElseThrow();
+                    assertEquals(diagnostic.binding().ticket().parent(),retry.binding().ticket().parent());
+                    assertEquals(diagnostic.binding().ticket().choice(),retry.binding().ticket().choice());
+                    assertNotEquals(diagnostic.binding().ticket().sequence(),retry.binding().ticket().sequence());
+                    var retriedWork=retry.sourcePreparation().orElseThrow();
+                    assertTrue(retriedWork.confirmedResourceRetry());
+                    assertEquals(128_000_000L,retriedWork.maximumVisits().orElseThrow());
+                    assertTrue(retriedWork.visits()>=trigger,"Approved work passed the original zero-visit limit");
+                    assertEquals(RefinementAttemptDiagnostics.Cause.CANCELLED,retry.cause());
+                    SwingUtilities.invokeAndWait(()->assertFalse(data[0].isModified()));
+                    assertSame(pending,offer.get(),"The cancelled retry cannot produce another prompt");
+                    Path retryFile=temp.resolve("confirmed-resource-retry.zip");
+                    DiagnosticsRegistry.writeLatest(retryFile.toFile());
+                    var retryBundle=Format15ArchiveReader.read(retryFile);
+                    var retryReceipt=RefinementLineageCodec.read(retryBundle.artifact(RefinementLineageCodec.ARTIFACT)
+                        .orElseThrow()).latestPublication().orElseThrow().diagnostic();
+                    assertEquals(retry,retryReceipt);
+                }
             } finally {
                 SwingUtilities.invokeAndWait(()->{if(workflow[0]!=null)workflow[0].close();});while(!work.isEmpty())work.remove().run();while(!publications.isEmpty())SwingUtilities.invokeAndWait(publications.remove());
                 SwingUtilities.invokeAndWait(()->{if(review[0]!=null)review[0].close();DiagnosticsRegistry.setLastBundle(null);});if(workflow[0]!=null)assertEquals(0,workflow[0].ownedBytes());
@@ -192,6 +303,10 @@ class WorkflowSourcePreparationDiagnosticsTest {
     }
 
     private static LegacyReviewOwner managedReview(TileFetchCoordinator coordinator) {
+        return managedReview(coordinator,AlignmentMode.PRECISE_SHAPE);
+    }
+
+    private static LegacyReviewOwner managedReview(TileFetchCoordinator coordinator,AlignmentMode mode) {
         var data = new DataSet();
         var nodes = new java.util.ArrayList<Node>();
         for (int i = 0; i < 5; i++) {
@@ -206,7 +321,7 @@ class WorkflowSourcePreparationDiagnosticsTest {
         data.allPrimitives().forEach(p -> p.setModified(false));
         var selection = new SelectionContext(way, 0, 4, nodes, Set.of(nodes.get(0), nodes.get(4)));
         var config = AlignmentConfig.withoutCleanup(new ManagedHeatmapConfig("key", "policy", "signature", "session",
-                "all", "hot", "", ".*", AlignmentMode.PRECISE_SHAPE, TrackerMode.LEGACY_V02,
+                "all", "hot", "", ".*", mode, TrackerMode.LEGACY_V02,
                 false, false, false, false, false, false, false, true, false, false, 7, 4, 3,
                 InferenceMode.RAW_HIGH_RESOLUTION, 15, 15, 7.01, 1.56, IntensitySamplingMode.DIRECT_VALUE, 7));
         var review = LegacyReviewOwner.begin(data, selection, config);

@@ -77,4 +77,22 @@ class SourcePreparationCeilingTest {
         assertNotNull(facts.apply(ticket(StageKind.REFINE_B)));
         assertNotNull(facts.apply(ticket(StageKind.SMOOTH)));
     }
+
+    @Test void visibleRecaptureAboveOrdinaryCeilingRequiresAnExplicitConfirmedRetry() throws Exception {
+        long visits=65_000_000L;
+        var ticket=ticket(StageKind.REFINE_A);
+        var hash=java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
+            .digest("synthetic-source".getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        var facts=new RefinementAttemptDiagnostics.SourceFacts(ticket,hash,
+            RefinementAttemptDiagnostics.SourceKind.VISIBLE,RefinementAttemptDiagnostics.Coverage.RECAPTURED,
+            hash,hash,hash,RefinementAttemptDiagnostics.InputFrameRole.CAPTURED_INPUT,100,100,100,100,0,
+            OptionalLong.of(visits));
+        var ceiling=OptionalLong.of(RefinementAttemptDiagnostics.SourcePreparationWork.CONFIRMED_RETRY_VISITS);
+        assertThrows(IllegalArgumentException.class,()->new RefinementAttemptDiagnostics.SourcePreparationWork(
+            RefinementAttemptDiagnostics.Cause.NONE,visits,counts(visits),Optional.empty(),Optional.empty(),
+            Optional.of(facts),ceiling,Optional.empty()));
+        var confirmed=new RefinementAttemptDiagnostics.SourcePreparationWork(RefinementAttemptDiagnostics.Cause.NONE,
+            visits,counts(visits),Optional.empty(),Optional.empty(),Optional.of(facts),ceiling,Optional.empty(),true);
+        assertTrue(diagnostic(ticket,confirmed).sourcePreparation().orElseThrow().confirmedResourceRetry());
+    }
 }

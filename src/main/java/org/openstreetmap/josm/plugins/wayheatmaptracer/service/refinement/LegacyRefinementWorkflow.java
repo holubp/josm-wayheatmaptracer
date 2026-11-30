@@ -1,5 +1,7 @@
 package org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement;
 
+import static org.openstreetmap.josm.tools.I18n.tr;
+
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.function.Consumer;
@@ -10,6 +12,8 @@ import org.openstreetmap.josm.data.projection.Projections;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.*;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.*;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementModels.*;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.FinalGeometryEvaluator;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.GeometryWorkContext;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.snapshot.LiveNetworkSnapshotValidator;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.*;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.*;
@@ -47,6 +51,7 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
     private final VisibleRefinementCapture.Port visibleCapture;
     private org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.GeometryWorkContext initialVisibleWork;
     private RefinementPipeline.OperationBudget initialVisibleBudget;
+    private Accounted<LiveBPreviewService.PreciseRefinementCapture> initialPreciseCapture;
     private static VisibleRefinementCapture.Port unavailableVisiblePort(){return (request,work)->{throw new UnsupportedOperationException("visible-recapture-port-unavailable");};}
     private final Consumer<Display> display;
     private final Consumer<String> status;
@@ -92,6 +97,85 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
         if(!SwingUtilities.isEventDispatchThread()||busy||closed||!ownsPublication())throw new IllegalStateException("Review lifecycle requires the current idle owner");
         if(this.lifecycle!=null)throw new IllegalStateException("Review lifecycle is already attached");
         this.lifecycle=Objects.requireNonNull(lifecycle);
+    }
+    public record LimitOffer(String description, Consumer<RefinementLimitConfirmation.Decision> confirm, Runnable cancel) { }
+    private java.util.function.Function<LimitOffer, Runnable> showLimitOffer;
+    private Runnable dismissLimitOffer;
+    private Object pendingLimitOffer;
+    private static final long APPROVED_GEOMETRY_VISITS =
+        RefinementAttemptDiagnostics.SourcePreparationWork.CONFIRMED_RETRY_VISITS;
+    private record RetryApproval(boolean resources, boolean edit, long memoryCeiling) {
+        private static final RetryApproval NONE = new RetryApproval(false, false, AttemptMemoryLedger.MAX_BYTES);
+        boolean approved() { return resources || edit; }
+    }
+
+    public void attachLimitConfirmation(java.util.function.Function<LimitOffer, Runnable> displayOffer) {
+        if (!SwingUtilities.isEventDispatchThread() || busy || closed || !ownsPublication() || showLimitOffer != null)
+            throw new IllegalStateException("Limit confirmation requires the current idle review");
+        showLimitOffer = Objects.requireNonNull(displayOffer);
+    }
+
+    private void invalidateLimitOffer() {
+        pendingLimitOffer = null;
+        if (dismissLimitOffer != null) {
+            dismissLimitOffer.run();
+            dismissLimitOffer = null;
+        }
+    }
+
+    private long retryMemoryCeiling() {
+        var vm = Runtime.getRuntime();
+        long heapAvailable = Math.max(0L, vm.maxMemory() - (vm.totalMemory() - vm.freeMemory()));
+        return Math.max(memory.limitBytes(), Math.min(AttemptMemoryLedger.MAX_RETRY_BYTES,
+            memory.observeUsage().currentBytes() + heapAvailable / 2));
+    }
+
+    private void maybeOfferLimitRetry(AttemptProgress progress, TrackerMode engine, RefinementControls.Strength strength,
+            RefinementAttemptDiagnostics.Cause cause) {
+        if (showLimitOffer == null || progress.retry.approved() || busy || closed || session == null || !ownsPublication()
+                || !originalSourceCurrent() || !hasCurrentPresentation()) return;
+        boolean edit = cause == RefinementAttemptDiagnostics.Cause.PLAN_REFUSED && progress.editRefusal;
+        long memoryCeiling = retryMemoryCeiling();
+        boolean resources = cause == RefinementAttemptDiagnostics.Cause.RESOURCE_LIMIT
+            && (progress.auxiliaryLimitRefusal || !progress.distinctNativeRefusal && progress.memoryRefusal
+                 .filter(refusal -> memoryCeiling > refusal.limitBytes()
+                     && refusal.requestedBytes() <= memoryCeiling - refusal.currentBytes()).isPresent());
+        if (!edit && !resources) return;
+        var parentSession = session;
+        var parentStage = session.current();
+        var rootChoice = review.selectedCandidate();
+        var shownNative = presentedNative;
+        var offer = new Object();
+        invalidateLimitOffer();
+        pendingLimitOffer = offer;
+        var trRadius = root.authority().request().permissions().ordinaryRadiusMeters();
+        String description = org.openstreetmap.josm.tools.I18n.tr(
+            "The previous refinement reached its {0}. To retry the selected preview once, leave the permission for that limit checked.\n"
+            + "Resource permission allows up to 128 million geometry operations, 10 minutes, and {1} MiB of accounted memory. Engine search limits still apply.\n"
+            + "Edit permission allows eligible interior nodes to move up to {2,number,0.00} m from their original positions (ordinary limit {3,number,0.00} m). "
+            + "Changes must fit inside the captured edit area and pass the usual safety checks.",
+            edit ? org.openstreetmap.josm.tools.I18n.tr("node movement limit") : org.openstreetmap.josm.tools.I18n.tr("resource limit"),
+            memoryCeiling / (1024 * 1024), trRadius * RefinementEditOverride.MAXIMUM_RADIUS_MULTIPLIER, trRadius);
+        try {
+            dismissLimitOffer = showLimitOffer.apply(new LimitOffer(description, decision -> {
+                if (pendingLimitOffer != offer) return;
+                invalidateLimitOffer();
+                if (closed || busy || session != parentSession || session.current() != parentStage || !ownsPublication()
+                        || review.selectedCandidate() != rootChoice || !Objects.equals(presentedNative, shownNative)
+                        || !originalSourceCurrent() || !hasCurrentPresentation()) return;
+                long ceiling = decision.resourceOverride() ? Math.min(memoryCeiling, retryMemoryCeiling()) : memory.limitBytes();
+                boolean retryResources = resources && decision.resourceOverride()
+                    && (progress.auxiliaryLimitRefusal || progress.memoryRefusal.filter(refusal ->
+                        ceiling > refusal.limitBytes() && refusal.requestedBytes() <= ceiling - refusal.currentBytes()).isPresent());
+                if (!(edit && decision.editOverride() || retryResources)) return;
+                operate(engine, strength, new RetryApproval(decision.resourceOverride(), decision.editOverride(), ceiling),
+                    progress.binding.ticket().preciseTransition() ? AlignmentMode.PRECISE_SHAPE : null);
+            }, () -> {
+                if (pendingLimitOffer == offer) invalidateLimitOffer();
+            }));
+        } catch (RuntimeException unavailable) {
+            invalidateLimitOffer();
+        }
     }
     public void cancel(){cancelOperation();}
     private PreviewWorkGate.Work beginOwnedWork() {
@@ -173,13 +257,13 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
         }
         return new BootstrapFailureTrace(List.copyOf(consumers),consumers.isEmpty(),truncated);
     }
-    private record BootstrapDiagnostic(UUID attempt,String sourceHash,TrackerMode requestedEngine,String operation,String strength,String cause,OptionalLong workVisits,OptionalLong maximumVisits,
+    private record BootstrapDiagnostic(UUID attempt,String sourceHash,TrackerMode requestedEngine,AlignmentMode sourceMode,AlignmentMode requestedMode,String operation,String strength,String cause,OptionalLong workVisits,OptionalLong maximumVisits,
             List<BootstrapConsumerFrame> consumers,boolean consumerFramesUnavailable,boolean consumerFramesTruncated,
             boolean limitStackObserved,Optional<RefinementAttemptDiagnostics.FailureFacts> failure) { }
     private RefinementActionDiagnostics latestAction;
     private AttemptMemoryLedger.Owner actionDiagnosticMemory;
 
-    private void beginActionDiagnostics(TrackerMode engine, RefinementControls.Strength strength) {
+    private void beginActionDiagnostics(TrackerMode engine, RefinementControls.Strength strength, AlignmentMode requestedMode) {
         if(initialDiagnosticChoice==null)return;
         clearActionDiagnostics();
         clearDiagnostics();
@@ -191,7 +275,7 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
             String sourceKind=review instanceof LegacyReviewOwner legacy
                 ?legacy.managedReceipt()!=null?"MANAGED_LEGACY":legacy.originalVisibleSource()!=null?"VISIBLE_LEGACY":"UNAVAILABLE"
                 :"NATIVE_REVIEW";
-            latestAction=new RefinementActionDiagnostics(engine,strength,review.originalConfig().heatmap().alignmentMode(),
+            latestAction=new RefinementActionDiagnostics(engine,strength,effectiveMode(),requestedMode,
                 sourceKind,bootstrapSourceHash(review.sourceIdentity()),displayed);
             reservation.adopt(latestAction);actionDiagnosticMemory=owner;
         }catch(AttemptMemoryLedger.ResourceLimitException unavailable){owner.close();}
@@ -280,10 +364,12 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
 
     private BootstrapDiagnostic bootstrapDiagnostic;
     private AttemptMemoryLedger.Owner bootstrapDiagnosticMemory;
-    private void beginBootstrapDiagnostics(TrackerMode engine,RefinementControls.Strength strength) {
+    private void beginBootstrapDiagnostics(TrackerMode engine,RefinementControls.Strength strength,AlignmentMode requestedMode) {
         if(legacyContextSupplier==null&&nativeContextSupplier==null)return;
         if(bootstrapDiagnosticMemory!=null)bootstrapDiagnosticMemory.close();
-        bootstrapDiagnostic=new BootstrapDiagnostic(latestAction==null?UUID.randomUUID():latestAction.id(),bootstrapSourceHash(review.sourceIdentity()),engine,strength==null?"REFINE":"SMOOTH",strength==null?"unavailable":strength.name(),"RUNNING",OptionalLong.empty(),OptionalLong.empty(),List.of(),true,false,false,Optional.empty());
+        var sourceMode = review.originalConfig().heatmap().alignmentMode();
+        bootstrapDiagnostic=new BootstrapDiagnostic(latestAction==null?UUID.randomUUID():latestAction.id(),bootstrapSourceHash(review.sourceIdentity()),engine,
+            sourceMode,requestedMode == null ? sourceMode : requestedMode,strength==null?"REFINE":"SMOOTH",strength==null?"unavailable":strength.name(),"RUNNING",OptionalLong.empty(),OptionalLong.empty(),List.of(),true,false,false,Optional.empty());
         bootstrapDiagnosticMemory=rootMemory.child("bootstrap-diagnostic-slot");
         try{bootstrapDiagnosticMemory.reserve(BOOTSTRAP_DIAGNOSTIC_BYTES).adopt(bootstrapDiagnostic);}catch(AttemptMemoryLedger.ResourceLimitException limited){bootstrapDiagnosticMemory.close();bootstrapDiagnosticMemory=null;}
         if(!DiagnosticsRegistry.ownsRefinement(diagnosticOwner))diagnosticOwner=DiagnosticsRegistry.claimRefinement(this);
@@ -308,13 +394,17 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
         var visits=workerReturned&&failedWork!=null?OptionalLong.of(failedWork.visits()):OptionalLong.empty();
         var old=bootstrapDiagnostic;
         // Four bounded ASCII class/method pairs stay inside the existing4096-byte diagnostic slot.
-        bootstrapDiagnostic=new BootstrapDiagnostic(old.attempt(),old.sourceHash(),old.requestedEngine(),old.operation(),old.strength(),cause,visits,failedWork==null?OptionalLong.empty():OptionalLong.of(failedWork.maximumVisits()),
+        bootstrapDiagnostic=new BootstrapDiagnostic(old.attempt(),old.sourceHash(),old.requestedEngine(),old.sourceMode(),old.requestedMode(),old.operation(),old.strength(),cause,visits,failedWork==null?OptionalLong.empty():OptionalLong.of(failedWork.maximumVisits()),
             old.limitStackObserved()?old.consumers():trace.consumers(),old.limitStackObserved()?old.consumerFramesUnavailable():trace.unavailable(),
             old.limitStackObserved()?old.consumerFramesTruncated():trace.truncated(),old.limitStackObserved()||firstLimit,Optional.of(facts));
         if(diagnosticOwner!=null)DiagnosticsRegistry.invalidateRefinement(diagnosticOwner);
     }
     private String bootstrapFailureMessage(RuntimeException failure) {
         if(cancellation!=null&&cancellation.isCancelled())return "Operation cancelled. The selected parent is still available.";
+        if (failure instanceof ModernReviewRoot.ShapeOnlyRoot)
+            return tr("This Move result has no usable refinement parent. Start a fresh Precise Shape alignment. "
+                + "Export Last Alignment Diagnostics remains available.");
+        if (failure instanceof LiveBPreviewService.PreciseRefinementUnavailable) return failure.getMessage();
         if(failure instanceof RefinementSession.Refused refused&&refused.reason()==RefusalReason.PAYLOAD_LIMIT)
             return "The original preview exceeds the refinement history limit. The selected parent is still available. Run alignment with a smaller selection, then retry.";
         return "Original result preparation failed. The selected parent is still available. Use Export Last Alignment Diagnostics for details.";
@@ -339,6 +429,7 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
         String cause=terminal&&busy?"CANCELLED":attempt.cause();
         String json="{\"schema\":2,\"attempt\":\""+attempt.attempt()+"\",\"phase\":\"BOOTSTRAP\",\"cause\":\""+cause
             +"\",\"operation\":\""+attempt.operation()+"\",\"requestedEngine\":"+(attempt.requestedEngine()==null?"null":"\""+attempt.requestedEngine().name()+"\"")
+            +",\"sourceMode\":\""+attempt.sourceMode().name()+"\",\"requestedMode\":\""+attempt.requestedMode().name()+"\""
             +",\"strength\":\""+attempt.strength()+"\",\"publication\":\"NO_PREPARED_ROOT\",\"nativeCalls\":0,\"nativeCallScope\":\"requested-optional-operation\",\"nativeFrozenInputs\":\"unavailable\",\"originalNativeWork\":\""+(originalWork==null?"unavailable":"available")+"\",\"chainReplay\":\"unavailable\",\"originalGeometryScope\":\"immutable-original-selected-segment\",\"auxiliaryWorkVisits\":"+(attempt.workVisits().isPresent()?attempt.workVisits().getAsLong():"null")
             +",\"auxiliaryMaximumVisits\":"+(maximum.isPresent()?maximum.getAsLong():"null")
             +",\"consumerFrames\":["+attempt.consumers().stream().map(frame->"{\"class\":\""+frame.className()+"\",\"method\":\""+frame.methodName()+"\",\"line\":"+frame.line()+"}").collect(java.util.stream.Collectors.joining(","))
@@ -605,6 +696,31 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
     }
 
     public long ownedBytes(){return memory.currentBytes();}
+    /** Read-only budget observations for the current modeless progress window. */
+    public record LiveProgress(RefinementAttemptDiagnostics.Phase phase, OptionalLong observedVisits,
+            OptionalLong visitLimit, long accountedBytes, long peakBytes, long byteLimit,
+            OptionalLong chargedTransitions, OptionalDouble editRadiusMeters,
+            OptionalDouble observedMaxNodeShiftMeters, boolean observedNodeShiftRefusal, boolean cancelling) { }
+
+    public Optional<LiveProgress> liveProgress() {
+        if (!SwingUtilities.isEventDispatchThread() || !busy || closed || !ownsPublication()) return Optional.empty();
+        var operation = activeProgress;
+        var geometry = operation == null ? initialVisibleWork : operation.liveWork;
+        var nativeCounts = operation == null ? Optional.<RefinementAttemptDiagnostics.NativeWork>empty() : operation.nativeWork;
+        var usage = nativeCounts.flatMap(RefinementAttemptDiagnostics.NativeWork::actualWork);
+        var memoryUsage = memory.observeUsage();
+        boolean observedShiftRefusal = geometry != null && geometry.observedProposalNodeDisplacementRefusal();
+        return Optional.of(new LiveProgress(operation == null ? RefinementAttemptDiagnostics.Phase.PREPARATION : operation.phase,
+            geometry == null ? OptionalLong.empty() : OptionalLong.of(geometry.observedVisits()),
+            geometry == null ? OptionalLong.empty() : OptionalLong.of(geometry.maximumVisits()),
+            memoryUsage.currentBytes(), memoryUsage.peakBytes(),
+            operation == null ? memoryUsage.limitBytes() : operation.retry.memoryCeiling(),
+            usage.isPresent() ? OptionalLong.of(usage.orElseThrow().transitions()) : OptionalLong.empty(),
+            root == null ? OptionalDouble.empty() : OptionalDouble.of(root.authority().request().permissions().ordinaryRadiusMeters()),
+            geometry == null ? OptionalDouble.empty() : geometry.observedMaxProposalNodeDisplacementMeters(),
+            observedShiftRefusal,
+            cancellation != null && cancellation.isCancelled()));
+    }
     public boolean ownsPublication(){return workGate.isCurrent(this);}
     public void attachOwnership(PreviewWorkGate shared,Object transferredOwner,Runnable closeWindow) {
         if(!SwingUtilities.isEventDispatchThread()||busy)throw new IllegalStateException("Ownership transfer requires idle EDT");
@@ -631,9 +747,19 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
     public RefinementAttemptDiagnostics.Availability attemptDiagnosticsAvailability(){return closed||!ownsPublication()?RefinementAttemptDiagnostics.Availability.NONE:diagnosticsAvailability;}
     private void clearDiagnostics(){latestDiagnostics=null;latestSmoothingReceipt=Optional.empty();latestSmoothingProtocol=Optional.empty();diagnosticSelection=null;if(diagnosticsSlot!=null)diagnosticsSlot.close();diagnosticsSlot=null;diagnosticsAvailability=RefinementAttemptDiagnostics.Availability.NONE;}
     static final class AttemptProgress {
-        final RefinementAttemptDiagnostics.Binding binding;
+        RefinementAttemptDiagnostics.Binding binding;
+        Optional<Invocation> invocation = Optional.empty();
         final RefinementAttemptDiagnostics.Slot slot;
-        RefinementAttemptDiagnostics.Phase phase=RefinementAttemptDiagnostics.Phase.PREPARATION;
+        volatile RefinementAttemptDiagnostics.Phase phase=RefinementAttemptDiagnostics.Phase.PREPARATION;
+        volatile org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.GeometryWorkContext liveWork;
+        RetryApproval retry=RetryApproval.NONE;
+        Optional<RefinementEditOverride> editGrant=Optional.empty();
+        Optional<AttemptMemoryLedger.AdmissionRefusal> memoryRefusal=Optional.empty();
+        boolean auxiliaryLimitRefusal;
+        boolean editRefusal;
+        boolean existingNodeOutsideRadius;
+        Optional<RefinementPipeline.ShapeRefusal> shapeRefusal = Optional.empty();
+        boolean distinctNativeRefusal;
         Optional<RefinementOperationReceipt> receipt=Optional.empty();
         Optional<RefinementSmoothingAdapter.Receipt> smoothingReceipt=Optional.empty();
         Optional<String> smoothingProtocol=Optional.empty();
@@ -643,7 +769,7 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
         Optional<RefinementAttemptDiagnostics.SourcePreparationWork> sourcePreparation=Optional.empty();
         RefinementAttemptDiagnostics.Cause sourcePreparationCause=RefinementAttemptDiagnostics.Cause.NONE;
         Optional<RefinementSourcePlanner.SourceRequest> failedSource=Optional.empty();
-        Optional<RefinementAttemptDiagnostics.NativeWork> nativeWork=Optional.empty();
+        volatile Optional<RefinementAttemptDiagnostics.NativeWork> nativeWork=Optional.empty();
         Optional<RefinementAttemptDiagnostics.SourceFacts> sourceFacts=Optional.empty();
         Optional<RefinementAttemptDiagnostics.SourceFailure> sourceFailure=Optional.empty();
         AttemptProgress(RefinementAttemptDiagnostics.Binding binding,RefinementAttemptDiagnostics.Slot slot){this.binding=binding;this.slot=slot;}
@@ -681,7 +807,53 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
     private String presentedRootChoice;
     private volatile boolean nativeCatalogPresented;
     private record Presentation(StageId stage,CandidateId choice,String identity) { }
+    private record ShapeRetry(OperationTicket attempted, String parentIdentity, long sourceGeneration,
+            RefinementPipeline.ShapeRefusal refusal) { }
+    private ShapeRetry shapeRetry;
+
+    private boolean canRetryShape(ShapeRetry offer) {
+        if (offer == null || offer != shapeRetry || closed || busy || !ownsPublication()
+                || session == null || needsNativeRootPreparation() || review.invalidated()
+                || effectiveMode() != AlignmentMode.MOVE_EXISTING_NODES
+                || !hasCurrentPresentation()) return false;
+        var stage = session.current();
+        if (!stage.id().equals(offer.attempted().parent())
+                || !stage.selected().equals(offer.attempted().choice())
+                || !selected().immutableIdentity().equals(offer.parentIdentity())
+                || root.authority().network().sourceGeneration() != offer.sourceGeneration()) return false;
+        try {
+            review.requireOriginalAttemptCurrent();
+        } catch (IllegalStateException stale) {
+            return false;
+        }
+        return originalSourceCurrent();
+    }
+
+    private void retryShape(ShapeRetry offer) {
+        if (!canRetryShape(offer)) {
+            present();
+            return;
+        }
+        refine(offer.attempted().engine(), AlignmentMode.PRECISE_SHAPE);
+    }
     private Presentation presentedNative;
+    private static final class StaleRefinementParent extends IllegalStateException {
+        StaleRefinementParent(String message) { super(message); }
+        StaleRefinementParent(Throwable cause) { super("The captured refinement network changed", cause); }
+    }
+
+    private void requireCurrentOperation(RefinementOperationBinding binding, Runnable guard, GeometryWorkContext work) {
+        guard.run();
+        if (binding == null) return;
+        try {
+            binding.requireCurrent(review.dataSet(),guard,work);
+        } catch (GeometryWorkContext.LimitReached | AttemptMemoryLedger.ResourceLimitException limited) {
+            throw limited;
+        } catch (IllegalStateException stale) {
+            throw new StaleRefinementParent(stale);
+        }
+    }
+
     private static final class PresentationFailed extends IllegalStateException {
         PresentationFailed(){super("The selected preview could not be displayed.");}
     }
@@ -746,6 +918,7 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
             public void redo(){navigate(true);}
             public void refineA(){refine(TrackerMode.CORRIDOR_AWARE);}
             public void refineB(){refine(TrackerMode.PROBABILISTIC);}
+            public void refineInPreciseShape(TrackerMode engine){refine(engine, AlignmentMode.PRECISE_SHAPE);}
             public void cancel(){cancelOperation();}
             public void strengthSelected(RefinementControls.Strength value){if(session!=null&&session.current().kind()==StageKind.SMOOTH)smooth(value);}
             public void smooth(RefinementControls.Strength value){LegacyRefinementWorkflow.this.smooth(session!=null&&session.current().kind()==StageKind.SMOOTH?value:RefinementControls.Strength.MEDIUM);}
@@ -757,6 +930,7 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
     public boolean currentSourceAvailable(){return !closed&&!review.invalidated()&&originalSourceCurrent();}
     /** Browses a factual original composition. Optional work prepares its selected owner on demand. */
     public void selectIntervalComposition(ModernReviewRoot.IntervalSelection selection) {
+        invalidateLimitOffer();
         if(!SwingUtilities.isEventDispatchThread()||busy||closed||!ownsPublication()||!(review instanceof ModernReviewRoot modern)||!modern.partitionedRoot()||!atRoot())
             throw new IllegalStateException("Interval selection requires the current idle native root");
         modern.selectInterval(selection);
@@ -766,6 +940,7 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
     }
     /** The ordinary full-way chooser calls this after displaying its exact selected route. */
     public void originalNativeSelectionPresented() {
+        invalidateLimitOffer();
         if(!(review instanceof ModernReviewRoot)||!atRoot()||busy||!ownsPublication())return;
         presentedNative=null;presentedRootChoice=review.choiceId(review.selectedCandidate());
         nativeCatalogPresented=true;confirmation=null;diagnosticState="preview-open";present();
@@ -818,6 +993,7 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
     public Optional<RefinementPayload.NoChangeReview> currentNoChangeRoot(){return nativeSelected()?selected().payload().rootNoChangeReview():Optional.empty();}
     private Candidate selected(){var stage=session.current();return stage.candidates().stream().filter(c->c.id().equals(stage.selected())).findFirst().orElseThrow();}
     private void select(String id) {
+        invalidateLimitOffer();
         if(busy||closed||!ownsPublication())return;
         try {review.requireOriginalAttemptCurrent();confirmation=null;
             if(review instanceof ModernReviewRoot&&atRoot()){
@@ -856,6 +1032,7 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
         }
     }
     private void navigate(boolean forward) {
+        invalidateLimitOffer();
         if(busy||session==null||closed||!ownsPublication())return;
         try{
             review.requireOriginalAttemptCurrent();confirmation=null;
@@ -926,24 +1103,45 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
     public void refine(TrackerMode engine) {
         operate(engine,null);
     }
+    /** Explicit Move-to-Precise A/B request scoped to the displayed parent. */
+    public void refine(TrackerMode engine, AlignmentMode requestedMode) {
+        Objects.requireNonNull(engine); Objects.requireNonNull(requestedMode);
+        operate(engine, null, RetryApproval.NONE, requestedMode);
+    }
+
+    public AlignmentMode effectiveMode() {
+        return session == null || needsNativeRootPreparation()
+            ? review.originalConfig().heatmap().alignmentMode() : session.effectiveMode();
+    }
+
     public void smooth(RefinementControls.Strength strength) {
         operate(null,Objects.requireNonNull(strength));
     }
     private void operate(TrackerMode engine,RefinementControls.Strength smoothing) {
-        if(busy||closed||!ownsPublication())return;
-        cancellation=null;initialVisibleWork=null;initialVisibleBudget=null;
-        beginActionDiagnostics(engine,smoothing);
-        continueOperation(engine,smoothing);
+        operate(engine, smoothing, RetryApproval.NONE, null);
     }
 
-    private void continueOperation(TrackerMode engine,RefinementControls.Strength smoothing) {
+    private void operate(TrackerMode engine,RefinementControls.Strength smoothing,RetryApproval retry, AlignmentMode requestedMode) {
+        if(busy||closed||!ownsPublication())return;
+        invalidateLimitOffer();
+        if (requestedMode != null && (requestedMode != AlignmentMode.PRECISE_SHAPE
+                || effectiveMode() != AlignmentMode.MOVE_EXISTING_NODES
+                || engine != TrackerMode.CORRIDOR_AWARE && engine != TrackerMode.PROBABILISTIC))
+            throw new RefinementSession.Refused(RefusalReason.INVALID_MODE);
+        shapeRetry=null;
+        cancellation=null;initialVisibleWork=null;initialVisibleBudget=null;closeInitialPreciseCapture();
+        beginActionDiagnostics(engine,smoothing,requestedMode);
+        continueOperation(engine,smoothing,retry,requestedMode);
+    }
+
+    private void continueOperation(TrackerMode engine,RefinementControls.Strength smoothing,RetryApproval retry, AlignmentMode requestedMode) {
         if(busy||closed||!ownsPublication())return;
         AttemptProgress preparing=null;
         try {
             boolean needsBootstrap=session==null||needsNativeRootPreparation();
             if(needsBootstrap){
                 cancellation=null;
-                beginBootstrapDiagnostics(engine,smoothing);
+                beginBootstrapDiagnostics(engine,smoothing,requestedMode);
             }
             if(needsBootstrap&&review instanceof LegacyReviewOwner legacy)requireActionSourceCurrent(legacy::requireLegacyAuthorityCurrent);
             else requireActionSourceCurrent(review::requireOriginalAttemptCurrent);
@@ -952,16 +1150,25 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
                 if(latestAction!=null)latestAction.phase(RefinementActionDiagnostics.Phase.BOOTSTRAP);
                 var work=beginOwnedWork();
                 var bootstrapMemory=rootMemory.child("lazy-original-root");
+                LegacyRefinementBootstrap.PrecisePreparation legacyPrecise;
                 try {
-                    if(review instanceof ModernReviewRoot modern) {
-                        cancellation=new CancellationToken();initialVisibleBudget=RefinementPipeline.OperationBudget.production(TraceBudgets.defaults());
-                        preparingSourceCurrent=modern.source()::requireCurrent;
-                        initialVisibleWork=new org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.GeometryWorkContext(sourcePreparationControl.visits(),sourcePreparationControl.bytes(),initialVisibleBudget.finalDeadlineNanos(),probe(cancellation),bootstrapMemory);
+                    cancellation = new CancellationToken();
+                    initialVisibleBudget = operationBudget(TraceBudgets.defaults(), retry);
+                    if (review instanceof ModernReviewRoot modern) preparingSourceCurrent = modern.source()::requireCurrent;
+                    initialVisibleWork = new GeometryWorkContext(retry.resources() ? APPROVED_GEOMETRY_VISITS : sourcePreparationControl.visits(),
+                        retry.resources() ? bootstrapMemory.limitBytes() : sourcePreparationControl.bytes(),
+                        initialVisibleBudget.finalDeadlineNanos(), probe(cancellation), bootstrapMemory);
+                    if (review instanceof ModernReviewRoot modern) {
+                        legacyPrecise = null;
+                        if (requestedMode != null)
+                            initialPreciseCapture = new ModernRefinementBootstrap().captureForPrecise(modern, engine, initialVisibleWork);
                     } else {
-                        cancellation=new CancellationToken();initialVisibleBudget=RefinementPipeline.OperationBudget.production(TraceBudgets.defaults());
-                        initialVisibleWork=new org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.GeometryWorkContext(sourcePreparationControl.visits(),sourcePreparationControl.bytes(),initialVisibleBudget.finalDeadlineNanos(),probe(cancellation),bootstrapMemory);
-                        seed=new LegacyRefinementBootstrap().capture((LegacyReviewOwner)review,coordinator,initialVisibleWork);
-                        var original=seed.originalSource();preparingSourceCurrent=()->original.requireCurrent(coordinator);
+                        var bootstrap = new LegacyRefinementBootstrap();
+                        var legacy = (LegacyReviewOwner) review;
+                        legacyPrecise = requestedMode == null ? null : bootstrap.captureForPrecise(legacy, coordinator, engine, initialVisibleWork);
+                        seed = legacyPrecise == null ? bootstrap.capture(legacy, coordinator, initialVisibleWork) : legacyPrecise.original();
+                        if (legacyPrecise != null) initialPreciseCapture = legacyPrecise.target();
+                        var original = seed.originalSource();preparingSourceCurrent = () -> original.requireCurrent(coordinator);
                     }
                 }
                 catch(RuntimeException refused){message=bootstrapFailureMessage(refused);bootstrapMemory.close();settleWork(work);completeLifecycle(work,false);throw refused;}
@@ -969,10 +1176,17 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
                 try{present();}catch(RuntimeException failed){busy=false;bootstrapMemory.close();settleWork(work);completeLifecycle(work,false);throw failed;}
                 var captured=seed;var probe=probe(cancellation);
                 var bootstrapWork=initialVisibleWork;
+                var precise=initialPreciseCapture;
                 CompletableFuture<PreparedRefinementRoot> bootstrap;
                 try{bootstrap=CompletableFuture.supplyAsync(()->{
-                    if(review instanceof ModernReviewRoot modern)return new ModernRefinementBootstrap().complete(modern,bootstrapWork,visibleCapture);
-                    var completed=new LegacyRefinementBootstrap().complete(captured,coordinator,bootstrapWork);
+                    if (review instanceof ModernReviewRoot modern) {
+                        var bootstrapper = new ModernRefinementBootstrap();
+                        return precise == null ? bootstrapper.complete(modern, bootstrapWork, visibleCapture)
+                            : bootstrapper.complete(modern, bootstrapWork, visibleCapture, precise.value());
+                    }
+                    var bootstrapper = new LegacyRefinementBootstrap();
+                    var completed = legacyPrecise == null ? bootstrapper.complete(captured, coordinator, bootstrapWork)
+                        : bootstrapper.complete(legacyPrecise, coordinator, bootstrapWork);
                     return new PreparedRefinementRoot(completed,captured.settings(),captured.original(),new LegacyRefinementSourceContext(captured,completed,coordinator,visibleCapture),captured.memory(),captured.payloadLimit());
                 },executor);}catch(RuntimeException rejected){bootstrap=CompletableFuture.failedFuture(rejected);}
                 bootstrap
@@ -1011,9 +1225,10 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
                             message=bootstrapFailureMessage(refused);
                         }
                         finally {
+                            if (!continueRefinement) closeInitialPreciseCapture();
                             busy=false;if(closed)releaseClosed();
                             settleWork(work);
-                            if(!closed){if(continueRefinement){continueOperation(engine,smoothing);if(!busy)completeLifecycle(work,false);}else{try{present();}finally{completeLifecycle(work,false);}}}
+                            if(!closed){if(continueRefinement){continueOperation(engine,smoothing,retry,requestedMode);if(!busy)completeLifecycle(work,false);}else{try{present();}finally{completeLifecycle(work,false);}}}
                         }
                     }));
                 return;
@@ -1023,47 +1238,120 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
             }
             if(latestAction!=null)latestAction.phase(RefinementActionDiagnostics.Phase.SOURCE_VALIDATION);
             requireActionSourceCurrent(sourceContext::requireCurrent);
-            if(smoothing!=null){startSmoothing(smoothing);return;}
+            if(smoothing!=null){startSmoothing(smoothing,retry);return;}
             var selectedParent=selected();
-            var parentStage=session.current().id();
+            var publishedParent=session.current();
+            var parentStage=publishedParent.id();
             bindActionParent(parentStage,selectedParent);
-            var parent=new ParentReferenceBinder().bind(session.authority(),parentStage,selectedParent);
+            var binder = new ParentReferenceBinder();
+            var parentAuthority = publishedParent.targetAuthority().map(RefinementOperationBinding.StageAuthority::edit)
+                .orElse(session.authority());
+            var unbound = binder.bind(parentAuthority, parentStage, selectedParent);
             if(latestAction!=null)latestAction.phase(RefinementActionDiagnostics.Phase.PREPARATION);
-            var ticket=session.begin(engine);active=ticket;
+            var ticket=requestedMode==null?session.begin(engine):session.begin(engine,requestedMode);active=ticket;
             if(latestAction!=null)latestAction.ticket(ticket);
             clearDiagnostics();
             long available=session.availablePayloadBytes();
             diagnosticsSlot=RefinementAttemptDiagnostics.Slot.open(rootMemory,available).orElse(null);
             diagnosticsAvailability=diagnosticsSlot==null?RefinementAttemptDiagnostics.Availability.UNAVAILABLE_BUDGET:RefinementAttemptDiagnostics.Availability.RUNNING;
             long allowance=available-(diagnosticsSlot==null?0:diagnosticsSlot.bytes());
+            var stageInvocation = invocation(ticket, selectedParent, unbound, parentAuthority, ticket.preciseTransition() ? null : parentAuthority);
             var progress=new AttemptProgress(new RefinementAttemptDiagnostics.Binding(ticket,session.history().get(0).id(),root.authority().sourceIdentity(),
-                root.authority().network().canonicalHash(),RuntimeRefinementDiagnostics.frozenSettingsIdentity(root.authority()),root.authority().frozenGeometryIdentity(),parent.canonicalIdentity()),diagnosticsSlot);
+                root.authority().network().canonicalHash(),RuntimeRefinementDiagnostics.frozenSettingsIdentity(root.authority()),root.authority().frozenGeometryIdentity(),unbound.canonicalIdentity(),
+                diagnosticInvocation(ticket,stageInvocation)),diagnosticsSlot);
+            progress.invocation = stageInvocation;
             activeProgress=progress;preparing=progress;session.reserve(ticket,32,allowance);
-            var plan=RefinementSourcePlanner.plan(ticket,preparedRoot.settings(),parent);
             var sourcePayload=selected().payload();var original=review.originalResult();var credentials=CredentialSnapshot.fromConfig(review.originalConfig().heatmap());
-            var operation=rootMemory.child("live-refinement-"+ticket.sequence());
-            // Physical input co-ownership survives branch removal until queued worker/result settlement.
-            if(nativeSelected()) {
-                var current=session.current();var retained=retainSelectionMetadata(current);
-                operation.retainIfAbsent(retained.metadata);
-                if(current!=retained.metadata)operation.retainIfAbsent(current);
-            }
-            sourcePayload.retainSmoothingSources(operation);
+            progress.retry=retry;
+            var operation=operationOwner("live-refinement-"+ticket.sequence(),retry);
+            AttemptMemoryLedger.Owner publication;
             ArrayList<Map<Object,Long>> baseline;
-            try(var snapshot=operation.reserve(session.admissionInventoryReferenceBytes())){baseline=session.admissionInventories();snapshot.adopt(baseline);}
-            catch(RuntimeException refused){operation.close();throw refused;}
-            var publication=rootMemory.child("publication-"+ticket.sequence());
-            retainSelectionMetadata(session.current());
-            var publishedParent=session.current();
-            var inheritedWork=initialVisibleWork;var inheritedBudget=initialVisibleBudget;initialVisibleWork=null;initialVisibleBudget=null;
-            var entry=new NativeEntry(ticket);activeEntry=entry;
-            if(inheritedWork==null)cancellation=new CancellationToken();var probe=probe(cancellation,entry);busy=true;
+            var inheritedWork=initialVisibleWork;var inheritedBudget=initialVisibleBudget;
+            initialVisibleWork=null;initialVisibleBudget=null;
+            var entry = new NativeEntry(ticket);activeEntry = entry;
+            if (inheritedWork == null) cancellation = new CancellationToken();
+            var probe = probe(cancellation,entry);
+            var sourceRevision = review.selectionRevision();
+            var sourceChoice = review.selectedCandidate();
+            Runnable requireParent = () -> {
+                if (closed || !ownsPublication() || !session.ownsInvocation(publishedParent,ticket)
+                        || sourceRevision != review.selectionRevision() || sourceChoice != review.selectedCandidate())
+                    throw new StaleRefinementParent("The selected refinement parent changed");
+                review.requireOriginalAttemptCurrent();
+                sourceContext.requireCurrent();
+            };
+            RefinementOperationBinding operationBinding;
+            ParentTraceReference parent;
+            RefinementSourcePlanner.Plan plan;
+            GeometryWorkContext effectiveWork;
+            RefinementPipeline.OperationBudget effectiveBudget;
+            long payloadAllowance;
+            try {
+                if (nativeSelected()) {
+                    var retained = retainSelectionMetadata(publishedParent);
+                    operation.retainIfAbsent(retained.metadata);
+                    if (publishedParent != retained.metadata) operation.retainIfAbsent(publishedParent);
+                }
+                sourcePayload.retainSmoothingSources(operation);
+                effectiveBudget = inheritedBudget != null ? inheritedBudget : operationBudget(root.authority().request().budgets(),retry);
+                effectiveWork = inheritedWork;
+                if (ticket.preciseTransition() || publishedParent.targetAuthority().isPresent()) {
+                    if (effectiveWork == null)
+                        effectiveWork = new GeometryWorkContext(retry.resources() ? APPROVED_GEOMETRY_VISITS : sourcePreparationControl.refinementVisits(),
+                            retry.resources() ? operation.limitBytes() : sourcePreparationControl.bytes(),
+                            effectiveBudget.finalDeadlineNanos(),probe,operation);
+                    progress.liveWork = effectiveWork;
+                    if (ticket.preciseTransition()) {
+                        var capture = initialPreciseCapture;
+                        initialPreciseCapture = null;
+                        if (capture == null) capture = new LiveBPreviewService().capturePreciseRefinement(
+                            review.dataSet(), review.selection(), session, root.authority(), root.receipt(), publishedParent, ticket,
+                            requireParent, effectiveWork);
+                        try (var captureOwner = capture.owner()) {
+                            operationBinding = RefinementOperationBinding.switchToPrecise(session, root.authority(), publishedParent,
+                                ticket, capture.value(), effectiveWork, operation);
+                        }
+                    } else {
+                        var target = publishedParent.targetAuthority().orElseThrow();
+                        target.retainInto(operation);
+                        operationBinding = RefinementOperationBinding.continueFrom(root.authority(), target, publishedParent, ticket);
+                    }
+                    parent = binder.bind(operationBinding);
+                    progress.invocation = invocation(ticket, selectedParent, parent, parentAuthority, operationBinding.editAuthority());
+                    progress.binding = new RefinementAttemptDiagnostics.Binding(ticket, session.history().get(0).id(),
+                        root.authority().sourceIdentity(), root.authority().request().networkContentHash(),
+                        RuntimeRefinementDiagnostics.frozenSettingsIdentity(root.authority()), root.authority().frozenGeometryIdentity(),
+                        parent.canonicalIdentity(), progress.invocation);
+                    requireCurrentOperation(operationBinding,requireParent,effectiveWork);
+                } else {
+                    operationBinding = null;parent = unbound;
+                }
+                plan = RefinementSourcePlanner.plan(ticket,preparedRoot.settings(),parent);
+                try(var snapshot=operation.reserve(session.admissionInventoryReferenceBytes())){
+                    baseline=session.admissionInventories();snapshot.adopt(baseline);
+                }
+                long authorityBytes = 0;
+                if (ticket.preciseTransition()) {
+                    var target = operationBinding.publicationAuthority().orElseThrow();
+                    authorityBytes = target.retainedBytes();
+                    baseline.add(target.charges());
+                }
+                if (authorityBytes >= allowance) throw new RefinementSession.Refused(RefusalReason.PAYLOAD_LIMIT);
+                payloadAllowance = allowance - authorityBytes;
+                retainSelectionMetadata(publishedParent);
+                publication=rootMemory.child("publication-"+ticket.sequence());
+            } catch(RuntimeException|Error refused) {
+                observeRetryRefusals(progress,operation);
+                operation.close();activeEntry=null;entry.settlement.complete(null);throw refused;
+            }
+            var operationWork = effectiveWork;
+            busy=true;
             PreviewWorkGate.Work work;
             try{present();work=beginOwnedWork();if(lifecycle!=null)lifecycle.attachTicket(work,ticket);}
             catch(RuntimeException failed){busy=false;operation.close();publication.close();baseline.clear();throw failed;}
             CompletableFuture<Computed> computation;
             if(latestAction!=null)latestAction.sentToWorker();
-            try {computation=CompletableFuture.supplyAsync(()->compute(ticket,parent,plan,credentials,operation,publication,sourcePayload,original,allowance,probe,entry,progress,baseline,publishedParent,inheritedWork,inheritedBudget),executor);}
+            try {computation=CompletableFuture.supplyAsync(()->compute(ticket,parent,plan,credentials,operation,publication,sourcePayload,original,payloadAllowance,probe,entry,progress,baseline,publishedParent,operationWork,effectiveBudget),executor);}
             catch(RuntimeException rejected){computation=CompletableFuture.failedFuture(rejected);}
             computation.whenComplete((completed,failure)->{baseline.clear();entry.workerReturned=true;dispatchCompletion(()->{
                     var publicationOutcome=RefinementAttemptDiagnostics.Publication.FAILED;
@@ -1073,31 +1361,34 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
                             if(failure!=null)throw unwrap(failure);
                             diagnosticCause=completed.cause();
                             var workerPhase=progress.phase;progress.phase=RefinementAttemptDiagnostics.Phase.PUBLICATION;
-                            probe.checkpoint();review.requireOriginalAttemptCurrent();
+                            probe.checkpoint();requireCurrentOperation(operationBinding,requireParent,progress.liveWork);
                             if(completed.stage().isEmpty()){
                                 progress.phase=workerPhase;
                                 Outcome factual=progress.pipelineOutcome==null?Outcome.NO_USABLE_RESULT:progress.pipelineOutcome;
                                 session.fail(ticket,factual==Outcome.COMPLETE||factual==Outcome.PARTIAL?Outcome.NO_USABLE_RESULT:factual);
                                 publicationOutcome=RefinementAttemptDiagnostics.Publication.NO_CHILD;
-                                message=diagnosticCause==RefinementAttemptDiagnostics.Cause.RESOURCE_LIMIT?"Refinement reached its resource limit; retained parent.":
-                                    diagnosticCause==RefinementAttemptDiagnostics.Cause.PLAN_REFUSED?"Refinement candidate could not form an edit plan; retained parent.":"No usable refinement candidate was produced.";
+                                if (progress.shapeRefusal.isPresent()
+                                        && diagnosticCause == RefinementAttemptDiagnostics.Cause.NO_USABLE_RESULT)
+                                    diagnosticCause = RefinementAttemptDiagnostics.Cause.PRECISE_SHAPE_REQUIRED;
+                                message = noChildMessage(diagnosticCause, progress.existingNodeOutsideRadius);
                             } else {
                                 progress.phase=RefinementAttemptDiagnostics.Phase.PUBLICATION;
                                 var child=completed.stage().get();
-                                if(session.publish(ticket,child,()->{
+                                if(session.publish(ticket,child,operationBinding,()->{
+                                    child.targetAuthority().ifPresent(target -> target.retainInto(publication));
                                     var metadata=new IdentityHashMap<Object,Long>();
                                     for(var candidate:child.candidates()) {
                                         candidate.payload().retainSmoothingSources(publication);
                                         candidate.payload().nativeSourceBindings().values().forEach(RetainedSmoothingSource::requireCurrent);
-                                        candidate.payload().publicationCharges().forEach((identity,bytes)->metadata.merge(identity,bytes,Math::max));
+                                        candidate.payload().publicationCharges(child.targetAuthority()).forEach((identity,bytes)->metadata.merge(identity,bytes,Math::max));
                                     }
                                     long bytes=0;for(long value:metadata.values())bytes=Math.addExact(bytes,value);
                                     synchronized(memory) {
                                         completed.publicationAllowance().orElseThrow().close();
-                                        publication.reserve(Math.addExact(bytes,64L)).adopt(child);
+                                        publication.reserve(Math.addExact(bytes,64L+RefinementSession.invocationMetadataBytes(child.invocation()))).adopt(child);
                                     }
                                     progress.presentationAttempted=true;showStage(child);
-                                    probe.checkpoint();review.requireOriginalAttemptCurrent();
+                                    probe.checkpoint();requireCurrentOperation(operationBinding,requireParent,progress.liveWork);
                                 })) {
                                     retainedStages.put(child.id(),new RetainedStage(publication,child));
                                     settleForwardNativeBranch();
@@ -1117,11 +1408,13 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
                         for(var frame:refused.getStackTrace())if(frame.getClassName().startsWith("org.openstreetmap.josm.plugins.wayheatmaptracer.")) {
                             computationEvidence+="; boundary="+frame.getClassName().substring(frame.getClassName().lastIndexOf('.')+1)+"."+frame.getMethodName()+":"+frame.getLineNumber();break;
                         }
-                        boolean stale=!originalSourceCurrent()||review.invalidated()||progress.pipelineOutcome==Outcome.STALE;
+                        boolean stale=refused instanceof StaleRefinementParent||!originalSourceCurrent()||review.invalidated()||progress.pipelineOutcome==Outcome.STALE;
                         boolean cancelled=entry.cancellationRequested&&!stale;
                         boolean presentationFailed=refused instanceof PresentationFailed;
                         if(progress.presentationAttempted&&!hasCurrentPresentation())presentationFailed|=!restoreCurrentPresentation();
-                        boolean limited=RefinementAttemptDiagnostics.FailureFacts.capture(refused).resourceLimited();
+                        var facts=RefinementAttemptDiagnostics.FailureFacts.capture(refused);
+                        boolean limited=facts.resourceLimited();
+                        progress.auxiliaryLimitRefusal |= canRetryAuxiliaryFailure(facts);
                         var outcome=cancelled?Outcome.CANCELLED:stale?Outcome.STALE:limited?Outcome.RESOURCE_LIMIT:Outcome.FAILED;
                         if(!closed)session.fail(ticket,outcome);
                         publicationOutcome=cancelled?RefinementAttemptDiagnostics.Publication.CANCELLED:stale?RefinementAttemptDiagnostics.Publication.STALE:RefinementAttemptDiagnostics.Publication.FAILED;
@@ -1130,9 +1423,22 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
                         message=cancelled?"Refinement cancelled.":stale?"Refinement source changed.":"Refinement failed.";
                     }
                     finally{
+                        if (!closed && ownsPublication() && Objects.equals(active, ticket)
+                                && (publicationOutcome == RefinementAttemptDiagnostics.Publication.PUBLISHED
+                                    || publicationOutcome == RefinementAttemptDiagnostics.Publication.NO_CHILD)) {
+                            progress.shapeRefusal.ifPresent(refusal -> {
+                                shapeRetry = new ShapeRetry(ticket, selectedParent.immutableIdentity(),
+                                    root.authority().network().sourceGeneration(), refusal);
+                                if (latestAction != null && DiagnosticsRegistry.ownsRefinement(diagnosticOwner))
+                                    latestAction.shapeRefusal(refusal);
+                            });
+                        }
                         try{publishDiagnostics(ticket,progress,publicationOutcome,diagnosticCause);}finally{
+                            observeRetryRefusals(progress, operation);
                             operation.close();if(retainedStages.values().stream().noneMatch(value->value.owner==publication))publication.close();session.workerSettled(ticket);active=null;activeProgress=null;busy=false;if(closed)releaseClosed();activeEntry=null;settleWork(work);
                             try{if(!closed)present();}finally{completeLifecycle(work,publicationOutcome==RefinementAttemptDiagnostics.Publication.PUBLISHED);entry.settlement.complete(null);}
+                            if (publicationOutcome != RefinementAttemptDiagnostics.Publication.PUBLISHED)
+                                maybeOfferLimitRetry(progress,engine,null,diagnosticCause);
                         }
                     }
                 });});
@@ -1141,7 +1447,7 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
             else {
                 failEarlyAction(refused);
             }
-            initialVisibleWork=null;initialVisibleBudget=null;
+            initialVisibleWork=null;initialVisibleBudget=null;closeInitialPreciseCapture();
             if(session!=null&&!needsNativeRootPreparation()&&preparing==null){
                 computationEvidence="preparation; failed="+refused.getClass().getSimpleName()+"; phase=PREPARATION";
                 for(var frame:refused.getStackTrace())if(frame.getClassName().startsWith("org.openstreetmap.josm.plugins.wayheatmaptracer.")){computationEvidence+="; boundary="+frame.getClassName().substring(frame.getClassName().lastIndexOf('.')+1)+"."+frame.getMethodName()+":"+frame.getLineNumber();break;}
@@ -1150,22 +1456,99 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
             }
             if(active!=null&&!busy){
                 var facts=RefinementAttemptDiagnostics.FailureFacts.capture(refused);
-                if(preparing!=null)publishDiagnostics(active,preparing,RefinementAttemptDiagnostics.Publication.REFUSED,
-                    facts.resourceLimited()?RefinementAttemptDiagnostics.Cause.RESOURCE_LIMIT:RefinementAttemptDiagnostics.Cause.FAILED);
+                boolean stale = refused instanceof StaleRefinementParent;
+                if(preparing!=null)publishDiagnostics(active,preparing,stale?RefinementAttemptDiagnostics.Publication.STALE:RefinementAttemptDiagnostics.Publication.REFUSED,
+                    stale?RefinementAttemptDiagnostics.Cause.STALE:facts.resourceLimited()?RefinementAttemptDiagnostics.Cause.RESOURCE_LIMIT:RefinementAttemptDiagnostics.Cause.FAILED);
                 else clearDiagnostics();
-                session.fail(active,facts.resourceLimited()?Outcome.RESOURCE_LIMIT:Outcome.FAILED);session.workerSettled(active);active=null;activeProgress=null;
+                session.fail(active,stale?Outcome.STALE:facts.resourceLimited()?Outcome.RESOURCE_LIMIT:Outcome.FAILED);session.workerSettled(active);active=null;activeProgress=null;
             }
             message=session==null||needsNativeRootPreparation()?bootstrapFailureMessage(refused):refused.getMessage();busy=false;present();
+            if (preparing != null && RefinementAttemptDiagnostics.FailureFacts.capture(refused).resourceLimited())
+                maybeOfferLimitRetry(preparing,engine,smoothing,RefinementAttemptDiagnostics.Cause.RESOURCE_LIMIT);
         }
     }
-    private void startSmoothing(RefinementControls.Strength strength) {
+    static String noChildMessage(RefinementAttemptDiagnostics.Cause cause, boolean existingNodeOutsideRadius) {
+        String status = switch (cause) {
+            case RESOURCE_LIMIT -> tr("Refinement reached its resource limit. The parent is still available.");
+            case PLAN_REFUSED -> tr("The refinement candidate could not form an edit plan. The parent is still available.");
+            case PRECISE_SHAPE_REQUIRED -> "";
+            default -> tr("No usable refinement candidate was produced.");
+        };
+        if (!existingNodeOutsideRadius) return status;
+        String guidance = tr("A proposed node is outside the original edit radius. Inspect its position. "
+            + "If the move is intended, adjust Search half-width (m) and start a fresh alignment.");
+        return status.isEmpty() ? guidance : guidance + "\n" + status;
+    }
+
+    private Optional<Invocation> invocation(OperationTicket ticket, Candidate owner, ParentTraceReference reference,
+            RefinementRootAuthority originalMode, RefinementRootAuthority targetMode) {
+        if (root.authority().request().geometryMode() != AlignmentMode.MOVE_EXISTING_NODES) return Optional.empty();
+        return Optional.of(new Invocation(ticket, AuthorityIdentity.of(originalMode),
+            Optional.ofNullable(targetMode).map(AuthorityIdentity::of), owner.immutableIdentity(), reference.canonicalIdentity()));
+    }
+
+    private Optional<Invocation> diagnosticInvocation(OperationTicket ticket, Optional<Invocation> observed) {
+        return ticket.preciseTransition() || session.history().stream().anyMatch(stage -> stage.targetAuthority().isPresent())
+            ? observed : Optional.empty();
+    }
+
+    private void closeInitialPreciseCapture() {
+        if (initialPreciseCapture != null) {
+            initialPreciseCapture.owner().close();
+            initialPreciseCapture = null;
+        }
+    }
+
+    private AttemptMemoryLedger.Owner operationOwner(String name, RetryApproval approval) {
+        return approval.memoryCeiling() > rootMemory.limitBytes()
+            ? rootMemory.confirmedRetryChild(name, approval.memoryCeiling()) : rootMemory.child(name);
+    }
+
+    private static boolean canRetryAuxiliaryFailure(RefinementAttemptDiagnostics.FailureFacts facts) {
+        return facts.kind() == RefinementAttemptDiagnostics.FailureKind.AUXILIARY_RESOURCE_LIMIT
+            || facts.kind() == RefinementAttemptDiagnostics.FailureKind.DEADLINE;
+    }
+
+    private static void observeRetryRefusals(AttemptProgress progress, AttemptMemoryLedger.Owner operation) {
+        if (progress.liveWork != null) progress.auxiliaryLimitRefusal |= progress.liveWork.observedLimitRefusal();
+        progress.memoryRefusal = operation.lastAdmissionRefusal()
+            .filter(refusal -> refusal.requestedBytes() > 0L);
+    }
+
+    private RefinementPipeline.OperationBudget operationBudget(TraceBudgets original, RetryApproval approval) {
+        return approval.resources()
+            ? new RefinementPipeline.OperationBudget(original, System::nanoTime, 600_000_000_000L, 5_000_000_000L)
+            : RefinementPipeline.OperationBudget.production(original);
+    }
+
+    private void startSmoothing(RefinementControls.Strength strength, RetryApproval retry) {
         var ticket=session.beginSmoothing(strength==RefinementControls.Strength.STRONG?"Strong":"Medium");active=ticket;confirmation=null;
         if(latestAction!=null)latestAction.ticket(ticket);
+        var ownerStage=session.current();
+        var invocationOwner = root.authority().request().geometryMode() == AlignmentMode.MOVE_EXISTING_NODES
+            ? Optional.of(new InvocationOwner(ownerStage.id(),ownerStage.selected(),selected().immutableIdentity()))
+            : Optional.<InvocationOwner>empty();
+        var originalRevision = review.selectionRevision();
+        var originalChoice = review.selectedCandidate();
+        Runnable requireParent = () -> {
+            if (closed || !ownsPublication() || !session.ownsInvocation(ownerStage,ticket)
+                    || originalRevision != review.selectionRevision() || originalChoice != review.selectedCandidate())
+                throw new StaleRefinementParent("The selected smoothing parent changed");
+            review.requireOriginalAttemptCurrent();
+            sourceContext.requireCurrent();
+        };
         var input=ticket.smoothingInput().orElseThrow();
         var parentStage=session.history().stream().filter(s->s.id().equals(input.unsmoothedParent())).findFirst().orElseThrow();
         var parent=parentStage.candidates().stream().filter(c->c.id().equals(input.unsmoothedChoice())).findFirst().orElseThrow();
         bindActionParent(parentStage.id(),parent);
-        var reference=new ParentReferenceBinder().bind(root.authority(),parentStage.id(),parent);
+        var binding = ownerStage.targetAuthority()
+            .map(target -> {
+                if (parentStage.targetAuthority().orElse(null) != target)
+                    throw new IllegalArgumentException("Smoothing input uses different captured authority");
+                return RefinementOperationBinding.smoothing(root.authority(),target,ownerStage,parentStage,parent,ticket);
+            }).orElse(null);
+        var binder = new ParentReferenceBinder();
+        var reference = binding == null ? binder.bind(root.authority(),parentStage.id(),parent) : binder.bind(binding);
         if(latestAction!=null)latestAction.phase(RefinementActionDiagnostics.Phase.PREPARATION);
         var source=parent.payload().nativeSourceBindings().get(reference.selectedSource());
         if(source==null&&root.originalConversion()!=null&&root.originalConversion().source().equals(reference.selectedSource()))
@@ -1176,16 +1559,32 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
         clearDiagnostics();long available=session.availablePayloadBytes();diagnosticsSlot=RefinementAttemptDiagnostics.Slot.open(rootMemory,available).orElse(null);
         diagnosticsAvailability=diagnosticsSlot==null?RefinementAttemptDiagnostics.Availability.UNAVAILABLE_BUDGET:RefinementAttemptDiagnostics.Availability.RUNNING;
         long allowance=available-(diagnosticsSlot==null?0:diagnosticsSlot.bytes());session.reserve(ticket,1,allowance);
-        var progress=new AttemptProgress(new RefinementAttemptDiagnostics.Binding(ticket,session.history().get(0).id(),root.authority().sourceIdentity(),root.authority().network().canonicalHash(),RuntimeRefinementDiagnostics.frozenSettingsIdentity(root.authority()),root.authority().frozenGeometryIdentity(),reference.canonicalIdentity()),diagnosticsSlot);activeProgress=progress;
-        var operation=rootMemory.child("smoothing-"+ticket.sequence());var publication=rootMemory.child("smoothing-publication-"+ticket.sequence());
-        parent.payload().retainSmoothingSources(operation);if(source!=null)source.retainInto(operation);
-        var baseline=session.admissionInventories();
+        var stageInvocation = invocation(ticket, selected(), reference, reference.editAuthority(), reference.editAuthority());
+        var progress=new AttemptProgress(new RefinementAttemptDiagnostics.Binding(ticket,session.history().get(0).id(),root.authority().sourceIdentity(),root.authority().request().networkContentHash(),RuntimeRefinementDiagnostics.frozenSettingsIdentity(root.authority()),root.authority().frozenGeometryIdentity(),reference.canonicalIdentity(),
+            diagnosticInvocation(ticket,stageInvocation)),diagnosticsSlot);activeProgress=progress;
+        progress.invocation = stageInvocation;
+        progress.retry=retry;
+        var operation=operationOwner("smoothing-"+ticket.sequence(),retry);
+        AttemptMemoryLedger.Owner publication;
+        ArrayList<Map<Object,Long>> baseline;
+        try {
+            ownerStage.targetAuthority().ifPresent(target -> target.retainInto(operation));
+            parent.payload().retainSmoothingSources(operation);
+            if(source!=null)source.retainInto(operation);
+            baseline=session.admissionInventories();
+            publication=rootMemory.child("smoothing-publication-"+ticket.sequence());
+        } catch(RuntimeException|Error refused){operation.close();throw refused;}
         if(initialVisibleWork==null)cancellation=new CancellationToken();var entry=new NativeEntry(ticket);activeEntry=entry;var probe=probe(cancellation,entry);
-        var budget=initialVisibleBudget!=null?initialVisibleBudget:RefinementPipeline.OperationBudget.production(root.authority().request().budgets());
+        var budget=initialVisibleBudget!=null?initialVisibleBudget:operationBudget(root.authority().request().budgets(),retry);
         var inherited=initialVisibleWork;initialVisibleWork=null;initialVisibleBudget=null;
-        var workContext=inherited!=null?inherited:new org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.GeometryWorkContext(sourcePreparationControl.visits(),sourcePreparationControl.bytes(),budget.finalDeadlineNanos(),probe,operation);
+        var workContext=inherited!=null?inherited:new org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.GeometryWorkContext(
+            retry.resources()?APPROVED_GEOMETRY_VISITS:sourcePreparationControl.visits(),
+            retry.resources()?operation.limitBytes():sourcePreparationControl.bytes(),budget.finalDeadlineNanos(),probe,operation);
+        progress.liveWork = workContext;
         LegacyRefinementBootstrap.SmoothingSeed originalSeed;
-        try{originalSeed=source==null?new LegacyRefinementBootstrap().captureForSmoothingFromOriginal((LegacyReviewOwner)review,coordinator,workContext,seed):null;}
+        try{
+            requireCurrentOperation(binding,requireParent,workContext);
+            originalSeed=source==null?new LegacyRefinementBootstrap().captureForSmoothingFromOriginal((LegacyReviewOwner)review,coordinator,workContext,seed):null;}
         catch(RuntimeException failed){operation.close();publication.close();baseline.clear();activeEntry=null;entry.settlement.complete(null);throw failed;}
         var retainedSource=source;
         var originalRoot=new LegacyRefinementBootstrap.Root(root.authority(),session.history().get(0),root.receipt(),root.originalConversion());
@@ -1204,10 +1603,11 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
                     var cause=failed instanceof java.util.concurrent.CancellationException?RefinementAttemptDiagnostics.Cause.CANCELLED:
                         failed instanceof org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.GeometryWorkContext.LimitReached||failed instanceof AttemptMemoryLedger.ResourceLimitException?RefinementAttemptDiagnostics.Cause.RESOURCE_LIMIT:RefinementAttemptDiagnostics.Cause.FAILED;
                     try{sourceContext.requireCurrent();}catch(RuntimeException stale){cause=RefinementAttemptDiagnostics.Cause.STALE;}
-                    progress.sourcePreparation=Optional.of(new RefinementAttemptDiagnostics.SourcePreparationWork(cause,workContext.visits(),workContext.counters(),Optional.empty(),Optional.empty(),Optional.empty(),OptionalLong.of(workContext.maximumVisits())));throw failed;
+                    progress.sourcePreparation=Optional.of(new RefinementAttemptDiagnostics.SourcePreparationWork(cause,workContext.visits(),workContext.counters(),Optional.empty(),Optional.empty(),Optional.empty(),OptionalLong.of(workContext.maximumVisits()),Optional.empty(),progress.retry.resources()));throw failed;
                 }
             }
-            return computeSmoothing(ticket,parent,actual,strength,workContext,probe,progress,publication,allowance,baseline);
+            return computeSmoothing(ticket,parent,actual,strength,workContext,probe,progress,publication,allowance,baseline,binding,
+                invocationOwner);
         },executor);}
         catch(RuntimeException rejected){computation=CompletableFuture.failedFuture(rejected);}
         computation.whenComplete((computed,failure)->{baseline.clear();entry.workerReturned=true;dispatchCompletion(()->{
@@ -1216,13 +1616,14 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
                 if(closed||!ownsPublication()||!Objects.equals(active,ticket))return;
                 if(failure!=null)throw unwrap(failure);
                 var workerPhase=progress.phase;progress.phase=RefinementAttemptDiagnostics.Phase.PUBLICATION;
-                probe.checkpoint();review.requireOriginalAttemptCurrent();completedSource.get().requireCurrent();
+                probe.checkpoint();requireCurrentOperation(binding,requireParent,workContext);completedSource.get().requireCurrent();
                 cause=computed.cause();
                 if(computed.stage().isEmpty()){progress.phase=workerPhase;session.fail(ticket,cause==RefinementAttemptDiagnostics.Cause.RESOURCE_LIMIT?Outcome.RESOURCE_LIMIT:Outcome.NO_USABLE_RESULT);outcome=RefinementAttemptDiagnostics.Publication.NO_CHILD;message=smoothingRetainedMessage(progress.smoothingReceipt,cause);}
                 else {
                     var child=computed.stage().orElseThrow();
-                    if(session.publish(ticket,child,()->{
-                        progress.presentationAttempted=true;showStage(child);probe.checkpoint();review.requireOriginalAttemptCurrent();
+                    if(session.publish(ticket,child,binding,()->{
+                        progress.presentationAttempted=true;showStage(child);probe.checkpoint();
+                        requireCurrentOperation(binding,requireParent,workContext);
                     })) {
                         retainedStages.put(child.id(),new RetainedStage(publication,child));
                         settleForwardNativeBranch();
@@ -1237,9 +1638,11 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
                 for(var frame:failed.getStackTrace())if(frame.getClassName().startsWith("org.openstreetmap.josm.plugins.wayheatmaptracer.")) {
                     computationEvidence+="; boundary="+frame.getClassName().substring(frame.getClassName().lastIndexOf('.')+1)+"."+frame.getMethodName()+":"+frame.getLineNumber();break;
                 }
-                boolean stale=review.invalidated()||!originalSourceCurrent();
+                boolean stale=failed instanceof StaleRefinementParent||review.invalidated()||!originalSourceCurrent();
                 boolean cancelled=entry.cancellationRequested&&!stale;
-                boolean limited=RefinementAttemptDiagnostics.FailureFacts.capture(failed).resourceLimited();
+                var facts=RefinementAttemptDiagnostics.FailureFacts.capture(failed);
+                boolean limited=facts.resourceLimited();
+                progress.auxiliaryLimitRefusal |= canRetryAuxiliaryFailure(facts);
                 if(!closed)session.fail(ticket,stale?Outcome.STALE:cancelled?Outcome.CANCELLED:limited?Outcome.RESOURCE_LIMIT:Outcome.FAILED);
                 if(progress.presentationAttempted)restoreCurrentPresentation();
                 outcome=stale?RefinementAttemptDiagnostics.Publication.STALE:cancelled?RefinementAttemptDiagnostics.Publication.CANCELLED:RefinementAttemptDiagnostics.Publication.FAILED;
@@ -1247,10 +1650,13 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
                 message=stale?"Smoothing source changed.":cancelled?"Smoothen cancelled; retained the selected parent.":"Smoothen failed; retained the selected parent.";
             } finally {
                 try{publishDiagnostics(ticket,progress,outcome,cause);}finally{
+                    observeRetryRefusals(progress, operation);
                     operation.close();if(retainedStages.values().stream().noneMatch(value->value.owner==publication))publication.close();
                     session.workerSettled(ticket);active=null;activeProgress=null;activeEntry=null;busy=false;
                     if(closed)releaseClosed();settleWork(work);
                     try{if(!closed)present();}finally{completeLifecycle(work,outcome==RefinementAttemptDiagnostics.Publication.PUBLISHED);entry.settlement.complete(null);}
+                    if (outcome != RefinementAttemptDiagnostics.Publication.PUBLISHED)
+                        maybeOfferLimitRetry(progress,null,strength,cause);
                 }
             }
         });});
@@ -1266,12 +1672,17 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
     }
     private Computed computeSmoothing(OperationTicket ticket,Candidate parent,RetainedSmoothingSource source,RefinementControls.Strength strength,
             org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.GeometryWorkContext work,CancellationProbe probe,AttemptProgress progress,
-            AttemptMemoryLedger.Owner publication,long allowance,List<Map<Object,Long>> baseline) {
+            AttemptMemoryLedger.Owner publication,long allowance,List<Map<Object,Long>> baseline, RefinementOperationBinding binding, Optional<InvocationOwner> invocationOwner) {
         progress.phase=RefinementAttemptDiagnostics.Phase.PREPARATION;
         computationEvidence="smoothing-preparation";
-        try(var beforeHash=root.authority().network().memoizeBeforeHash(work)) {
-            var bound=new SmoothingParentBinder().bind(root.authority(),ticket,parent,source,work);
-            try(var result=new RefinementSmoothingAdapter().smooth(bound,strength==RefinementControls.Strength.STRONG?SmoothingModels.Preset.STRONG_2PX:SmoothingModels.Preset.MEDIUM_1PX,work,probe)) {
+        var editAuthority = binding == null ? root.authority() : binding.editAuthority();
+        try(var beforeHash=editAuthority.network().memoizeBeforeHash(work)) {
+            var bound=new SmoothingParentBinder().bind(root.authority(),ticket,parent,source,work,binding);
+            progress.phase=RefinementAttemptDiagnostics.Phase.PIPELINE;
+            var grant = progress.retry.edit() ? Optional.of(RefinementEditOverride.authorize(ticket,bound.reference()))
+                : Optional.<RefinementEditOverride>empty();
+            try(var result=new RefinementSmoothingAdapter().smooth(bound,strength==RefinementControls.Strength.STRONG?SmoothingModels.Preset.STRONG_2PX:SmoothingModels.Preset.MEDIUM_1PX,work,probe,grant)) {
+                progress.editRefusal = result.overridableEditRefusal();
                 progress.smoothingReceipt=Optional.of(result.receipt());progress.smoothingProtocol=Optional.of(source.inputHashProtocol());
                 computationEvidence="smoothing-"+result.receipt().outcome()+":"+result.receipt().reason()+"; visits="+result.receipt().workVisits();
                 probe.checkpoint();progress.phase=RefinementAttemptDiagnostics.Phase.MATERIALIZATION;
@@ -1289,16 +1700,18 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
                     String nativeId=assessed.candidate().id();var candidate=new CenterlineCandidate(nativeId,0,List.of(),List.of(),points,points,assignments,List.of(),0,null,null,null,List.of());
                     var detector=new DetectorAttempt(source.source().palette(),source.source().mapping(),ticket.engine(),edit.validation().disposition()==ValidationReport.Disposition.APPLICABLE?DetectorAttemptStatus.APPLICABLE:DetectorAttemptStatus.REVIEW_REQUIRED,List.of(nativeId),"smoothing-final","Guarded Gaussian output");
                     var alignment=new AlignmentResult(parent.payload().originalSelectionContext(),null,List.of(candidate),parent.payload().originalSourcePolyline(),points,List.of(),null,null,List.of(detector),List.of(candidate));
-                    var nativeReview=new RefinementPayload.NativeReview(edit,assessed.quality(),Optional.empty(),List.of(source.source()),OptionalInt.empty(),Map.of(source.source(),source),List.of(),Optional.of(assessed.candidate().pointIds()),Optional.of(result.receipt()),Optional.of(ticket),Optional.of(bound.reference().canonicalIdentity()));
+                    var nativeReview=new RefinementPayload.NativeReview(edit,assessed.quality(),Optional.empty(),List.of(source.source()),OptionalInt.empty(),Map.of(source.source(),source),List.of(),Optional.of(assessed.candidate().pointIds()),Optional.of(result.receipt()),Optional.of(ticket),Optional.of(bound.reference().canonicalIdentity()),invocationOwner);
                     var id=new CandidateId("smoothing-"+ticket.sequence());String identity=edit.canonicalHash();
                     var admission=new MarginalPayloadAdmission(baseline,allowance,probe);
-                    long header=RefinementSession.stageMetadataBytes(1)+RefinementSession.candidateMetadataBytes(id,identity,nativeId,source.source().palette(),assessed.candidate().correspondence().size());
+                    long header=RefinementSession.stageMetadataBytes(1)+RefinementSession.invocationMetadataBytes(progress.invocation)+RefinementSession.candidateMetadataBytes(id,identity,nativeId,source.source().palette(),assessed.candidate().correspondence().size());
                     var payload=RefinementPayload.captureNative(alignment,parent.payload(),nativeReview,admission,header);
-                    var child=Stage.child(ticket,List.of(new Candidate(id,payload,assessed.candidate().correspondence(),identity,nativeId,source.source().palette())),id);
+                    var child=Stage.child(ticket,List.of(new Candidate(id,payload,assessed.candidate().correspondence(),identity,nativeId,source.source().palette())),id,Optional.ofNullable(binding),progress.invocation);
                     // Keep exact plan and source owned through the worker-to-EDT handoff.
                     // The session independently checks the marginal logical history allowance.
                     payload.retainSmoothingSources(publication);
-                    long retainedBytes=Math.addExact(header,payload.publicationBytes());
+                    child.targetAuthority().ifPresent(target -> target.retainInto(publication));
+                    long retainedBytes=Math.addExact(header,
+                        payload.publicationCharges(child.targetAuthority()).values().stream().mapToLong(Long::longValue).sum());
                     try(var retained=work.reserveOn(publication,"smoothing-child-retained",retainedBytes)) {
                         retained.adopt(child);
                     }
@@ -1307,7 +1720,7 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
             }
         } catch(SmoothingParentBinder.Unavailable unavailable) {
             computationEvidence="smoothing-binding-"+unavailable.reason();throw unavailable;
-        } finally {progress.sourcePreparation=Optional.of(new RefinementAttemptDiagnostics.SourcePreparationWork(RefinementAttemptDiagnostics.Cause.NONE,work.visits(),work.counters(),Optional.empty(),Optional.empty(),Optional.empty(),OptionalLong.of(work.maximumVisits())));}
+        } finally {progress.sourcePreparation=Optional.of(new RefinementAttemptDiagnostics.SourcePreparationWork(RefinementAttemptDiagnostics.Cause.NONE,work.visits(),work.counters(),Optional.empty(),Optional.empty(),Optional.empty(),OptionalLong.of(work.maximumVisits()),Optional.empty(),progress.retry.resources()));}
     }
     private Computed compute(OperationTicket ticket,ParentTraceReference parent,RefinementSourcePlanner.Plan plan,
             CredentialSnapshot credentials,AttemptMemoryLedger.Owner operation,AttemptMemoryLedger.Owner publication,RefinementPayload sourcePayload,
@@ -1315,13 +1728,19 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
             org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.GeometryWorkContext inheritedWork,RefinementPipeline.OperationBudget inheritedBudget) {
         progress.phase=RefinementAttemptDiagnostics.Phase.ACQUISITION;
         if(ticket.kind()!=StageKind.REFINE_A&&ticket.kind()!=StageKind.REFINE_B)throw new IllegalArgumentException("Refinement preparation requires an actual A/B ticket");
-        var budget=inheritedBudget!=null?inheritedBudget:RefinementPipeline.OperationBudget.production(parent.root().request().budgets());
+        var budget=inheritedBudget!=null?inheritedBudget:operationBudget(parent.root().request().budgets(),progress.retry);
+        var grant = progress.retry.edit() ? Optional.of(RefinementEditOverride.authorize(ticket,parent))
+            : Optional.<RefinementEditOverride>empty();
+        progress.editGrant = grant;
         var workRef=new org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.GeometryWorkContext[1];
         CancellationProbe hashProbe=()->{probe.checkpoint();try{sourcePreparationControl.checkpoint().accept(workRef[0].visits());}finally{probe.checkpoint();}return false;};
-        var hashWork=inheritedWork!=null?inheritedWork:new org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.GeometryWorkContext(sourcePreparationControl.refinementVisits(),sourcePreparationControl.bytes(),budget.finalDeadlineNanos(),hashProbe,operation);workRef[0]=hashWork;
+        var hashWork=inheritedWork!=null?inheritedWork:new org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.GeometryWorkContext(
+            progress.retry.resources()?APPROVED_GEOMETRY_VISITS:sourcePreparationControl.refinementVisits(),
+            progress.retry.resources()?operation.limitBytes():sourcePreparationControl.bytes(),budget.finalDeadlineNanos(),hashProbe,operation);workRef[0]=hashWork;
         boolean sourceOpening=false;
         try {
-        if(inheritedWork!=null){hashWork=inheritedWork.phaseView(sourcePreparationControl.refinementVisits());workRef[0]=hashWork;}
+        if(inheritedWork!=null){hashWork=inheritedWork.phaseView(progress.retry.resources()?APPROVED_GEOMETRY_VISITS:sourcePreparationControl.refinementVisits());workRef[0]=hashWork;}
+        progress.liveWork = hashWork;
         sourceOpening=true;
         var sources=sourceContext.open(plan,publishedParent,hashWork,operation,probe);
         var evidence=new HashMap<RefinementSourcePlanner.SourceRequest,EvidenceSnapshot>();
@@ -1353,16 +1772,27 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
                 if(!actual.equals(ticket))throw new IllegalStateException("Native entry ticket changed");
                 if(entry.entered.compareAndSet(false,true))SwingUtilities.invokeLater(()->firstNativeEntry.complete(entry));
             }),operation),
-            budget,probe,retentionCancelled::get,actualResult->{
+            budget,probe,retentionCancelled::get,hashWork,grant,actualResult->{
                 progress.pipelineOutcome=actualResult.outcome();progress.nativeWork=Optional.of(RefinementAttemptDiagnostics.NativeWork.capture(actualResult));
+                progress.editRefusal=actualResult.rejected().stream().anyMatch(ParentBackedComposer.Assessed::overridableEditRefusal);
+                progress.shapeRefusal = RefinementPipeline.shapeRefusal(ticket, actualResult);
+                progress.existingNodeOutsideRadius = actualResult.rejected().stream()
+                    .anyMatch(ParentBackedComposer.Assessed::existingNodeOutsideRadius);
+                progress.distinctNativeRefusal=actualResult.attempts().stream()
+                    .flatMap(attempt -> attempt.run().stream())
+                    .filter(run -> run.outcome() == Outcome.RESOURCE_LIMIT)
+                    .flatMap(run -> run.nativeRun().stream())
+                    .anyMatch(run -> !run.result().explanation().equals("family=ATTEMPT_MEMORY_LIMIT")
+                        && run.corridorReceipt().flatMap(CorridorExecutionReceipt::samplingRefusal)
+                            .filter(refusal -> refusal.reason()==CorridorResourceLimitException.Reason.ATTEMPT_BYTES_CAP).isEmpty());
                 actualNativeCalls+=actualResult.attempts().stream().flatMap(a->a.run().stream()).mapToInt(RefinementEngineAdapter.Run::nativeCalls).sum();
-                // Original native binding capacity has settled. Meter the same complete bound
-                // around the remaining canonical receipt/network inventory before copying it.
-                try(var binding=operation.reserve(parent.bindingScratchBytes(parent.root().evidence()))) {
-                    progress.receipt=progress.slot==null?Optional.empty():progress.slot.receipt(progress.binding,parent,actualResult);
-                }
+                // The receipt copies bounded summaries within its already-admitted slot.
+                // The exact original hash was established when its request was bound.
+                if (progress.slot != null)
+                    progress.receipt = progress.slot.receipt(progress.binding,parent,actualResult);
             });
         }
+        progress.auxiliaryLimitRefusal |= budget.observedDeadlineRefusal();
         computationEvidence="outcome="+outcome.outcome()+" full="+outcome.candidates().size()+" rejected="+outcome.rejected().size()+" attempts="+outcome.attempts().stream().map(a->a.kind()+":"+a.reason()+":"+a.nativeCallAvailability()).toList()
             +" rejectedFindings="+outcome.rejected().stream().map(a->a.quality().findings().stream().map(f->f.code().name()).toList()).toList();
         CancellationProbe finalProbe=()->{probe.checkpoint();budget.requireFinalTime();return false;};
@@ -1384,7 +1814,7 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
             progress.sourceFacts=sourceOpening?sourceContext.sourceFacts():Optional.empty();
             progress.sourcePreparation=Optional.of(new RefinementAttemptDiagnostics.SourcePreparationWork(
                 progress.sourcePreparationCause,hashWork.visits(),hashWork.counters(),progress.failedSource,
-                progress.nativeWork,progress.sourceFacts,OptionalLong.of(hashWork.maximumVisits()),progress.sourceFailure));
+                progress.nativeWork,progress.sourceFacts,OptionalLong.of(hashWork.maximumVisits()),progress.sourceFailure,progress.retry.resources()));
         }
     }
     /** Claims the unchanged future Stage bound only once actual assessed output needs materialization. */
@@ -1421,7 +1851,7 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
         for(var retained:outcome.candidates()) {
             probe.checkpoint();var assessed=retained.assessed();var source=retained.sources().get(0);
             try {
-                var edit=new ModernSingleWayEditPlanAdapter().adaptRefinement(parent,assessed,evidence.get(source));
+                var edit=new ModernSingleWayEditPlanAdapter().adaptRefinement(parent,assessed,evidence.get(source),ticket,progress.editGrant);
                 var points=assessed.candidate().points().stream().map(p->{var ll=edit.metricFrame().toGeographic(p);return Projections.getProjectionByCode(parent.root().projectionCode()).latlon2eastNorth(new LatLon(ll.latitudeDegrees(),ll.longitudeDegrees()));}).toList();
                 var assignments=new LinkedHashMap<Long,org.openstreetmap.josm.data.coor.EastNorth>();
                 for(int i=0;i<points.size();i++)if(assessed.candidate().pointIds().get(i) instanceof FinalRoutePointId.ExistingWayNodeOccurrence existing)assignments.put(existing.nodeKey().id(),points.get(i));
@@ -1433,18 +1863,19 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
                 var nativeReview=new RefinementPayload.NativeReview(edit,assessed.quality(),operationReceipt,retained.sources(),
                     OptionalInt.of((int)assessed.candidate().spans().stream().filter(ParentBackedComposer.Span::parentRetained).count()),retained.retainedSources(),retained.sourceSpans(),Optional.of(assessed.candidate().pointIds()));
                 var choiceId=new CandidateId(id);String immutableIdentity=edit.canonicalHash();
-                long header=(candidates.isEmpty()?RefinementSession.stageMetadataBytes(1):8L)+RefinementSession.candidateMetadataBytes(choiceId,immutableIdentity,nativeId,source.palette(),assessed.candidate().correspondence().size());
+                long header=(candidates.isEmpty()?RefinementSession.stageMetadataBytes(1)+RefinementSession.invocationMetadataBytes(progress.invocation):8L)+RefinementSession.candidateMetadataBytes(choiceId,immutableIdentity,nativeId,source.palette(),assessed.candidate().correspondence().size());
                 var payload=RefinementPayload.captureNative(result,sourcePayload,nativeReview,admission,header);
                 candidates.add(new Candidate(choiceId,payload,assessed.candidate().correspondence(),immutableIdentity,nativeId,source.palette()));
             }catch(IllegalArgumentException unsupported){progress.materializationRefusals++;}
         }
         probe.checkpoint();
-        var cause=progress.materializationRefusals>0&&candidates.isEmpty()?RefinementAttemptDiagnostics.Cause.PLAN_REFUSED:
+        var cause=(progress.materializationRefusals>0||progress.editRefusal)&&candidates.isEmpty()
+                &&outcome.outcome()!=Outcome.RESOURCE_LIMIT?RefinementAttemptDiagnostics.Cause.PLAN_REFUSED:
             outcome.outcome()==Outcome.RESOURCE_LIMIT?RefinementAttemptDiagnostics.Cause.RESOURCE_LIMIT:
             outcome.outcome()==Outcome.FAILED?RefinementAttemptDiagnostics.Cause.FAILED:
             outcome.outcome()==Outcome.STALE?RefinementAttemptDiagnostics.Cause.STALE:
             candidates.isEmpty()?RefinementAttemptDiagnostics.Cause.NO_USABLE_RESULT:RefinementAttemptDiagnostics.Cause.NONE;
-        return new Computed(candidates.isEmpty()?Optional.empty():Optional.of(Stage.child(ticket,candidates,candidates.get(0).id())),cause);
+        return new Computed(candidates.isEmpty()?Optional.empty():Optional.of(Stage.child(ticket,candidates,candidates.get(0).id(),parent.operationBinding(),progress.invocation)),cause);
     }
     private CancellationProbe probe(CancellationToken token){return probe(token,null);}
     private CancellationProbe probe(CancellationToken token,NativeEntry entry){
@@ -1471,6 +1902,7 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
         if(currentNoChangeRoot().isPresent())throw new IllegalStateException("A no-change acceptance does not require edit confirmation");
         if(busy||closed||!ownsPublication()||!nativeSelected()||!hasCurrentPresentation()||!originalSourceCurrent())throw new IllegalStateException("The exact current preview is unavailable or stale");
         var plan=currentNative().orElseThrow().plan();
+        requireCurrentPlan(plan);
         confirmation=PreviewReviewState.fromEditPlan(selected().id().value(),plan).confirm();reviewedSelection=currentDiagnosticKey();diagnosticState="review-confirmed";present();
     }
     public boolean canApplyNative(){
@@ -1493,14 +1925,31 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
         if(!canApplyNative())throw new IllegalStateException("Refinement candidate requires review or is busy");
         if(currentNoChangeRoot().isPresent())throw new IllegalStateException("No-change acceptance does not create an edit command");
         var plan=currentNative().orElseThrow().plan();
+        requireCurrentPlan(plan);
         var detached=sourceContext.detachedCommandGeneration();var sourceGuard=new CommandGeneration(detached,commandContext);
-        var network=new LiveNetworkSnapshotValidator(root.receipt(),plan,sourceGuard);
+        var receipt = session.current().targetAuthority().map(RefinementOperationBinding.StageAuthority::receipt).orElse(root.receipt());
+        var network=new LiveNetworkSnapshotValidator(receipt,plan,sourceGuard);
         org.openstreetmap.josm.plugins.wayheatmaptracer.util.LockedApplyValidator validator=detached instanceof org.openstreetmap.josm.plugins.wayheatmaptracer.util.PreparedCommandSource
             ?new org.openstreetmap.josm.plugins.wayheatmaptracer.util.SourcePreparedApplyValidator(network,sourceGuard,reason->javax.swing.JOptionPane.showMessageDialog(org.openstreetmap.josm.gui.MainApplication.getMainFrame(),reason,"WayHeatmapTracer",javax.swing.JOptionPane.WARNING_MESSAGE)):network;
         var command=new ApplyAlignmentEditPlanCommand(review.dataSet(),plan,validator,"Apply heatmap refinement");
         if(!session.terminalizeForApply())throw new IllegalStateException("The refinement session is no longer idle");
         return command;
     }
+    private void requireCurrentPlan(AlignmentEditPlan plan) {
+        var target = session.current().targetAuthority().orElse(null);
+        if (target == null) return;
+        if (plan.before() != target.edit().network()
+                || !plan.settingsHash().equals(target.edit().request().settingsHash())
+                || !plan.canonicalHash().equals(selected().immutableIdentity()))
+            throw new IllegalStateException("The selected Precise edit plan differs from its captured authority");
+        target.requireCurrent(review.dataSet(), () -> {
+            commandContext.run();
+            review.requireOriginalAttemptCurrent();
+            sourceContext.requireCurrent();
+            selected().payload().nativeSourceBindings().values().forEach(RetainedSmoothingSource::requireCurrent);
+        });
+    }
+
     private void cancelOperation(){if(activeEntry!=null)activeEntry.cancellationRequested=true;if(cancellation!=null)cancellation.cancel();if(active!=null)session.cancel(active);message="Refinement cancelled; waiting for its worker to settle.";present();}
     private void present() {
         if(closed||!ownsPublication())return;
@@ -1521,24 +1970,59 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
         }
         String quality=message;
         if(currentNoChangeRoot().isPresent()) {
-            var noChange=currentNoChangeRoot().orElseThrow();quality="No edit is needed; this result exactly matches the original captured occurrences.\n"+noChange.validation().findingCodes();
+            var noChange=currentNoChangeRoot().orElseThrow();quality=nodeChangeSummary(0, 0, 0)+"\nNo edit is needed; this result exactly matches the original captured occurrences.\n"+noChange.validation().findingCodes();
             if(!message.isEmpty())quality=message+"\n"+quality;
         } else if(nativeSelected()){
             var actual=currentNative().orElseThrow();
-            quality=actual.plan().validation().disposition()+"\n"+actual.quality().findings()+"\n"
+            quality=planQuality(actual.plan(), actual.quality())+"\n"
                 +actual.operation().map(RefinementOperationReceipt::description).orElse("Operation work unavailable")
                 +actual.retainedParentSections().stream().mapToObj(count->"; retained parent sections: "+count).findFirst().orElse("");
             if(!message.isEmpty())quality=message+"\n"+quality;
         }
         if(diagnosticsAvailability==RefinementAttemptDiagnostics.Availability.UNAVAILABLE_BUDGET)quality="Operation diagnostics unavailable: memory budget reached.\n"+quality;
         if(exportUnavailable!=ExportUnavailable.NONE)quality=exportUnavailableMessage()+".\n"+quality;
+        var offer = shapeRetry;
+        Optional<RefinementControls.PreciseRetry> precise = Optional.empty();
+        if (canRetryShape(offer)) {
+            quality = tr("This refinement needs additional shape points to follow the heatmap using the original edit limits.")
+                + "\n" + quality;
+            precise = Optional.of(new RefinementControls.PreciseRetry(offer.attempted().engine(), () -> retryShape(offer)));
+        }
         if(busy)quality="Refinement is running…";status.accept(quality);
         boolean capable=review instanceof ModernReviewRoot||((LegacyReviewOwner)review).managedReceipt()!=null||visibleCapable();
         var refine=new RefinementControls.Availability(!busy&&capable&&originalSourceCurrent(),"Original visible Color Mapping and factual source frame are required.");
         var strength=session!=null&&session.current().smoothingInput().map(s->s.preset().equals("Strong")).orElse(false)?RefinementControls.Strength.STRONG:RefinementControls.Strength.MEDIUM;
         var smooth=new RefinementControls.Availability(!busy&&capable&&originalSourceCurrent(),"Original selected evidence is required for smoothing.");
         controls.present(new RefinementControls.ViewState(stage,choices,selected,quality,strength,busy,yes,
-            new RefinementControls.Availability(!busy&&undo,"First preview stage"),new RefinementControls.Availability(!busy&&redo,"No later preview stage"),refine,refine,smooth));
+            new RefinementControls.Availability(!busy&&undo,"First preview stage"),new RefinementControls.Availability(!busy&&redo,"No later preview stage"),refine,refine,smooth,
+            effectiveMode(),precise));
+    }
+
+    static String planQuality(AlignmentEditPlan plan, FinalGeometryEvaluator.Result quality) {
+        String details = nodeChangeSummary(plan) + "\n" + plan.validation().disposition() + "\n" + quality.findings();
+        if (!plan.validation().findingCodes().contains(LegacyMoveChordAuthority.REVIEW_FINDING)) return details;
+        return tr("A straight segment between existing selected nodes leaves the original edit corridor. "
+            + "Its full length was checked against the captured surroundings.") + "\n" + details;
+    }
+
+    private static String nodeChangeSummary(AlignmentEditPlan plan) {
+        var before = plan.before().primitives();
+        var after = plan.after().primitives();
+        int moved = 0, added = 0, removed = 0;
+        for (var primitive : before.values()) {
+            if (!(primitive instanceof DetachedNode old) || old.deleted()) continue;
+            if (!(after.get(old.key()) instanceof DetachedNode next) || next.deleted()) removed++;
+            else if (!old.coordinate().equals(next.coordinate())) moved++;
+        }
+        for (var primitive : after.values()) {
+            if (primitive instanceof DetachedNode node && !node.deleted()
+                    && (!(before.get(node.key()) instanceof DetachedNode old) || old.deleted())) added++;
+        }
+        return nodeChangeSummary(moved, added, removed);
+    }
+
+    private static String nodeChangeSummary(int moved, int added, int removed) {
+        return tr("Nodes moved: {0}   Nodes added: {1}   Nodes removed: {2}", moved, added, removed);
     }
     /** Metadata-only capability; refreshing controls never copies or hashes pixels. */
     private boolean visibleCapable(){
@@ -1549,6 +2033,6 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
             &&metadata.paintedFrame().filter(LegacyVisibleSource.PaintedFrame::commonResolution).isPresent()
             &&review.originalResult().capturedHeatmap()!=null&&(intensity==null||intensity.usesColorMapping())&&!review.originalConfig().heatmap().aggregateAllColorSchemes();
     }
-    private void releaseClosed(){clearActionDiagnostics();forwardNativeBranch=null;nativeDiagnosticContextMemory=null;bootstrapDiagnostic=null;if(bootstrapDiagnosticMemory!=null)bootstrapDiagnosticMemory.close();bootstrapDiagnosticMemory=null;latestDiagnostics=null;latestSmoothingReceipt=Optional.empty();latestSmoothingProtocol=Optional.empty();diagnosticsSlot=null;diagnosticsAvailability=RefinementAttemptDiagnostics.Availability.NONE;rootCompositionOwners.values().forEach(AttemptMemoryLedger.Owner::close);rootCompositionOwners.clear();diagnosticMemory.closeWorkflow();legacyDiagnosticContext=null;legacyContextSupplier=null;nativeDiagnosticContext=null;nativeContextSupplier=null;nativeContextFallback=null;nativeOriginalWorkSupplier=null;originalNativeContextChoice=null;ratingSupplier=null;pendingLegacyReview=null;pendingLegacyReviewMemory=null;retainedStages.clear();seed=null;root=null;preparedRoot=null;sourceContext=null;preparingSourceCurrent=()->{};session=null;confirmation=null;}
-    @Override public void close(){if(closed)return;if(isCurrent()&&!diagnosticSealed){if(!diagnosticState.equals("apply-failed"))diagnosticsChanged("cancelled");freezeDiagnostics(true,false);}closed=true;if(lifecycle!=null)lifecycle.close();workGate.release(this);if(cancellation!=null)cancellation.cancel();if(session!=null)session.close();if(forwardNativeBranch!=null)forwardNativeBranch.session().close();if(!busy)releaseClosed();}
+    private void releaseClosed(){closeInitialPreciseCapture();initialVisibleWork=null;initialVisibleBudget=null;clearActionDiagnostics();forwardNativeBranch=null;nativeDiagnosticContextMemory=null;bootstrapDiagnostic=null;if(bootstrapDiagnosticMemory!=null)bootstrapDiagnosticMemory.close();bootstrapDiagnosticMemory=null;latestDiagnostics=null;latestSmoothingReceipt=Optional.empty();latestSmoothingProtocol=Optional.empty();diagnosticsSlot=null;diagnosticsAvailability=RefinementAttemptDiagnostics.Availability.NONE;rootCompositionOwners.values().forEach(AttemptMemoryLedger.Owner::close);rootCompositionOwners.clear();diagnosticMemory.closeWorkflow();legacyDiagnosticContext=null;legacyContextSupplier=null;nativeDiagnosticContext=null;nativeContextSupplier=null;nativeContextFallback=null;nativeOriginalWorkSupplier=null;originalNativeContextChoice=null;ratingSupplier=null;pendingLegacyReview=null;pendingLegacyReviewMemory=null;retainedStages.clear();seed=null;root=null;preparedRoot=null;sourceContext=null;preparingSourceCurrent=()->{};session=null;confirmation=null;}
+    @Override public void close(){if(closed)return;invalidateLimitOffer();if(isCurrent()&&!diagnosticSealed){if(!diagnosticState.equals("apply-failed"))diagnosticsChanged("cancelled");freezeDiagnostics(true,false);}closed=true;if(lifecycle!=null)lifecycle.close();workGate.release(this);if(cancellation!=null)cancellation.cancel();if(session!=null)session.close();if(forwardNativeBranch!=null)forwardNativeBranch.session().close();if(!busy)releaseClosed();}
 }

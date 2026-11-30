@@ -89,7 +89,9 @@ public final class CorridorExecutionReceipt {
                 case ATTEMPT_BYTES_CAP -> {
                     long limit = facts.get(Metric.LIMIT_ATTEMPT_BYTES);
                     long current = facts.get(Metric.CURRENT_ATTEMPT_BYTES);
-                    yield limit > 0 && limit <= AttemptMemoryLedger.MAX_BYTES && current <= limit
+                    yield limit > 0 && limit <= AttemptMemoryLedger.MAX_RETRY_BYTES
+                        && current <= AttemptMemoryLedger.MAX_RETRY_BYTES
+                        && (limit <= AttemptMemoryLedger.MAX_BYTES || current <= limit)
                         && requested <= component && requested > limit - current;
                 }
                 default -> false;

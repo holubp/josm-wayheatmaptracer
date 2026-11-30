@@ -5,6 +5,12 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.service.ClosedWayGeometry
 
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.PostprocessingValidationWork;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.ParentBackedComposer;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.ParentTraceReference;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementEditOverride;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementModels.OperationTicket;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementModels.StageId;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementModels.CandidateId;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementSession.ChordPublication;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.SmoothingModels;
 
 import java.util.ArrayDeque;
@@ -39,11 +45,14 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.model.GeometryCleanupConf
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.GeometryCleanupMode;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.IntensitySamplingMode;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.JunctionPolicy;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.model.LegacyMoveChordAuthority;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.model.LocalMetricFrame;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.MetricPoint;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.NetworkSnapshot;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.ObservationOwnership;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.OccurrenceRange;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.PrimitiveKey;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.model.RecoveryPermissions;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.SnapshotRole;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.TraceRequest;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.TraceHypothesis;
@@ -68,6 +77,64 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.service.topology.Topology
  * to the pure topology planner. It has no live JOSM dependency and performs no mutation.</p>
  */
 public final class ModernSingleWayEditPlanAdapter {
+    /** Live-only permission minted after exact graph, displacement, and topology validation. */
+    public static final class MoveChordPermit {
+        private record Identity(PrimitiveKey way, OccurrenceRange range, LocalMetricFrame frame,
+                RecoveryPermissions permissions, String settings, String evidence, String parameters,
+                String route, ValidationReport validation, LegacyMoveChordAuthority.Facts facts) { }
+        private record Publication(StageId stage, CandidateId choice) { }
+
+        private final NetworkSnapshot before;
+        private final NetworkSnapshot after;
+        private final OperationTicket attempt;
+        private final Identity identity;
+        private final java.util.concurrent.atomic.AtomicReference<Publication> publication =
+                new java.util.concurrent.atomic.AtomicReference<>();
+
+        private MoveChordPermit(NetworkSnapshot before, NetworkSnapshot after, OperationTicket ticket,
+                Identity identity) {
+            this.before = before;
+            this.after = after;
+            this.attempt = ticket;
+            this.identity = identity;
+        }
+
+        /** Requires the exact producer-owned graph and complete plan identity. */
+        public void requirePlan(NetworkSnapshot original, NetworkSnapshot proposed, PrimitiveKey way,
+                OccurrenceRange range, LocalMetricFrame frame, RecoveryPermissions permissions, String settings,
+                String evidence, String parameters, String route, ValidationReport validation,
+                LegacyMoveChordAuthority.Facts facts) {
+            if (before != original || after != proposed || !identity.equals(
+                    new Identity(way, range, frame, permissions, settings, evidence, parameters, route, validation, facts))) {
+                throw new IllegalArgumentException("Move chord permission belongs to another exact plan");
+            }
+        }
+
+        /** Binds this producer permission to its one published session-stage choice. */
+        public void bindPublication(ChordPublication proof) {
+            if (proof.permit() != this || !attempt.equals(proof.ticket())
+                    || !publication.compareAndSet(null, new Publication(proof.stage(), proof.choice()))) {
+                throw new IllegalArgumentException("Move chord permission belongs to another operation or stage");
+            }
+        }
+
+        /** A live session may register this exact producer attempt once. */
+        public boolean canPublish(OperationTicket ticket) {
+            return attempt.equals(ticket) && publication.get() == null;
+        }
+
+        /** A live plan becomes command-eligible only after its session accepts publication. */
+        public boolean hasPublication() { return publication.get() != null; }
+
+        /** Returns whether the candidate occupies the original producer's published stage slot. */
+        public boolean isPublishedFor(StageId stage, CandidateId choice) {
+            return new Publication(stage, choice).equals(publication.get());
+        }
+
+        /** The bounded attempt descriptor is retained with this live permission. */
+        public OperationTicket operationTicket() { return attempt; }
+    }
+
     /** Typed product reason describing whether the exact final preview can reach Apply. */
     public enum ApplyAvailability {
         PLAN_AVAILABLE,
@@ -615,9 +682,9 @@ public final class ModernSingleWayEditPlanAdapter {
             EvidenceSnapshot evidence,int routeIndex) {
         var parent=computation.reference();var request=computation.request();var actual=computation.finalized().orElseThrow(()->new IllegalArgumentException("No assessed refined output"));
         var execution=computation.execution().orElseThrow(()->new IllegalArgumentException("No actual native execution"));
-        execution.requireBinding(parent,request,evidence,parent.root().network());
+        execution.requireBinding(parent,request,evidence,parent.editAuthority().network());
         if(!actual.inference().equals(execution.nativeRun().result()))throw new IllegalArgumentException("Finalized output differs from sealed native execution");
-        parent.requireBinding(request,evidence,parent.root().network(),CancellationProbe.NONE);
+        parent.requireBinding(request,evidence,parent.editAuthority().network(),CancellationProbe.NONE);
         if(routeIndex<0||routeIndex>=actual.routes().size()||actual.inference().engine()!=request.engine())
             throw new IllegalArgumentException("Refined route selection differs from actual native result");
         var route=actual.routes().get(routeIndex);
@@ -628,7 +695,7 @@ public final class ModernSingleWayEditPlanAdapter {
         }
         requireConsistentFinalQuality(route);
         var options=new ModernTracePipeline.Options(execution.fieldName(),GeometryCleanupConfig.disabled(),"native",0);
-        var before=parent.root().network();
+        var before=parent.editAuthority().network();
         var selected=requireSupportedBoundary(request,before,options.cleanup(),false,parent);
         return draftPrepared(request,evidence,before,options,actual,request.permissions().ordinaryRadiusMeters(),route,selected,null).toPlan();
     }
@@ -761,7 +828,12 @@ public final class ModernSingleWayEditPlanAdapter {
             org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.ParentTraceReference parent,
             org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.ParentBackedComposer.Assessed assessed,
             EvidenceSnapshot evidence) {
-        return adaptRefinementInternal(parent,assessed,evidence,false,Optional.empty(),Optional.empty(),null);
+        return adaptRefinement(parent,assessed,evidence,null,Optional.empty());
+    }
+    public AlignmentEditPlan adaptRefinement(ParentTraceReference parent,ParentBackedComposer.Assessed assessed,
+            EvidenceSnapshot evidence,OperationTicket ticket,Optional<RefinementEditOverride> editOverride) {
+        editOverride.ifPresent(grant -> grant.requireMatches(ticket,parent));
+        return adaptRefinementInternal(parent,assessed,evidence,false,Optional.empty(),Optional.empty(),null,ticket,editOverride);
     }
     /** Same immutable plan contract for an already assessed whole-output postprocessing result. */
     public AlignmentEditPlan adaptPostprocessed(
@@ -776,28 +848,44 @@ public final class ModernSingleWayEditPlanAdapter {
             org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.ParentBackedComposer.Assessed assessed,
             EvidenceSnapshot evidence,org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.GeometryWorkContext work,
             Optional<ValidationReport> inheritedValidation) {
+        return adaptPostprocessed(parent,assessed,evidence,work,inheritedValidation,null,Optional.empty());
+    }
+    public AlignmentEditPlan adaptPostprocessed(ParentTraceReference parent,ParentBackedComposer.Assessed assessed,
+            EvidenceSnapshot evidence,org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.GeometryWorkContext work,
+            Optional<ValidationReport> inheritedValidation,OperationTicket ticket,Optional<RefinementEditOverride> editOverride) {
         java.util.Objects.requireNonNull(inheritedValidation);
-        try(var scope=PostprocessingValidationWork.open(work)) {return adaptRefinementInternal(parent,assessed,evidence,true,inheritedValidation,Optional.empty(),null);}
+        editOverride.ifPresent(grant -> grant.requireMatches(ticket,parent));
+        try(var scope=PostprocessingValidationWork.open(work)) {
+            return adaptRefinementInternal(parent,assessed,evidence,true,inheritedValidation,Optional.empty(),null,ticket,editOverride);
+        }
     }
     /** Reuses only an opaque producer proof from the exact admitted smoothing source. */
     public AlignmentEditPlan adaptPostprocessed(
             org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.SmoothingModels.Parent parent,
             org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.ParentBackedComposer.Assessed assessed,
             org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.GeometryWorkContext work,Optional<ValidationReport> inheritedValidation) {
+        return adaptPostprocessed(parent,assessed,work,inheritedValidation,Optional.empty());
+    }
+    public AlignmentEditPlan adaptPostprocessed(SmoothingModels.Parent parent,ParentBackedComposer.Assessed assessed,
+            org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.GeometryWorkContext work,
+            Optional<ValidationReport> inheritedValidation,Optional<RefinementEditOverride> editOverride) {
         java.util.Objects.requireNonNull(inheritedValidation);
+        editOverride.ifPresent(grant -> grant.requireMatches(parent.ticket(),parent.reference()));
         try(var scope=PostprocessingValidationWork.open(work)) {
             var evidenceHash=parent.originalEvidenceHashProof().map(proof->proof.requireMatches(parent.reference().root(),parent.evidence(),parent.nativeFacts().source(),work));
-            return adaptRefinementInternal(parent.reference(),assessed,parent.evidence(),true,inheritedValidation,evidenceHash,parent);
+            return adaptRefinementInternal(parent.reference(),assessed,parent.evidence(),true,inheritedValidation,evidenceHash,parent,parent.ticket(),editOverride);
         }
     }
     private AlignmentEditPlan adaptRefinementInternal(
             org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.ParentTraceReference parent,
             org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.ParentBackedComposer.Assessed assessed,
             EvidenceSnapshot evidence,boolean postprocessing,Optional<ValidationReport> inheritedValidation,
-            Optional<String> provedEvidenceHash,SmoothingModels.Parent smoothingParent) {
+            Optional<String> provedEvidenceHash,SmoothingModels.Parent smoothingParent,OperationTicket ticket,
+            Optional<RefinementEditOverride> editOverride) {
         org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.ParentBackedComposer.requireFrozenGeometryPreserved(parent,assessed.candidate());
-        var root=parent.root();var request=root.request();var before=root.network();
-        root.requireAcquisitionEvidence(evidence);
+        var root=parent.editAuthority();var request=root.request();var before=root.network();
+        if (parent.operationBinding().isPresent()) RefinementEditOverride.requireOperation(ticket,parent);
+        parent.root().requireAcquisitionEvidence(evidence);
         boolean strictWithoutSelectedSlots=postprocessing&&smoothingParent==null;
         if(assessed.quality().disposition()==FinalGeometryEvaluator.Disposition.HARD_BLOCKED
                 ||assessed.topologyFindings().stream().anyMatch(finding->strictWithoutSelectedSlots||blocksTopology(finding))
@@ -822,6 +910,8 @@ public final class ModernSingleWayEditPlanAdapter {
             }
         }
         afterValues.put(selected.key(),new DetachedWay(selected.key(),replacement,selected.tags(),false,selected.modified()||!selected.nodeKeys().equals(replacement)));
+        boolean editOverrideUsed = verifyRefinementDisplacement(before,afterValues,(DetachedWay) afterValues.get(selected.key()),
+                selected,request.selectedRange(),ids,evidence,request.permissions().ordinaryRadiusMeters(),editOverride);
         var topology=assessFinalTopology(before,afterValues,selected.key(),request.selectedRange(),evidence,request.permissions().ordinaryRadiusMeters(),Map.of(),Map.of());
         if(smoothingParent!=null)topology=validateSmoothingContacts(smoothingParent,composed,afterValues,topology);
         if(topology.findingCodes().stream().anyMatch(finding->strictWithoutSelectedSlots||blocksTopology(finding)))
@@ -833,11 +923,66 @@ public final class ModernSingleWayEditPlanAdapter {
                 ||!topology.findingCodes().isEmpty()
                 ||inheritedValidation.filter(v->v.disposition()==ValidationReport.Disposition.REVIEW_REQUIRED).isPresent()
             ?ValidationReport.Disposition.REVIEW_REQUIRED:ValidationReport.Disposition.APPLICABLE;
+        if(editOverrideUsed) {
+            disposition=ValidationReport.Disposition.REVIEW_REQUIRED;
+            if(!findings.contains(RefinementEditOverride.REVIEW_FINDING))findings.add(RefinementEditOverride.REVIEW_FINDING);
+        }
         if(request.permissions().junctionPolicy()!=JunctionPolicy.FIXED){disposition=ValidationReport.Disposition.REVIEW_REQUIRED;findings.add("network-review-required");}
         var after=new NetworkSnapshot(before.snapshotId()+":refinement:"+composed.id(),SnapshotRole.PROPOSED_AFTER,before.datasetIdentity(),before.sourceGeneration(),
             before.closure(),afterValues,proposedWatches(before,afterValues),null);
-        return new AlignmentEditPlan(selected.key(),request.selectedRange(),before,after,root.evidence().coordinateFrame(),request.permissions(),request.settingsHash(),provedEvidenceHash.orElseGet(()->postprocessingEvidenceHash(evidence)),
-            request.parameterHash(),composed.id(),finalPreviewWays(before,afterValues),new ValidationReport(disposition,findings));
+        var frame = root.evidence().coordinateFrame();
+        var evidenceHash = provedEvidenceHash.orElseGet(() -> postprocessingEvidenceHash(evidence));
+        var validation = new ValidationReport(disposition, findings);
+        var chordFacts = request.geometryMode() == AlignmentMode.MOVE_EXISTING_NODES
+                ? LegacyMoveChordAuthority.derive(before, after, selected, request.selectedRange(), frame, request.permissions())
+                : null;
+        MoveChordPermit chordPermit = null;
+        if (chordFacts != null) {
+            RefinementEditOverride.requireOperation(ticket, parent);
+            if (!chordFacts.overRadiusOccurrences().isEmpty() && editOverride.isEmpty())
+                throw new IllegalArgumentException("Move chord requires this operation's edit-limit grant");
+            chordPermit = new MoveChordPermit(before, after, ticket,
+                    new MoveChordPermit.Identity(selected.key(), request.selectedRange(), frame, request.permissions(),
+                            request.settingsHash(), evidenceHash, request.parameterHash(), composed.id(), validation, chordFacts));
+        }
+        return new AlignmentEditPlan(selected.key(),request.selectedRange(),before,after,frame,request.permissions(),request.settingsHash(),evidenceHash,
+            request.parameterHash(),composed.id(),finalPreviewWays(before,afterValues),validation,null,Map.of(),null,chordFacts,chordPermit);
+    }
+
+    /** Checks materialized identities and coordinates independently of the composition assessment. */
+    private static boolean verifyRefinementDisplacement(NetworkSnapshot before,Map<PrimitiveKey,DetachedPrimitive> after,
+            DetachedWay proposed,DetachedWay selected,OccurrenceRange range,List<FinalRoutePointId> pointIds,EvidenceSnapshot evidence,
+            double radius,Optional<RefinementEditOverride> editOverride) {
+        var frame = evidence.coordinateFrame();
+        List<MetricPoint> originalPolyline = null;
+        for (int index = 0; index < pointIds.size(); index++) {
+            PostprocessingValidationWork.visit();
+            if (!(pointIds.get(index) instanceof ExistingWayNodeOccurrence occurrence)) continue;
+            var key = proposed.nodeKeys().get(range.firstIndex() + index);
+            if (!key.equals(occurrence.nodeKey()) || !(before.primitives().get(key) instanceof DetachedNode original)
+                    || !(after.get(key) instanceof DetachedNode target)) {
+                throw new IllegalArgumentException("Refinement materialization changed an existing occurrence's identity");
+            }
+            if (original.coordinate().equals(target.coordinate())) continue;
+            var targetPoint = frame.toMetric(target.coordinate());
+            double displacement = frame.toMetric(original.coordinate()).distanceTo(targetPoint);
+            if (!RefinementEditOverride.exceedsOrdinaryRadius(displacement,radius)) continue;
+            if (editOverride.filter(grant -> grant.permitsBeyondOrdinaryRadius(occurrence,displacement)).isEmpty()) {
+                throw new IllegalArgumentException("Refinement materialization exceeds node displacement authority");
+            }
+            if (originalPolyline == null) {
+                originalPolyline = new ArrayList<>(range.size());
+                for (int sourceIndex = range.firstIndex(); sourceIndex <= range.lastIndex(); sourceIndex++) {
+                    PostprocessingValidationWork.visit();
+                    var node = (DetachedNode) before.primitives().get(selected.nodeKeys().get(sourceIndex));
+                    originalPolyline.add(frame.toMetric(node.coordinate()));
+                }
+            }
+            if (RefinementEditOverride.exceedsOrdinaryRadius(ParentBackedComposer.distanceToPolyline(targetPoint,originalPolyline),radius)) {
+                throw new IllegalArgumentException("Refinement materialization exceeds the original polyline radius");
+            }
+        }
+        return originalPolyline != null;
     }
 
     /** Builds one exact plan from ordered, candidate-owned interval geometry. */
@@ -1370,7 +1515,7 @@ public final class ModernSingleWayEditPlanAdapter {
             throw new IllegalArgumentException("Selected way occurrence identity is incomplete or repeated");
         }
         if(parent!=null) {
-            if(before!=parent.root().network())throw new IllegalArgumentException("Refined edit authority is not the captured root");
+            if(before!=parent.editAuthority().network())throw new IllegalArgumentException("Refined edit authority is not the captured root");
             for(var key:closure.removableExistingNodeKeys()) {
                 if(!(before.primitives().get(key) instanceof DetachedNode node)||node.deleted()||!node.tags().isEmpty()
                         ||!before.incomingReferrerWatches().getOrDefault(key,Set.of()).equals(Set.of(request.selectedWayKey())))

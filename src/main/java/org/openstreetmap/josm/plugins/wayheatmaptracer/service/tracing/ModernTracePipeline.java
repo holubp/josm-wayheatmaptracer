@@ -8,6 +8,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.AlignmentMode;
@@ -20,6 +21,7 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.model.FinalRoutePointId.E
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.FinalRoutePointId.GeneratedCandidatePoint;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.GeometryCleanupConfig;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.GeometryCleanupMode;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.model.LegacyMoveChordAuthority;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.MetricPoint;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.NetworkSnapshot;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.PrimitiveKey;
@@ -31,10 +33,15 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.model.TraceRequest;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.TrackerMode;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.CandidateRankingPolicy;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.FinalGeometryEvaluator;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.GeometryWorkContext;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.PostprocessingValidationWork;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.ImageCostField;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.FinalControlBasis;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.ImageSupportedLocalCleanup;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.ImageSupportedRefitter;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.ParentBackedComposer;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.ParentTraceReference;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementEditOverride;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.image.DirectionalImageTraceEngine;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.probabilistic.EvidenceModelParameters;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.probabilistic.ProbabilisticTraceEngine;
@@ -384,15 +391,27 @@ public final class ModernTracePipeline {
         public NativeTrace {if(nativeCandidateId==null||nativeCandidateId.isBlank())throw new IllegalArgumentException("Native candidate identity required");points=List.copyOf(points);
             for(int i=0;i<points.size();i++)if(points.get(i).index()!=i)throw new IllegalArgumentException("Native rows must preserve their actual index order");}
     }
-    public record FinalProvenance(java.util.Optional<FinalControlBasis> nativeBasis,
+    /** Factual placement search measurements for the exact final Move preview. */
+    public record MoveFitFacts(long visits, long pairVisits, long sampleVisits, long searchWorkspaceBytes,
+            long elapsedNanos, int changedOccurrences, double maximumOrderedErrorMeters,
+            double maximumRepresentationErrorMeters) { }
+
+    public record FinalProvenance(Optional<FinalControlBasis> nativeBasis,
             List<FinalRoutePointId> pointIds, List<Double> referenceChainages,
-            FinalGeometryEvaluator.Result quality, java.util.Optional<CorridorExecutionReceipt> corridorReceipt,java.util.Optional<NativeTrace> nativeTrace) {
-        public FinalProvenance(java.util.Optional<FinalControlBasis> nativeBasis,List<FinalRoutePointId> pointIds,List<Double> referenceChainages,
-                FinalGeometryEvaluator.Result quality,java.util.Optional<CorridorExecutionReceipt> corridorReceipt){this(nativeBasis,pointIds,referenceChainages,quality,corridorReceipt,java.util.Optional.empty());}
+            FinalGeometryEvaluator.Result quality, Optional<CorridorExecutionReceipt> corridorReceipt,
+            Optional<NativeTrace> nativeTrace, Optional<MoveFitFacts> moveFit) {
+        public FinalProvenance(Optional<FinalControlBasis> nativeBasis,List<FinalRoutePointId> pointIds,List<Double> referenceChainages,
+                FinalGeometryEvaluator.Result quality,Optional<CorridorExecutionReceipt> corridorReceipt) {
+            this(nativeBasis,pointIds,referenceChainages,quality,corridorReceipt,Optional.empty());
+        }
+        public FinalProvenance(Optional<FinalControlBasis> nativeBasis,List<FinalRoutePointId> pointIds,List<Double> referenceChainages,
+                FinalGeometryEvaluator.Result quality,Optional<CorridorExecutionReceipt> corridorReceipt,Optional<NativeTrace> nativeTrace) {
+            this(nativeBasis,pointIds,referenceChainages,quality,corridorReceipt,nativeTrace,Optional.empty());
+        }
         public FinalProvenance {
             java.util.Objects.requireNonNull(nativeBasis);java.util.Objects.requireNonNull(quality);
             java.util.Objects.requireNonNull(corridorReceipt);
-            java.util.Objects.requireNonNull(nativeTrace);
+            java.util.Objects.requireNonNull(nativeTrace);java.util.Objects.requireNonNull(moveFit);
             pointIds=List.copyOf(pointIds);referenceChainages=List.copyOf(referenceChainages);
             if(pointIds.size()!=referenceChainages.size())throw new IllegalArgumentException("Final provenance slot count differs");
         }
@@ -471,7 +490,19 @@ public final class ModernTracePipeline {
             var quality=evaluate(raw.id(),points,ids,protectedPoints,image,evidence.resolution().effectivePitchMeters(),nativeRun.result(),cancellation);
             double loss=request.geometryMode()==AlignmentMode.MOVE_EXISTING_NODES?maximumDistanceToPolyline(raw.points(),points):0;
             boolean outside=false;
-            for(int i=1;i<points.size();i++)outside|=!network.closure().editRegion().containsSegment(points.get(i-1),points.get(i));
+            var range=request.selectedRange();
+            boolean moveOccurrences=request.geometryMode()==AlignmentMode.MOVE_EXISTING_NODES
+                    && LegacyMoveChordAuthority.hasCollisionCapture(network,request.permissions())
+                    && LegacyMoveChordAuthority.sameOccurrences(ids,way,range);
+            for(int i=1;i<points.size();i++) {
+                var left=points.get(i-1);
+                var right=points.get(i);
+                if(!network.closure().editRegion().containsSegment(left,right)
+                        && !(moveOccurrences&&LegacyMoveChordAuthority.covers(network,way,range,request.permissions(),
+                                evidence.coordinateFrame(),range.firstIndex()+i-1,left,right))) {
+                    outside=true;
+                }
+            }
             if(loss>evidence.resolution().effectivePitchMeters()+1e-9||outside) {
                 var findings=new ArrayList<>(quality.findings());
                 findings.add(new FinalGeometryEvaluator.Finding(outside?FinalGeometryEvaluator.FindingCode.PROTECTED_ASSIGNMENT_MISMATCH:
@@ -496,6 +527,116 @@ public final class ModernTracePipeline {
             mappings.put(raw.id(),List.copyOf(arcs));
         }
         return new RefinedFinalization(new Result(nativeRun.result(),rankRoutes(routes,request.engine(),options)),rows,mappings,provenance);
+    }
+
+    public record RefinedMovePlacement(Route route, FinalProvenance provenance) { }
+
+    /**
+     * Retries only the final placement of an A Move route blocked on representation. The caller
+     * supplies the completed topology/authority assessment and re-assesses the proposed shape
+     * through the same whole-route validation before publishing it.
+     */
+    public static Optional<RefinedMovePlacement> refitRefinedMove(ParentTraceReference parent,
+            TraceRequest request, EvidenceSnapshot evidence, TraceHypothesisSet inference,
+            Route initial, FinalProvenance provenance, FinalGeometryEvaluator.Result assessment,
+            Optional<RefinementEditOverride> editOverride, GeometryWorkContext work,
+            AttemptMemoryLedger.Owner memory, CancellationProbe cancellation) {
+        var shapeFinding = FinalGeometryEvaluator.FindingCode.PRECISE_SHAPE_REQUIRED;
+        if (request.engine() != TrackerMode.CORRIDOR_AWARE || request.geometryMode() != AlignmentMode.MOVE_EXISTING_NODES
+                || !initial.quality().has(shapeFinding) || !assessment.has(shapeFinding)
+                || assessment.findings().stream().anyMatch(f -> f.severity() == FinalGeometryEvaluator.Severity.HARD_BLOCK
+                        && f.code() != shapeFinding)) return Optional.empty();
+        var network = parent.editAuthority().network();
+        var way = (DetachedWay) network.primitives().get(request.selectedWayKey());
+        var range = request.selectedRange();
+        if (!range.equals(parent.originalRange()) || !initial.pointIds().equals(provenance.pointIds())
+                || provenance.nativeTrace().isEmpty()) return Optional.empty();
+        var nativeTrace = provenance.nativeTrace().orElseThrow();
+        var raw = initial.rawHypothesis();
+        if (!nativeTrace.nativeCandidateId().equals(raw.id()) || nativeTrace.points().size() != raw.points().size())
+            throw new IllegalArgumentException("Move fitting requires the actual selected native route");
+        var closure = network.closure();
+        var region = closure.editRegion();
+        double pitch = evidence.resolution().effectivePitchMeters();
+        double radius = request.permissions().ordinaryRadiusMeters();
+        var frame = evidence.coordinateFrame();
+        try (var workspace = work.reserveOn(memory, "move-fit-authority-rows", 4096L + 256L * range.size());
+                var scope = PostprocessingValidationWork.openGrowingScratch(work)) {
+            if (!LegacyMoveChordAuthority.sameOccurrences(initial.pointIds(), way, range)) return Optional.empty();
+            var occurrences = new ArrayList<MoveNodeCurveFitter.Occurrence>(range.size());
+            var original = new ArrayList<MetricPoint>(range.size());
+            var radii = new double[range.size()];
+            var protectedPoints = new LinkedHashMap<Integer,MetricPoint>();
+            var targets = initial.hypothesis().points();
+            var frozen = parent.editAuthority().frozenGeometryProof().orElseThrow().ranges();
+            for (int i = 0; i < range.size(); i++) {
+                work.visit(GeometryWorkContext.Kind.MOVE_FIT, 1);
+                var id = (ExistingWayNodeOccurrence) initial.pointIds().get(i);
+                int occurrence = id.originalOccurrenceIndex();
+                var key = id.nodeKey();
+                var node = (DetachedNode) network.primitives().get(key);
+                boolean fixed = parent.frozenAnchors().containsKey(occurrence)
+                        || closure.protectedExistingNodeKeys().contains(key)
+                        || !closure.movableExistingNodeKeys().contains(key)
+                        || frozen.stream().peek(ignored -> PostprocessingValidationWork.visit())
+                                .anyMatch(part -> part.firstIndex() <= occurrence && occurrence <= part.lastIndex());
+                if (fixed) protectedPoints.put(i, targets.get(i));
+                original.add(frame.toMetric(node.coordinate()));
+                radii[i] = !fixed && editOverride.filter(grant -> grant.permitsBeyondOrdinaryRadius(id,
+                        radius * RefinementEditOverride.MAXIMUM_RADIUS_MULTIPLIER)).isPresent()
+                        ? radius * RefinementEditOverride.MAXIMUM_RADIUS_MULTIPLIER : radius;
+                occurrences.add(new MoveNodeCurveFitter.Occurrence(id, provenance.referenceChainages().get(i), targets.get(i), fixed));
+            }
+            try (var result = new MoveNodeCurveFitter().fit(nativeTrace.points(), occurrences, pitch, (slot, point) -> {
+                int slotIndex = slot.id().originalOccurrenceIndex() - range.firstIndex();
+                var captured = original.get(slotIndex);
+                double displacement = captured.distanceTo(point);
+                if (RefinementEditOverride.exceedsOrdinaryRadius(displacement, radii[slotIndex])
+                        || RefinementEditOverride.exceedsOrdinaryRadius(displacement, radius)
+                                && RefinementEditOverride.exceedsOrdinaryRadius(
+                                        ParentBackedComposer.distanceToPolyline(point, original), radius)) return false;
+                try {
+                    frame.toGeographic(point);
+                } catch (IllegalArgumentException outsideFrame) {
+                    return false;
+                }
+                return region.containsSegmentWithBoundedEvents(captured, point, cancellation,
+                        PostprocessingValidationWork::charge, memory, PostprocessingValidationWork.membershipIndex(region));
+            }, work, memory, cancellation)) {
+                if (result.fit().isEmpty()) return Optional.empty();
+                var fit = result.fit().orElseThrow();
+                var assignments = new LinkedHashMap<FinalRoutePointId,MetricPoint>();
+                var ownership = new LinkedHashMap<>(initial.sourceOwnership());
+                var points = new ArrayList<MetricPoint>(range.size());
+                for (var id : initial.pointIds()) {
+                    work.visit(GeometryWorkContext.Kind.MOVE_FIT, 1);
+                    var point = fit.assignments().get(id);
+                    points.add(point);
+                    assignments.put(id, point);
+                    if (!point.equals(initial.assignments().get(id))) {
+                        // Changed positions must not inherit observation from their old native row.
+                        ownership.put(id, ObservationOwnership.INFERRED_GAP);
+                    }
+                }
+                double loss = maximumDistanceToPolyline(raw.points(), points, cancellation);
+                if (loss > pitch + 1e-9) return Optional.empty();
+                var image = ImageCostField.fromEvidence(evidence, "native");
+                var quality = evaluate(raw.id(), points, initial.pointIds(), protectedPoints, image, pitch, inference, cancellation);
+                if (quality.disposition() == FinalGeometryEvaluator.Disposition.HARD_BLOCKED) return Optional.empty();
+                var finalHypothesis = new TraceHypothesis(raw.id(), raw.branchSignature(),
+                        points, freshSupport(points, protectedPoints.keySet(), image), raw.objective(),
+                        raw.posteriorProbability(), initial.hypothesis().diagnostics());
+                var route = new Route(raw, finalHypothesis, initial.pointIds(), assignments, ownership,
+                        quality, initial.cleanupStatus(), !points.equals(raw.points()), initial.lineage());
+                var stats = result.statistics();
+                var facts = new MoveFitFacts(stats.visits(), stats.pairVisits(), stats.sampleVisits(),
+                        stats.workspaceBytes(), stats.elapsedNanos(), fit.changedOccurrences(),
+                        fit.maximumOrderedErrorMeters(), loss);
+                return Optional.of(new RefinedMovePlacement(route, new FinalProvenance(provenance.nativeBasis(),
+                        provenance.pointIds(), provenance.referenceChainages(), quality, provenance.corridorReceipt(),
+                        provenance.nativeTrace(), Optional.of(facts))));
+            }
+        }
     }
 
     /** Native row correspondence is factual: prepared A schedules are never replaced by output arc length. */
@@ -1015,13 +1156,20 @@ public final class ModernTracePipeline {
 
     private static double maximumDistanceToPolyline(List<MetricPoint> points,
             List<MetricPoint> polyline) {
+        return maximumDistanceToPolyline(points, polyline, CancellationProbe.NONE);
+    }
+
+    private static double maximumDistanceToPolyline(List<MetricPoint> points,
+            List<MetricPoint> polyline, CancellationProbe cancellation) {
         if (polyline.size() < 2) {
             return Double.POSITIVE_INFINITY;
         }
         double maximum = 0.0;
         for (MetricPoint point : points) {
+            cancellation.checkpoint();
             double nearest = Double.POSITIVE_INFINITY;
             for (int index = 1; index < polyline.size(); index++) {
+                PostprocessingValidationWork.visit();
                 nearest = Math.min(nearest, pointSegmentDistance(point,
                         polyline.get(index - 1), polyline.get(index)));
             }

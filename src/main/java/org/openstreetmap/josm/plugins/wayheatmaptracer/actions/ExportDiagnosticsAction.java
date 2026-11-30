@@ -9,9 +9,11 @@ import java.awt.event.KeyEvent;
 import java.io.File;
 
 import javax.swing.JButton;
+import javax.swing.JComponent;
 import javax.swing.JLabel;
 import javax.swing.JOptionPane;
 import javax.swing.JPanel;
+import javax.swing.JRootPane;
 import javax.swing.JTextField;
 
 import org.openstreetmap.josm.actions.JosmAction;
@@ -25,6 +27,8 @@ import org.openstreetmap.josm.tools.Shortcut;
  * Exports the most recent redacted slide debug bundle and offers one-click path copying.
  */
 public class ExportDiagnosticsAction extends JosmAction {
+    private static final String SHORTCUT_ID = "wayheatmaptracer:export-diagnostics";
+
     /**
      * Creates the debug-bundle export action and registers its keyboard shortcut.
      */
@@ -34,13 +38,26 @@ public class ExportDiagnosticsAction extends JosmAction {
             null,
             tr("Export the latest WayHeatmapTracer alignment attempt diagnostics"),
             Shortcut.registerShortcut(
-                "wayheatmaptracer:export-diagnostics",
+                SHORTCUT_ID,
                 tr("WayHeatmapTracer: Export Diagnostics"),
                 KeyEvent.VK_D,
                 Shortcut.ALT_CTRL_SHIFT
             ),
             false
         );
+    }
+
+    /** Makes the already registered JOSM export action available in a focused preview window. */
+    public static void bindToPreview(JRootPane root) {
+        for (Shortcut shortcut : Shortcut.listAll()) {
+            if (!SHORTCUT_ID.equals(shortcut.getShortText())) continue;
+            var stroke = shortcut.getKeyStroke();
+            if (stroke != null && MainApplication.getRegisteredActionShortcut(shortcut) instanceof ExportDiagnosticsAction action) {
+                root.getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW).put(stroke, SHORTCUT_ID);
+                root.getActionMap().put(SHORTCUT_ID, action);
+            }
+            return;
+        }
     }
 
     @Override

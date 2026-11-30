@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalDouble;
+import java.util.OptionalLong;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -39,6 +40,8 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.Cancellat
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.ModernSingleWayEditPlanAdapter;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.ModernTracePipeline;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.ImageSupportedLocalCleanup;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.LegacyRefinementWorkflow;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementAttemptDiagnostics;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.FinalGeometryEvaluator;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.ui.PreviewReviewState;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.snapshot.ManualJunctionEligibility;
@@ -90,6 +93,28 @@ import org.openstreetmap.josm.spi.preferences.IBaseDirectories;
 import org.openstreetmap.josm.spi.preferences.MemoryPreferences;
 /** Verifies action-level candidate selection before the modeless preview opens. */
 class AlignWayActionTest {
+    @Test
+    void refinementProgressDistinguishesObservedShiftFromTheEditRadius() {
+        var phase = RefinementAttemptDiagnostics.Phase.MATERIALIZATION;
+        var snapshot = new LegacyRefinementWorkflow.LiveProgress(phase, OptionalLong.of(4096), OptionalLong.of(8000),
+            2L << 20, 3L << 20, 256L << 20, OptionalLong.of(123),
+            OptionalDouble.of(7), OptionalDouble.of(8.5), true, false);
+        String displayed = AlignWayAction.formatRefinementProgress(snapshot, 3_500_000_000L);
+        assertTrue(displayed.startsWith("Checking the proposed edit"));
+        assertTrue(displayed.contains("Elapsed: 3 s"));
+        assertTrue(displayed.contains("3 MiB session peak"));
+        assertTrue(displayed.contains("Native transitions charged: 123"));
+        assertTrue(displayed.contains("Original edit radius:"));
+        assertTrue(displayed.contains("Largest trial node shift from the original:"));
+        assertTrue(displayed.contains("A trial moved a node beyond the original edit radius."));
+
+        var cancelling = new LegacyRefinementWorkflow.LiveProgress(phase, OptionalLong.empty(), OptionalLong.empty(),
+            0, 0, 256L << 20, OptionalLong.empty(), OptionalDouble.of(7), OptionalDouble.empty(), false, true);
+        String cancellingText = AlignWayAction.formatRefinementProgress(cancelling, 0);
+        assertTrue(cancellingText.startsWith("Cancelling."));
+        assertFalse(cancellingText.contains("Largest trial node shift"));
+        assertFalse(cancellingText.contains("Native transitions"));
+    }
     @Test
     void observingTheOrdinaryActionDoesNotSelectFrozenB() {
         String receiptKey = "wayheatmaptracer.benchmark.receipt";

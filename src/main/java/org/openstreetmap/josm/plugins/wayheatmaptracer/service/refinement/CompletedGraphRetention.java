@@ -44,23 +44,28 @@ final class CompletedGraphRetention {
     }
     private final RefinementRootAuthority root;
     private final AttemptMemoryLedger.Owner operation;
+    private final Optional<RefinementOperationBinding.StageAuthority> target;
     private record RetainedGroup(long bytes,Set<Object> members) { }
     private final IdentityHashMap<RefinementEngineAdapter.Run,RetainedGroup> settled=new IdentityHashMap<>();
     private Status status=Status.NOT_ATTEMPTED;
     private boolean headerInCapacity;
-    private CompletedGraphRetention(RefinementRootAuthority root,AttemptMemoryLedger.Owner operation){this.root=root;this.operation=operation;}
+    private CompletedGraphRetention(RefinementRootAuthority root,AttemptMemoryLedger.Owner operation,
+            Optional<RefinementOperationBinding.StageAuthority> target) {
+        this.root=root;this.operation=operation;this.target=target;
+    }
     static CompletedGraphRetention open(RefinementRootAuthority root,AttemptMemoryLedger.Owner operation) {
         try(var header=operation.reserve(4096)) {
-            var value=new CompletedGraphRetention(Objects.requireNonNull(root),operation);header.adopt(value);return value;
+            var value=new CompletedGraphRetention(Objects.requireNonNull(root),operation,Optional.empty());header.adopt(value);return value;
         }
     }
     Status status(){return status;}
     void unavailable(){status=Status.UNAVAILABLE;}
-    static CompletedGraphRetention forPipeline(RefinementRootAuthority root,AttemptMemoryLedger.Owner operation,
+    static CompletedGraphRetention forPipeline(ParentTraceReference parent,AttemptMemoryLedger.Owner operation,
             AttemptMemoryLedger.Owner capacity,AttemptMemoryLedger.Reservation reservation) {
         if(!reservation.isActiveFor(capacity)||reservation.bytes()<1_048_576L||!capacity.sharesLedgerWith(operation))
             throw new IllegalArgumentException("Pipeline metadata requires its live full assembled capacity");
-        var value=new CompletedGraphRetention(root,operation);value.headerInCapacity=true;return value;
+        var value=new CompletedGraphRetention(parent.root(),operation,
+            parent.operationBinding().flatMap(RefinementOperationBinding::publicationAuthority));value.headerInCapacity=true;return value;
     }
     private void pin(Map<Object,Long> wanted,AttemptMemoryLedger.Owner destination,IdentityHashMap<Object,Long> borrowed,RefinementRootAuthority.Inventory.Traversal traversal,boolean existingOnly) {
         for(var entry:wanted.entrySet()) {
@@ -77,7 +82,16 @@ final class CompletedGraphRetention {
         }
     }
     private IdentityHashMap<Object,Long> inputs(AttemptMemoryLedger.Owner destination,RefinementRootAuthority.Inventory.Traversal traversal) {
-        var borrowed=new IdentityHashMap<Object,Long>();pin(root.charges(),destination,borrowed,traversal,false);return borrowed;
+        var borrowed=new IdentityHashMap<Object,Long>();
+        pin(root.charges(),destination,borrowed,traversal,false);
+        target.ifPresent(authority -> {
+            authority.retainInto(destination);
+            for (var entry : authority.charges().entrySet()) {
+                traversal.allocate(1);
+                borrowed.merge(entry.getKey(),entry.getValue(),Math::max);
+            }
+        });
+        return borrowed;
     }
     private void source(RetainedSmoothingSource source,AttemptMemoryLedger.Owner destination,IdentityHashMap<Object,Long> borrowed,RefinementRootAuthority.Inventory.Traversal traversal) {
         source.retainInto(destination);pin(source.charges(),destination,borrowed,traversal,true);

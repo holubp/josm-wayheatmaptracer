@@ -11,6 +11,68 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.Refine
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.TraceWorkUsage;
 
 class RefinementLineageCodecTest {
+    @Test void historicalSchemaOneCannotReportAnExplicitPreciseTransitionWithoutMoveEvidence() {
+        var root = root();
+        var doc = publicationDocument(List.of(root),root,ticket(root,1),Optional.empty(),
+            RefinementAttemptDiagnostics.Publication.CANCELLED,RefinementAttemptDiagnostics.Phase.PUBLICATION,
+            RefinementAttemptDiagnostics.Cause.CANCELLED,new RefinementLineageCodec.CandidateKey(root.id(),root.selected()));
+        var artifact = RefinementLineageCodec.artifact(doc);
+        String original = new String(artifact.bytes(),StandardCharsets.UTF_8);
+        int ticket = original.indexOf("\"ticket\":{");
+        assertTrue(ticket >= 0);
+        String fabricated = original.substring(0,ticket) + "\"ticket\":{\"preciseTransition\":true,"
+            + original.substring(ticket + "\"ticket\":{".length());
+        assertEquals(doc,RefinementLineageCodec.read(artifact));
+        assertThrows(IllegalArgumentException.class,() -> RefinementLineageCodec.read(
+            Format15Artifact.text(RefinementLineageCodec.ARTIFACT,fabricated)));
+    }
+
+    @Test void mixedModeArchiveBindsTheActualInvocationAndKeepsRootModeAfterBack() {
+        var root = root();
+        var prior = capture(List.of(root), root, Optional.empty());
+        var selected = root.candidates().stream().filter(choice -> choice.id().equals(root.selected())).findFirst().orElseThrow();
+        var source = new AuthorityIdentity(AlignmentMode.MOVE_EXISTING_NODES, SOURCE, SETTINGS, "original-partition");
+        var target = new AuthorityIdentity(AlignmentMode.PRECISE_SHAPE, "c".repeat(64), "d".repeat(64), "precise-partition");
+        var ticket = new OperationTicket(session,1,root.id(),root.selected(),TrackerMode.CORRIDOR_AWARE,
+            AlignmentMode.PRECISE_SHAPE,StageKind.REFINE_A,Optional.empty(),true);
+        var oldReceipt = receipt(ticket,Outcome.PARTIAL,Optional.empty());
+        var actual = new RefinementOperationReceipt(ticket,oldReceipt.parentIdentity(),SOURCE,oldReceipt.outcome(),
+            oldReceipt.attempts(),oldReceipt.actualWork(),false,Optional.of(target.networkHash()));
+        var child = Stage.child(ticket,List.of(candidate("child",Optional.of(actual))),new CandidateId("child"));
+        var stages = new ArrayList<>(prior.stages());
+        var childEntry = new RefinementLineageCodec.CandidateEntry(child.selected(),"identity-child","native-child","blue",
+            new RefinementLineageCodec.GeometryRef(geometry.name(),geometry.sha256()),Optional.of(actual));
+        stages.add(new RefinementLineageCodec.StageEntry(child.id(),child.parent(),child.parentChoice(),child.kind(),
+            child.engine(),child.selected(),child.smoothingInput(),List.of(childEntry)));
+        var b = prior.binding();
+        var frozen = Format15Artifact.text(RefinementLineageCodec.FROZEN_ROOT_SETTINGS_ARTIFACT,
+            "{\"schema\":1,\"effectiveGeometryMode\":\"MOVE_EXISTING_NODES\",\"originalSettingsIdentity\":\"" + SETTINGS + "\"}");
+        var binding = new RefinementLineageCodec.Binding(b.buildIdentity(),b.sourceIdentityHash(),frozen.sha256(),
+            AlignmentMode.MOVE_EXISTING_NODES,b.session(),b.root(),b.current(),b.currentChoice());
+        var invocation = new Invocation(ticket, source, Optional.of(target), selected.immutableIdentity(), actual.parentIdentity());
+        var mixed = new RefinementLineageCodec.MixedHistory(source,Map.of(root.id(),source,child.id(),target),Map.of(child.id(),invocation));
+        var document = new RefinementLineageCodec.Document(binding,
+            new RefinementLineageCodec.OriginalOsm(SOURCE, prior.originalOsm().geometry()),stages,
+            Optional.empty(),Optional.empty(),Optional.of(mixed));
+        var artifact = RefinementLineageCodec.artifact(document);
+        var frozenBundle = new Format15Bundle(b.buildIdentity(),b.sourceIdentityHash(),frozen.sha256(),
+            Map.of(geometry.name(),geometry,originalGeometry.name(),originalGeometry,frozen.name(),frozen));
+        var decoded = RefinementLineageCodec.readBound(RefinementLineageCodec.attach(frozenBundle,document),root.id(),root.selected()).orElseThrow();
+        assertEquals(document,decoded);
+        assertEquals(AlignmentMode.MOVE_EXISTING_NODES,decoded.binding().mode());
+        assertEquals(AlignmentMode.MOVE_EXISTING_NODES,decoded.effectiveMode(root.id()));
+        assertEquals(AlignmentMode.PRECISE_SHAPE,decoded.effectiveMode(child.id()));
+        assertEquals(Optional.empty(),RefinementLineageCodec.read(RefinementLineageCodec.artifact(prior)).mixedHistory());
+        var json = new String(artifact.bytes(),StandardCharsets.UTF_8);
+        for (var tampered : List.of(json.replace("\"preciseTransition\":true","\"preciseTransition\":false"),
+                json.replace("\"parentPreviewIdentity\":\"identity-purple\"","\"parentPreviewIdentity\":\"identity-blue\""),
+                json.replace("\"targetNetworkHash\":\"" + target.networkHash(),"\"targetNetworkHash\":\"" + source.networkHash()))) {
+            assertNotEquals(json,tampered);
+            assertThrows(IllegalArgumentException.class,() -> RefinementLineageCodec.read(
+                Format15Artifact.text(RefinementLineageCodec.ARTIFACT,tampered)));
+        }
+    }
+
     @Test void preparationCeilingRoundTripsWithoutGrantingOldArchivesANewBudget() throws Exception {
         var root=root();var key=new RefinementLineageCodec.CandidateKey(root.id(),root.selected());
         var smoothing=new OperationTicket(session,1,root.id(),root.selected(),TrackerMode.CORRIDOR_AWARE,AlignmentMode.PRECISE_SHAPE,StageKind.SMOOTH,
@@ -42,6 +104,49 @@ class RefinementLineageCodecTest {
         String overflow=json.replace("\"maximumVisits\":64000000","\"maximumVisits\":8000000");
         assertThrows(IllegalArgumentException.class,()->RefinementLineageCodec.read(Format15Artifact.text(RefinementLineageCodec.ARTIFACT,overflow)));
     }
+    @Test void originalCounterInventoryRoundTripsWithoutInventingPlacementWork() {
+        var root = root();
+        var key = new RefinementLineageCodec.CandidateKey(root.id(), root.selected());
+        var base = publicationDocument(List.of(root),root,ticket(root,1),Optional.empty(),
+                RefinementAttemptDiagnostics.Publication.FAILED, RefinementAttemptDiagnostics.Phase.SOURCE_PREPARATION,
+                RefinementAttemptDiagnostics.Cause.FAILED,key);
+        var kind = org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.GeometryWorkContext.Kind.MOVE_FIT;
+        var counts = new EnumMap<org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.GeometryWorkContext.Kind,Long>(kind.getDeclaringClass());
+        for (var current : kind.getDeclaringClass().getEnumConstants()) counts.put(current, current == kind ? 7L : 0L);
+        var work = new RefinementAttemptDiagnostics.SourcePreparationWork(RefinementAttemptDiagnostics.Cause.FAILED,
+                7,counts,Optional.empty(),Optional.empty());
+        var old = base.latestPublication().orElseThrow().diagnostic();
+        var diagnostic = new RefinementAttemptDiagnostics(old.binding(),old.pipeline(),old.publication(),
+                old.phase(),old.cause(),0,true,Optional.of(work));
+        var document = new RefinementLineageCodec.Document(base.binding(),base.originalOsm(),base.stages(),base.latestAttempt(),
+                Optional.of(new RefinementLineageCodec.LatestPublication(diagnostic,key)));
+        var currentArtifact = RefinementLineageCodec.artifact(document);
+        assertEquals(7L, RefinementLineageCodec.read(currentArtifact).latestPublication().orElseThrow().diagnostic()
+                .sourcePreparation().orElseThrow().counters().get(kind));
+
+        String current = new String(currentArtifact.bytes(),StandardCharsets.UTF_8);
+        String literalHistoricalInventory = "\"counters\":{\"COPY\":2,\"MAP\":1,\"HASH\":3,\"BIND\":0,\"RESERVATION\":1}";
+        String historical = current.replaceFirst("\"counters\":\\{[^}]*}", literalHistoricalInventory);
+        assertNotEquals(current, historical);
+        var decoded = RefinementLineageCodec.read(Format15Artifact.text(RefinementLineageCodec.ARTIFACT,historical));
+        var oldCounters = decoded.latestPublication().orElseThrow().diagnostic().sourcePreparation().orElseThrow().counters();
+        assertEquals(5, oldCounters.size());
+        assertFalse(oldCounters.containsKey(kind));
+        String encodedAgain = new String(RefinementLineageCodec.artifact(decoded).bytes(),StandardCharsets.UTF_8);
+        assertFalse(encodedAgain.contains("\"MOVE_FIT\""));
+        assertEquals(decoded, RefinementLineageCodec.read(RefinementLineageCodec.artifact(decoded)));
+        for (String malformed : List.of(
+                historical.replace("\"BIND\":0", "\"UNRECOGNIZED\":0"),
+                historical.replace(",\"BIND\":0", ""),
+                historical.replace("\"BIND\":0", "\"BIND\":0,\"MOVE_FIT\":null"),
+                historical.replace("\"BIND\":0", "\"BIND\":0,\"MOVE_FIT\":1"),
+                historical.replace("\"BIND\":0", "\"BIND\":0,\"MOVE_FIT\":-1"))) {
+            assertNotEquals(historical, malformed);
+            assertThrows(IllegalArgumentException.class, () -> RefinementLineageCodec.read(
+                    Format15Artifact.text(RefinementLineageCodec.ARTIFACT,malformed)));
+        }
+    }
+
     static final String SOURCE = "a".repeat(64), SETTINGS = "b".repeat(64);
     final SessionId session = new SessionId(UUID.randomUUID());
     final CandidateId blue = new CandidateId("blue"), purple = new CandidateId("purple");

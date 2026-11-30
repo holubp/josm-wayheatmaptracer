@@ -15,8 +15,25 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.model.GeometryCleanupMode
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.GeometryCleanupConfig;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.GeometryCleanupPreset;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.RenderedHeatmapSampler.IntensitySample;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.AttemptMemoryLedger;
 
 class CorridorCenterlineOptimizerTest {
+    @Test
+    void boundedBridgeInventoryPreservesEveryOriginalOffsetUnderMemoryCap() {
+        var scene = scenario(index -> 0.0, false);
+        var tube = new CorridorTubeBuilder().build(scene.track(), scene.profiles(), 1.0, Map.of());
+        var expected = new CorridorCenterlineOptimizer().prepareOriginalDomain(scene.track(),
+            scene.profiles(), 1.0, JunctionContext.empty(), Map.of(), tube);
+        var ledger = new AttemptMemoryLedger(3L * 1024 * 1024);
+        try (var owner = ledger.rootOwner()) {
+            var optimizer = new CorridorCenterlineOptimizer().withMemoryOwner(owner);
+            var actual = optimizer.prepareOriginalDomain(scene.track(),
+                scene.profiles(), 1.0, JunctionContext.empty(), Map.of(), tube);
+            assertEquals(expected.states(), actual.states());
+        }
+        assertEquals(0L, ledger.currentBytes());
+    }
+
     @Test
     void preservesExactOptimizerBaselineWhileBoundingInvariantWork() {
         CorridorCenterlineOptimizer optimizer = new CorridorCenterlineOptimizer();

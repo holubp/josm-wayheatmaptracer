@@ -20,9 +20,10 @@ public final class TraceMemoryLimitException extends RuntimeException {
         super(stage + ": attempt memory limit prevented a native RESOURCE_LIMIT result; current="
                 + currentBytes + ", peak=" + peakBytes + ", limit=" + limitBytes, cause);
         if (stage == null || stage.isBlank() || pairVisits < 0L || transitions < 0L
-                || currentBytes < 0L || peakBytes < currentBytes || peakBytes > limitBytes
-                || limitBytes <= 0L
-                || !(cause instanceof AttemptMemoryLedger.ResourceLimitException)) {
+                || currentBytes < 0L || peakBytes < currentBytes || peakBytes > AttemptMemoryLedger.MAX_RETRY_BYTES
+                || limitBytes <= 0L || limitBytes > AttemptMemoryLedger.MAX_RETRY_BYTES
+                || !(cause instanceof AttemptMemoryLedger.ResourceLimitException refusal)
+                || peakBytes > limitBytes && peakBytes != refusal.observedPeakBytes()) {
             throw new IllegalArgumentException("Trace memory abort evidence is invalid");
         }
         this.stage = stage;

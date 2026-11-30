@@ -53,7 +53,8 @@ public final class FinalGeometryEvaluator {
         UNAVAILABLE_IMAGE_QUALITY,
         PROTECTED_ASSIGNMENT_MISMATCH,
         PRECISE_SHAPE_REQUIRED,
-        LOCAL_SHAPE_IMAGE_AMBIGUITY
+        LOCAL_SHAPE_IMAGE_AMBIGUITY,
+        MOVE_CHORD_OUTSIDE_EDIT_CORRIDOR
     }
 
     /** Severity remains separate from empirical confidence or average fit. */

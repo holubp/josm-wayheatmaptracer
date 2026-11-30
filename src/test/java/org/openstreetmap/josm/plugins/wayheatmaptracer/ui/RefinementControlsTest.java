@@ -1,11 +1,23 @@
 package org.openstreetmap.josm.plugins.wayheatmaptracer.ui;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
 import java.awt.Component;
 import java.awt.Container;
+import java.awt.GraphicsEnvironment;
+import java.awt.KeyboardFocusManager;
+import java.awt.Robot;
+import java.awt.event.KeyEvent;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.*;
 import javax.swing.*;
 import org.junit.jupiter.api.Test;
+import org.openstreetmap.josm.gui.MainApplication;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.actions.ExportDiagnosticsAction;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.model.AlignmentMode;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.model.TrackerMode;
+import org.openstreetmap.josm.spi.preferences.Config;
+import org.openstreetmap.josm.spi.preferences.MemoryPreferences;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.ui.RefinementControls.*;
 
 class RefinementControlsTest {
@@ -28,6 +40,7 @@ class RefinementControlsTest {
         public void strengthSelected(Strength s) { events.add("strength:" + s); }
         public void undo() { events.add("undo"); } public void redo() { events.add("redo"); }
         public void refineA() { events.add("a"); } public void refineB() { events.add("b"); }
+        public void refineInPreciseShape(TrackerMode engine) { events.add("precise:" + engine.name()); }
         public void smooth(Strength s) { events.add("smooth:" + s); } public void cancel() { events.add("cancel"); }
     }
     @Test void restoresWithoutCallbacksAndUserActionsAreExplicit() throws Exception {
@@ -73,6 +86,127 @@ class RefinementControlsTest {
             assertTrue(p.getPreferredSize().width < 700, "long detector label must not widen dialog");
         });
     }
+    @Test void narrowLargeFontModelessPreviewKeepsKeyboardActionsAndDiagnosticsReachable() throws Exception {
+        assumeFalse(GraphicsEnvironment.isHeadless(), "A display is required for keyboard navigation");
+        var previousPreferences = Config.getPref();
+        Config.setPreferencesInstance(new MemoryPreferences());
+        var content = MainApplication.class.getDeclaredField("contentPanePrivate");
+        content.setAccessible(true);
+        var previousContent = content.get(null);
+        var views = new JDialog[1];
+        var controls = new RefinementControls[1];
+        var events = new Events();
+        var exports = new AtomicInteger();
+        var export = new ExportDiagnosticsAction[1];
+        try {
+            SwingUtilities.invokeAndWait(() -> {
+                try { content.set(null, new JPanel()); }
+                catch (IllegalAccessException failure) { throw new AssertionError(failure); }
+                export[0] = new ExportDiagnosticsAction() {
+                    @Override public void actionPerformed(java.awt.event.ActionEvent event) { exports.incrementAndGet(); }
+                };
+                var dialog = new JDialog((java.awt.Frame) null, "Refinement review", false);
+                views[0] = dialog;
+                var panel = new RefinementControls(events);
+                controls[0] = panel;
+                largeFonts(panel);
+                panel.present(new ViewState("Legacy — stage 1", List.of(new Choice("blue", "Blue"),
+                        new Choice("hot", "Long detector label ".repeat(8))), "blue",
+                        "Quality and diagnostics\n".repeat(200), Strength.MEDIUM, false,
+                        YES, YES, YES, YES, YES, YES, AlignmentMode.MOVE_EXISTING_NODES,
+                        Optional.of(new PreciseRetry(TrackerMode.PROBABILISTIC, () -> events.events.add("retry:b")))));
+                dialog.setContentPane(panel);
+                ExportDiagnosticsAction.bindToPreview(dialog.getRootPane());
+                assertSame(export[0], dialog.getRootPane().getActionMap().get("wayheatmaptracer:export-diagnostics"));
+                dialog.setSize(330, 410);
+                dialog.setLocation(110, 100);
+                dialog.setVisible(true);
+                assertFalse(dialog.isModal());
+                for (String name : List.of("candidate", "refineA-menu", "refineB-menu", "undo", "redo", "refine-precise-retry")) {
+                    var widget = find(panel, name);
+                    var bounds = SwingUtilities.convertRectangle(widget.getParent(), widget.getBounds(), panel);
+                    assertTrue(widget.isShowing(), name);
+                    assertTrue(new java.awt.Rectangle(panel.getSize()).contains(bounds), name + " " + bounds);
+                }
+                assertNull(find(panel, "smooth-menu"));
+            });
+            var robot = new Robot();
+            robot.waitForIdle();
+            SwingUtilities.invokeAndWait(() -> {
+                var scroll = (JScrollPane) find(controls[0], "refinement-quality-scroll");
+                assertTrue(scroll.getVerticalScrollBar().isVisible(), "Long diagnostics need a vertical scroll bar");
+            });
+            focus(controls[0], "refineA-menu");
+            key(robot, KeyEvent.VK_SPACE);
+            key(robot, KeyEvent.VK_ENTER);
+            focus(controls[0], "refineB-menu");
+            key(robot, KeyEvent.VK_SPACE);
+            key(robot, KeyEvent.VK_ENTER);
+            focus(controls[0], "candidate");
+            robot.keyPress(KeyEvent.VK_ALT);
+            key(robot, KeyEvent.VK_DOWN);
+            robot.keyRelease(KeyEvent.VK_ALT);
+            key(robot, KeyEvent.VK_DOWN);
+            key(robot, KeyEvent.VK_ESCAPE);
+            robot.keyPress(KeyEvent.VK_CONTROL);
+            robot.keyPress(KeyEvent.VK_ALT);
+            robot.keyPress(KeyEvent.VK_SHIFT);
+            key(robot, KeyEvent.VK_D);
+            robot.keyRelease(KeyEvent.VK_SHIFT);
+            robot.keyRelease(KeyEvent.VK_ALT);
+            robot.keyRelease(KeyEvent.VK_CONTROL);
+            focus(controls[0], "quality");
+            key(robot, KeyEvent.VK_PAGE_DOWN);
+            focus(controls[0], "undo");
+            key(robot, KeyEvent.VK_SPACE);
+            focus(controls[0], "redo");
+            key(robot, KeyEvent.VK_SPACE);
+            focus(controls[0], "refine-precise-retry");
+            key(robot, KeyEvent.VK_SPACE);
+            SwingUtilities.invokeAndWait(() -> {
+                assertEquals(List.of("precise:CORRIDOR_AWARE", "precise:PROBABILISTIC", "select:hot", "undo", "redo", "retry:b"), events.events);
+                assertEquals(1, exports.get());
+                var scroll = (JScrollPane) find(controls[0], "refinement-quality-scroll");
+                assertTrue(scroll.getVerticalScrollBar().getValue() > 0);
+                controls[0].present(state("a", Strength.MEDIUM, true, "Working"));
+            });
+            focus(controls[0], "cancel");
+            key(robot, KeyEvent.VK_SPACE);
+            SwingUtilities.invokeAndWait(() -> assertEquals("cancel", events.events.get(events.events.size() - 1)));
+        } finally {
+            SwingUtilities.invokeAndWait(() -> {
+                if (views[0] != null) views[0].dispose();
+                if (export[0] != null) MainApplication.unregisterActionShortcut(export[0]);
+                try { content.set(null, previousContent); }
+                catch (IllegalAccessException failure) { throw new AssertionError(failure); }
+            });
+            if (previousPreferences != null) Config.setPreferencesInstance(previousPreferences);
+        }
+    }
+
+    private static void largeFonts(Container container) {
+        for (var child : container.getComponents()) {
+            if (child.getFont() != null) child.setFont(child.getFont().deriveFont(18f));
+            if (child instanceof Container children) largeFonts(children);
+        }
+    }
+
+    private static void focus(Container parent, String name) throws Exception {
+        var component = find(parent, name);
+        SwingUtilities.invokeAndWait(component::requestFocusInWindow);
+        for (int attempt = 0; attempt < 50; attempt++) {
+            if (KeyboardFocusManager.getCurrentKeyboardFocusManager().getFocusOwner() == component) return;
+            Thread.sleep(20);
+        }
+        fail("Keyboard focus did not reach " + name);
+    }
+
+    private static void key(Robot robot, int key) {
+        robot.keyPress(key);
+        robot.keyRelease(key);
+        robot.waitForIdle();
+    }
+
     private static void layoutTree(Container c) {
         c.doLayout();
         for (Component child : c.getComponents()) if (child instanceof Container nested) layoutTree(nested);

@@ -37,7 +37,16 @@ public final class RefinementPayload {
             Optional<RefinementOperationReceipt> operation,List<RefinementSourcePlanner.SourceRequest> sources,
             OptionalInt retainedParentSections,Map<RefinementSourcePlanner.SourceRequest,RetainedSmoothingSource> retainedSources,
             List<RefinementPipeline.SourceSpan> sourceSpans,Optional<List<FinalRoutePointId>> finalPointIds,
-            Optional<RefinementSmoothingAdapter.Receipt> smoothingReceipt,Optional<RefinementModels.OperationTicket> smoothingTicket,Optional<String> smoothingParentReferenceIdentity) {
+            Optional<RefinementSmoothingAdapter.Receipt> smoothingReceipt,Optional<RefinementModels.OperationTicket> smoothingTicket,
+            Optional<String> smoothingParentReferenceIdentity,Optional<RefinementModels.InvocationOwner> smoothingInvocationOwner) {
+        public NativeReview(AlignmentEditPlan plan,org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.FinalGeometryEvaluator.Result quality,
+                Optional<RefinementOperationReceipt> operation,List<RefinementSourcePlanner.SourceRequest> sources,OptionalInt retainedParentSections,
+                Map<RefinementSourcePlanner.SourceRequest,RetainedSmoothingSource> retainedSources,List<RefinementPipeline.SourceSpan> sourceSpans,
+                Optional<List<FinalRoutePointId>> finalPointIds,Optional<RefinementSmoothingAdapter.Receipt> smoothingReceipt,
+                Optional<RefinementModels.OperationTicket> smoothingTicket,Optional<String> smoothingParentReferenceIdentity) {
+            this(plan,quality,operation,sources,retainedParentSections,retainedSources,sourceSpans,finalPointIds,smoothingReceipt,
+                smoothingTicket,smoothingParentReferenceIdentity,Optional.empty());
+        }
         public NativeReview(AlignmentEditPlan plan,org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.FinalGeometryEvaluator.Result quality,
                 Optional<RefinementOperationReceipt> operation,List<RefinementSourcePlanner.SourceRequest> sources,OptionalInt retainedParentSections,
                 Map<RefinementSourcePlanner.SourceRequest,RetainedSmoothingSource> retainedSources,List<RefinementPipeline.SourceSpan> sourceSpans,
@@ -53,6 +62,12 @@ public final class RefinementPayload {
             Objects.requireNonNull(smoothingReceipt);
             Objects.requireNonNull(smoothingTicket);
             Objects.requireNonNull(smoothingParentReferenceIdentity);
+            Objects.requireNonNull(smoothingInvocationOwner);
+            smoothingInvocationOwner.ifPresent(owner -> {
+                if (smoothingTicket.filter(ticket -> owner.stage().equals(ticket.parent())
+                        && owner.choice().equals(ticket.choice())).isEmpty())
+                    throw new IllegalArgumentException("Gaussian invocation owner differs from its ticket");
+            });
             if(smoothingTicket.isPresent()!=smoothingParentReferenceIdentity.isPresent()||smoothingParentReferenceIdentity.filter(String::isBlank).isPresent())
                 throw new IllegalArgumentException("Actual Gaussian parent reference identity required");
             smoothingTicket.ifPresent(ticket->{if(ticket.kind()!=RefinementModels.StageKind.SMOOTH||smoothingReceipt.isEmpty()||operation.isPresent()
@@ -353,7 +368,7 @@ public final class RefinementPayload {
     /** Borrowed evidence keeps its acquisition's grouped scalar/mask charge, never a second array inventory. */
     private static Map<Object,Long> nativeReviewCharges(NativeReview review) {
         var values=new IdentityHashMap<Object,Long>();
-        values.putAll(RefinementRootAuthority.detachedCharges(review.plan(),review.quality(),review.operation(),review.sources(),review.retainedParentSections(),review.finalPointIds(),review.smoothingReceipt(),review.smoothingTicket(),review.smoothingParentReferenceIdentity()));
+        values.putAll(RefinementRootAuthority.detachedCharges(review.plan(),review.quality(),review.operation(),review.sources(),review.retainedParentSections(),review.finalPointIds(),review.smoothingReceipt(),review.smoothingTicket(),review.smoothingParentReferenceIdentity(),review.smoothingInvocationOwner()));
         values.put(review,512L);values.put(review.retainedSources(),128L+128L*review.retainedSources().size());
         values.put(review.sourceSpans(),128L+32L*review.sourceSpans().size());
         review.retainedSources().values().forEach(source->values.putAll(source.charges()));
@@ -362,6 +377,7 @@ public final class RefinementPayload {
             span.nativeProvenance().ifPresent(provenance->{
                 values.put(provenance,256L);
                 values.putAll(RefinementRootAuthority.detachedCharges(provenance.pointIds(),provenance.referenceChainages(),provenance.quality(),provenance.nativeTrace()));
+                provenance.moveFit().ifPresent(facts->values.put(facts,128L));
                 provenance.nativeBasis().ifPresent(basis->values.putAll(RefinementRootAuthority.detachedCharges(basis)));
                 provenance.corridorReceipt().ifPresent(receipt->{
                     // Bounded native record (<=512 track rows), including its factual policy map.
@@ -388,10 +404,15 @@ public final class RefinementPayload {
         return sum(publicationCharges());
     }
     Map<Object,Long> publicationCharges() {
+        return publicationCharges(Optional.empty());
+    }
+    Map<Object,Long> publicationCharges(Optional<RefinementOperationBinding.StageAuthority> target) {
         var borrowed=new IdentityHashMap<Object,Long>();
         nativeSourceBindings().values().forEach(source->borrowed.putAll(source.charges()));
         var allocated=new IdentityHashMap<Object,Long>(charges);
-        borrowed.keySet().forEach(allocated::remove);return Collections.unmodifiableMap(allocated);
+        borrowed.keySet().forEach(allocated::remove);
+        target.ifPresent(authority -> authority.edit().charges().keySet().forEach(allocated::remove));
+        return Collections.unmodifiableMap(allocated);
     }
     static long add(long left, long right) {
         if (left < 0 || right < 0 || left > Long.MAX_VALUE - right) return Long.MAX_VALUE;

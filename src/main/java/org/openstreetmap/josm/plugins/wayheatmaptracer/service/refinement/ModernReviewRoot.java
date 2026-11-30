@@ -161,6 +161,7 @@ public final class ModernReviewRoot implements RefinementReviewRoot {
     public AlignmentResult originalResult(){return original;}
     public List<LegacyReviewOwner.Choice> choices(){return choices;}
     public CenterlineCandidate selectedCandidate(){return selected;}
+    private long selectionRevision;
     private CenterlineCandidate displayedNoChangeChoice;
     private List<org.openstreetmap.josm.data.coor.EastNorth> displayedNoChangeGeometry=List.of();
     /** Called after the ordinary selected assessment and its existing live no-change validation. */
@@ -169,6 +170,7 @@ public final class ModernReviewRoot implements RefinementReviewRoot {
         if(interval!=null||selected!=choice.candidate()||nativeChoices.stream().noneMatch(retained->retained.owner()==choice.owner()
                 &&retained.localRouteIndex()==choice.localRouteIndex()&&retained.candidate()==choice.candidate()))
             throw new IllegalArgumentException("Displayed native assessment belongs to another root choice");
+        var previousPreview = selectedFinalGeometry();
         displayedNoChangeChoice=null;displayedNoChangeGeometry=List.of();
         if(assessment!=null&&assessment.availability()==ModernSingleWayEditPlanAdapter.ApplyAvailability.NO_CHANGE) {
             var proof=assessment.noChangeProof().orElseThrow(()->new IllegalArgumentException("Factual no-change proof unavailable"));var run=choice.owner();
@@ -177,9 +179,18 @@ public final class ModernReviewRoot implements RefinementReviewRoot {
             displayedNoChangeGeometry=proof.finalSelection().selectedGeometry().stream().map(point->projection.latlon2eastNorth(new LatLon(point.latitudeDegrees(),point.longitudeDegrees()))).toList();
             displayedNoChangeChoice=selected;
         }
+        if (!previousPreview.equals(selectedFinalGeometry())) selectionRevision++;
     }
     @Override public List<org.openstreetmap.josm.data.coor.EastNorth> selectedFinalGeometry(){return displayedNoChangeChoice==selected?displayedNoChangeGeometry:selected.finalPreviewPoints();}
-    public void select(CenterlineCandidate candidate){requireOriginalAttemptCurrent();choiceId(candidate);selected=candidate;}
+    @Override public long selectionRevision() { return selectionRevision; }
+    public void select(CenterlineCandidate candidate) {
+        requireOriginalAttemptCurrent();
+        choiceId(candidate);
+        if (selected != candidate) {
+            selected = candidate;
+            selectionRevision++;
+        }
+    }
     public String choiceId(CenterlineCandidate candidate){return choices.stream().filter(c->c.candidate()==candidate).findFirst().orElseThrow(()->new IllegalArgumentException("Foreign native choice")).id();}
     public CenterlineCandidate candidateForChoice(String id){return choices.stream().filter(c->c.id().equals(id)).findFirst().orElseThrow(()->new IllegalArgumentException("Unknown native choice")).candidate();}
     public void requireOriginalAttemptCurrent(){observer.requireOriginalAttemptCurrent();hostCurrent.run();}
@@ -187,6 +198,11 @@ public final class ModernReviewRoot implements RefinementReviewRoot {
     public boolean invalidated(){return observer.invalidated();}
     public String sourceIdentity(){return selectionForPreparation().owner().evidence().sourceIdentity();}
     public String projectionCode(){return observer.projectionCode();}
+    public org.openstreetmap.josm.plugins.wayheatmaptracer.service.snapshot.NetworkSnapshotCapture.CapturedSnapshot selectedOriginalReceipt() {
+        requireAuthorityCurrent();
+        return selectionForPreparation().owner().captured().originalReceipt()
+            .orElseThrow(() -> new IllegalStateException("Original native capture receipt unavailable"));
+    }
     public void close(){observer.close();}
     private record SelectedRoot(LegacyReviewOwner.Choice choice,LiveBPreviewService.PreviewChoice full,
             IntervalSelection interval) {
@@ -202,7 +218,12 @@ public final class ModernReviewRoot implements RefinementReviewRoot {
     }
     NativeRefinementSourceContext source(){return new NativeRefinementSourceContext(selectionForPreparation().owner().captured(),config,coordinator);}
 
-    /** Worker preparation binds only the selected route or interval composition to its original acquisition. */
+    static final class ShapeOnlyRoot extends IllegalStateException {
+        ShapeOnlyRoot() {
+            super("The selected Move result has no usable parent edit plan.");
+        }
+    }
+
     public PreparedRefinementRoot prepare(GeometryWorkContext work) {
         return prepare(work,(request,context)->{throw new UnsupportedOperationException("visible-refinement-capture-unavailable");});
     }
@@ -219,8 +240,13 @@ public final class ModernReviewRoot implements RefinementReviewRoot {
             work.visit(GeometryWorkContext.Kind.BIND,1);
             var assessment=composition==null?new ModernSingleWayEditPlanAdapter().assess(run,fullRouteIndex.orElseThrow()):null;
             var plan=composition==null?assessment.plan().orElse(null):composition.assessment().plan().orElse(null);
-            if(plan==null&&(composition==null?assessment.availability()!=ModernSingleWayEditPlanAdapter.ApplyAvailability.NO_CHANGE:composition.assessment().noChangeProof().isEmpty()))
+            if(plan==null&&(composition==null?assessment.availability()!=ModernSingleWayEditPlanAdapter.ApplyAvailability.NO_CHANGE:composition.assessment().noChangeProof().isEmpty())) {
+                if (composition == null && assessment.availability() == ModernSingleWayEditPlanAdapter.ApplyAvailability.PRECISE_SHAPE_REQUIRED
+                        && RefinementPipeline.isShapeOnly(run.pipeline().routes().get(fullRouteIndex.orElseThrow()).quality())) {
+                    throw new ShapeOnlyRoot();
+                }
                 throw new IllegalStateException("Native root plan/proof unavailable");
+            }
             var receipt=capture.originalReceipt().orElseThrow(()->new IllegalStateException("Original native capture receipt unavailable"));
             var context=new NativeRefinementSourceContext(capture,config,coordinator,visibleCapture);
             var hashes=new IdentityHashMap<Object,String>();

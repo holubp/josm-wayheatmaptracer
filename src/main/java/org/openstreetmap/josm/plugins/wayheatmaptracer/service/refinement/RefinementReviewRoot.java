@@ -13,6 +13,8 @@ public interface RefinementReviewRoot extends AutoCloseable {
     AlignmentResult originalResult();
     List<LegacyReviewOwner.Choice> choices();
     CenterlineCandidate selectedCandidate();
+    /** EDT-only revision of the selected original preview. */
+    long selectionRevision();
     default List<org.openstreetmap.josm.data.coor.EastNorth> selectedFinalGeometry(){return selectedCandidate().finalPreviewPoints();}
     void select(CenterlineCandidate candidate);
     String choiceId(CenterlineCandidate candidate);

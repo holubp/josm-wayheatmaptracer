@@ -57,7 +57,9 @@ public final class RefinementSourcePlanner {
     public static Plan plan(OperationTicket ticket,Settings settings,ParentTraceReference parent) {
         Objects.requireNonNull(ticket);Objects.requireNonNull(settings);Objects.requireNonNull(parent);
         if(!ticket.parent().equals(parent.parentStage())||!ticket.choice().equals(parent.parentChoice())
-                ||ticket.mode()!=parent.root().request().geometryMode())throw new IllegalArgumentException("Source plan must pin exact selected parent");
+                ||ticket.mode()!=parent.editAuthority().request().geometryMode()
+                ||parent.operationBinding().filter(binding -> binding.ticket()!=ticket).isPresent())
+            throw new IllegalArgumentException("Source plan must pin exact selected parent and result mode");
         var selected=parent.selectedSource();
         if(!BASE_PALETTES.contains(selected.palette()))throw new IllegalArgumentException("Selected detector palette is unavailable");
         String unavailable="";

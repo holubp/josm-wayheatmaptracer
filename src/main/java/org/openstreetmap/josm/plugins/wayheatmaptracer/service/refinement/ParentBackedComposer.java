@@ -4,8 +4,10 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.Postproce
 
 import java.util.*;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.*;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementModels.OperationTicket;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementModels.ParentArc;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.FinalGeometryEvaluator;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.GeometryWorkContext;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.CancellationProbe;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.ModernSingleWayEditPlanAdapter;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.SharedNodeDisconnectionPlanner;
@@ -38,8 +40,12 @@ public final class ParentBackedComposer {
             Optional<DetachedNode> retainedOriginal,Optional<DetachedNode> destination,Map<PrimitiveKey,DetachedWay> contextWays) {
         public CopyAssessment {contextWays=Map.copyOf(contextWays);}
     }
-    public record Assessed(Composed candidate,FinalGeometryEvaluator.Result quality,List<String> topologyFindings,List<CopyAssessment> copies) {
+    public record Assessed(Composed candidate,FinalGeometryEvaluator.Result quality,List<String> topologyFindings,
+            List<CopyAssessment> copies,boolean overridableEditRefusal,boolean existingNodeOutsideRadius) {
         public Assessed(Composed candidate,FinalGeometryEvaluator.Result quality,List<String> topologyFindings){this(candidate,quality,topologyFindings,List.of());}
+        public Assessed(Composed candidate,FinalGeometryEvaluator.Result quality,List<String> topologyFindings,List<CopyAssessment> copies){
+            this(candidate,quality,topologyFindings,copies,false,false);
+        }
         public Assessed { Objects.requireNonNull(candidate);Objects.requireNonNull(quality);topologyFindings=List.copyOf(topologyFindings);copies=List.copyOf(copies);
             if(!candidate.id().equals(quality.id()))throw new IllegalArgumentException("Assessment identity differs"); }
     }
@@ -53,14 +59,14 @@ public final class ParentBackedComposer {
             PostprocessingValidationWork.visit();
             var reference=choice.reference();var range=reference.originalRange();
             reference.requireRefinementGeometryAuthority();
-            if(reference.root()!=parent.root()||!reference.parentStage().equals(parent.parentStage())
+            if(reference.root()!=parent.root()||reference.editAuthority()!=parent.editAuthority()||!reference.parentStage().equals(parent.parentStage())
                     ||!reference.parentChoice().equals(parent.parentChoice())||range.firstIndex()<cursor
                     ||range.lastIndex()>parent.originalRange().lastIndex()||range.size()<2
                     ||!reference.points().equals(parent.slice(range).points())
                     ||!choice.points().get(0).equals(parent.occurrencePosition(range.firstIndex()))
                     ||!choice.points().get(choice.points().size()-1).equals(parent.occurrencePosition(range.lastIndex())))
                 throw new IllegalArgumentException("Replacement overlaps, expands or moves its exact parent cuts");
-            if(parent.root().network().closure().editableWayOccurrences().getOrDefault(parent.root().request().selectedWayKey(),List.of()).stream().peek(meteredValue -> PostprocessingValidationWork.visit())
+            if(parent.editAuthority().network().closure().editableWayOccurrences().getOrDefault(parent.editAuthority().request().selectedWayKey(),List.of()).stream().peek(meteredValue -> PostprocessingValidationWork.visit())
                     .noneMatch(r->r.firstIndex()<=range.firstIndex()&&r.lastIndex()>=range.lastIndex()))
                 throw new IllegalArgumentException("Replacement exceeds original interval edit authority");
             if(cursor<range.firstIndex())appendParent(parent.slice(new OccurrenceRange(cursor,range.firstIndex())),points,ids,positions,spans);
@@ -77,7 +83,7 @@ public final class ParentBackedComposer {
         }
         // Only permanent original identities are required by a Precise parent with no optional
         // Legacy assignment map. A cut on a removed occurrence never invents node reuse.
-        var root=parent.root();var way=(DetachedWay)root.network().primitives().get(root.request().selectedWayKey());
+        var root=parent.editAuthority();var way=(DetachedWay)root.network().primitives().get(root.request().selectedWayKey());
         for(var arc:arcs) {
             PostprocessingValidationWork.visit();
             int occurrence=arc.originalOccurrence();var key=way.nodeKeys().get(occurrence);
@@ -141,9 +147,18 @@ public final class ParentBackedComposer {
         spans.add(new Span(base,points.size()-1,retained,nativeId,palette));
     }
     public Assessed assess(ParentTraceReference parent,Composed candidate,EvidenceSnapshot evidence,String field,CancellationProbe cancellation) {
-        cancellation.checkpoint();var root=parent.root();
-        root.requireAcquisitionEvidence(evidence);
-        return assessInternal(parent,candidate,evidence,ImageCostField.fromEvidence(evidence,field),cancellation,null,null);
+        return assess(parent,candidate,evidence,field,cancellation,PostprocessingValidationWork.current());
+    }
+    Assessed assess(ParentTraceReference parent,Composed candidate,EvidenceSnapshot evidence,String field,
+            CancellationProbe cancellation,GeometryWorkContext progressWork) {
+        return assess(parent,candidate,evidence,field,cancellation,progressWork,null,Optional.empty());
+    }
+    Assessed assess(ParentTraceReference parent,Composed candidate,EvidenceSnapshot evidence,String field,
+            CancellationProbe cancellation,GeometryWorkContext progressWork,OperationTicket ticket,Optional<RefinementEditOverride> editOverride) {
+        editOverride.ifPresent(grant -> grant.requireMatches(ticket,parent));
+        cancellation.checkpoint();var root=parent.editAuthority();
+        parent.root().requireAcquisitionEvidence(evidence);
+        return assessInternal(parent,candidate,evidence,ImageCostField.fromEvidence(evidence,field),cancellation,null,null,progressWork,editOverride);
     }
     /** Postprocessing reuses the exact admitted selected-source image; no second raster copy. */
     public Assessed assessPostprocessed(ParentTraceReference parent,Composed candidate,EvidenceSnapshot evidence,
@@ -156,25 +171,29 @@ public final class ParentBackedComposer {
             ImageCostField.SegmentSupportBudget sourceCells) {
         Objects.requireNonNull(sourceCells);
         try(var scope=PostprocessingValidationWork.open(work)) {
-            return assessInternal(parent,candidate,evidence,image,cancellation,sourceCells,null);
+            return assessInternal(parent,candidate,evidence,image,cancellation,sourceCells,null,work,Optional.empty());
         }
     }
     /** Uses the same admitted slots for draft topology and later exact-plan topology. */
     Assessed assessSmoothing(SmoothingModels.Parent parent,Composed candidate,
             org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.GeometryWorkContext work,
-            CancellationProbe cancellation,ImageCostField.SegmentSupportBudget sourceCells) {
+            CancellationProbe cancellation,ImageCostField.SegmentSupportBudget sourceCells,Optional<RefinementEditOverride> editOverride) {
+        editOverride.ifPresent(grant -> grant.requireMatches(parent.ticket(),parent.reference()));
         try(var scope=PostprocessingValidationWork.open(work)) {
-            return assessInternal(parent.reference(),candidate,parent.evidence(),parent.image(),cancellation,sourceCells,parent);
+            return assessInternal(parent.reference(),candidate,parent.evidence(),parent.image(),cancellation,sourceCells,parent,work,editOverride);
         }
     }
     private Assessed assessInternal(ParentTraceReference parent,Composed candidate,EvidenceSnapshot evidence,ImageCostField image,CancellationProbe cancellation,
-            ImageCostField.SegmentSupportBudget sourceCells,SmoothingModels.Parent smoothingParent) {
-        cancellation.checkpoint();var root=parent.root();
-        root.requireAcquisitionEvidence(evidence);
+            ImageCostField.SegmentSupportBudget sourceCells,SmoothingModels.Parent smoothingParent,GeometryWorkContext progressWork,
+            Optional<RefinementEditOverride> editOverride) {
+        cancellation.checkpoint();var root=parent.editAuthority();
+        parent.root().requireAcquisitionEvidence(evidence);
         var smoothingTopology=smoothingParent==null?null:requireSmoothingTrialTopology(
                 smoothingParent,candidate,evidence,cancellation);
         var protectedAssignments=new LinkedHashMap<Integer,MetricPoint>();
         var extra=new ArrayList<FinalGeometryEvaluator.Finding>();
+        int eligibleEditRefusals=0;
+        boolean existingNodeOutsideRadius = false;
         if(root.frozenGeometryProof().isEmpty())extra.add(new FinalGeometryEvaluator.Finding(FinalGeometryEvaluator.FindingCode.CONTEXT_PROOF_UNAVAILABLE,
             FinalGeometryEvaluator.Severity.HARD_BLOCK,0,candidate.points().size()-1,0));
         else for(var frozen:root.frozenGeometryProof().get().ranges()) {
@@ -191,6 +210,10 @@ public final class ParentBackedComposer {
             }
         }
         var way=(DetachedWay)root.network().primitives().get(root.request().selectedWayKey());
+        var range=parent.originalRange();
+        boolean moveOccurrences=root.request().geometryMode()==AlignmentMode.MOVE_EXISTING_NODES
+                && LegacyMoveChordAuthority.hasCollisionCapture(root.network(),root.request().permissions())
+                && LegacyMoveChordAuthority.sameOccurrences(candidate.pointIds(),way,range);
         var original=new ArrayList<MetricPoint>();
         for(int i=parent.originalRange().firstIndex();i<=parent.originalRange().lastIndex();i++) {PostprocessingValidationWork.visit();
             original.add(evidence.coordinateFrame().toMetric(((DetachedNode)root.network().primitives().get(way.nodeKeys().get(i))).coordinate()));
@@ -199,7 +222,13 @@ public final class ParentBackedComposer {
             PostprocessingValidationWork.visit();
             cancellation.checkpoint();var point=candidate.points().get(i);
             boolean outside=!root.network().closure().editRegion().contains(point)||distanceToPolyline(point,original)>root.request().permissions().ordinaryRadiusMeters()+1e-7;
-            if(i>0)outside|=!root.network().closure().editRegion().containsSegment(candidate.points().get(i-1),point);
+            if(i>0&&!root.network().closure().editRegion().containsSegment(candidate.points().get(i-1),point)) {
+                if(moveOccurrences&&LegacyMoveChordAuthority.covers(root.network(),way,range,root.request().permissions(),
+                        evidence.coordinateFrame(),range.firstIndex()+i-1,candidate.points().get(i-1),point)) {
+                    extra.add(new FinalGeometryEvaluator.Finding(FinalGeometryEvaluator.FindingCode.MOVE_CHORD_OUTSIDE_EDIT_CORRIDOR,
+                            FinalGeometryEvaluator.Severity.REVIEW,i-1,i,0));
+                } else outside=true;
+            }
             if(PostprocessingValidationWork.current()!=null&&(!evidence.evidenceRegion().contains(point)
                     ||i>0&&!evidence.evidenceRegion().containsSegment(candidate.points().get(i-1),point)))
                 extra.add(new FinalGeometryEvaluator.Finding(FinalGeometryEvaluator.FindingCode.CONTEXT_PROOF_UNAVAILABLE,
@@ -216,7 +245,17 @@ public final class ParentBackedComposer {
                 var pinned=parent.frozenAnchors().get(existing.originalOccurrenceIndex());
                 if(pinned!=null)protectedAssignments.put(i,pinned);
                 var captured=evidence.coordinateFrame().toMetric(((DetachedNode)root.network().primitives().get(existing.nodeKey())).coordinate());
-                outside|=point.distanceTo(captured)>root.request().permissions().ordinaryRadiusMeters()+1e-7;
+                double displacementMeters=point.distanceTo(captured);
+                boolean beyondOrdinary = RefinementEditOverride.exceedsOrdinaryRadius(displacementMeters,
+                        root.request().permissions().ordinaryRadiusMeters());
+                boolean qualifies = beyondOrdinary && !outside
+                        && root.network().closure().editRegion().containsSegment(captured,point)
+                        && RefinementEditOverride.qualifies(parent,existing,displacementMeters);
+                boolean beyondNodeAuthority = beyondOrdinary && !(qualifies && editOverride.isPresent());
+                if (beyondNodeAuthority && qualifies) eligibleEditRefusals++;
+                if(progressWork!=null)progressWork.observeProposalNodeDisplacement(displacementMeters,beyondNodeAuthority);
+                existingNodeOutsideRadius |= beyondNodeAuthority;
+                outside|=beyondNodeAuthority;
             }
             if(outside)extra.add(new FinalGeometryEvaluator.Finding(FinalGeometryEvaluator.FindingCode.PROTECTED_ASSIGNMENT_MISMATCH,
                 FinalGeometryEvaluator.Severity.HARD_BLOCK,i,i,0));
@@ -231,6 +270,10 @@ public final class ParentBackedComposer {
         for(String finding:topology.findingCodes())extra.add(new FinalGeometryEvaluator.Finding(
             finding.contains("review-required")?FinalGeometryEvaluator.FindingCode.INDEPENDENT_CONTEXT_CONTACT:FinalGeometryEvaluator.FindingCode.PREJUNCTION_CROSSING,
             finding.contains("review-required")?FinalGeometryEvaluator.Severity.REVIEW:FinalGeometryEvaluator.Severity.HARD_BLOCK,0,candidate.points().size()-1,0));
+        boolean overridableEditRefusal = eligibleEditRefusals > 0 && editOverride.isEmpty()
+                && quality.disposition() != FinalGeometryEvaluator.Disposition.HARD_BLOCKED
+                && extra.stream().filter(finding -> finding.severity() == FinalGeometryEvaluator.Severity.HARD_BLOCK)
+                    .count() == eligibleEditRefusals;
         if(!extra.isEmpty()) {
             var findings=new ArrayList<>(quality.findings());findings.addAll(extra);
             var disposition=findings.stream().peek(meteredValue -> PostprocessingValidationWork.visit()).anyMatch(f->f.severity()==FinalGeometryEvaluator.Severity.HARD_BLOCK)?FinalGeometryEvaluator.Disposition.HARD_BLOCKED:FinalGeometryEvaluator.Disposition.REVIEW_REQUIRED;
@@ -238,7 +281,7 @@ public final class ParentBackedComposer {
         }
         if(graph==null) {
             cancellation.checkpoint();
-            return new Assessed(candidate,quality,topology.findingCodes(),List.of());
+            return new Assessed(candidate,quality,topology.findingCodes(),List.of(),overridableEditRefusal,existingNodeOutsideRadius);
         }
         var after=graph.after();var replacement=graph.replacement();var disconnections=graph.disconnections();
         var copies=new ArrayList<CopyAssessment>();
@@ -252,13 +295,14 @@ public final class ParentBackedComposer {
                 destinationAfter instanceof DetachedNode node?Optional.of(node):Optional.empty(),context));
         }
         }
-        cancellation.checkpoint();return new Assessed(candidate,quality,topology.findingCodes(),copies);
+        cancellation.checkpoint();return new Assessed(candidate,quality,topology.findingCodes(),copies,overridableEditRefusal&&copies.isEmpty(),existingNodeOutsideRadius);
     }
+
 
     private ModernSingleWayEditPlanAdapter.FinalTopologyAssessment requireSmoothingTrialTopology(
             SmoothingModels.Parent smoothingParent,Composed candidate,EvidenceSnapshot evidence,CancellationProbe cancellation) {
         var parent=smoothingParent.reference();
-        var root=parent.root();
+        var root=parent.editAuthority();
         if(!root.request().permissions().sharedNodeDisconnectionIntent().isEmpty()) {
             throw new IllegalArgumentException("Smoothing cannot create disconnected junction copies");
         }
@@ -288,7 +332,7 @@ public final class ParentBackedComposer {
             SharedNodeDisconnectionPlanner.Authority disconnections) { }
     private static TopologyDraft topologyDraft(ParentTraceReference parent,Composed candidate,
             EvidenceSnapshot evidence,CancellationProbe cancellation,boolean smoothing) {
-        var root=parent.root();
+        var root=parent.editAuthority();
         var way=(DetachedWay)root.network().primitives().get(root.request().selectedWayKey());
         var after=new LinkedHashMap<>(root.network().primitives());var replacement=new ArrayList<PrimitiveKey>();
         var disconnections=SharedNodeDisconnectionPlanner.forRequest(root.request(),root.network());
@@ -313,7 +357,8 @@ public final class ParentBackedComposer {
         after.put(way.key(),new DetachedWay(way.key(),whole,way.tags(),false,true));
         return new TopologyDraft(after,replacement,disconnections);
     }
-    private static double distanceToPolyline(MetricPoint point,List<MetricPoint> polyline) {
+    /** Distance in the frozen metric frame to the original selected polyline. */
+    public static double distanceToPolyline(MetricPoint point,List<MetricPoint> polyline) {
         double best=Double.POSITIVE_INFINITY;
         for(int i=1;i<polyline.size();i++) {
             PostprocessingValidationWork.visit();
@@ -326,8 +371,8 @@ public final class ParentBackedComposer {
     /** Final assembly proof, distinct from permission to run inference over a reference. */
     public static void requireFrozenGeometryPreserved(ParentTraceReference parent,Composed candidate) {
         parent.requireComplete();
-        var proof=parent.root().frozenGeometryProof().orElseThrow(()->new IllegalArgumentException("Frozen composition authority is unavailable"));
-        var way=(DetachedWay)parent.root().network().primitives().get(parent.root().request().selectedWayKey());
+        var proof=parent.editAuthority().frozenGeometryProof().orElseThrow(()->new IllegalArgumentException("Frozen composition authority is unavailable"));
+        var way=(DetachedWay)parent.editAuthority().network().primitives().get(parent.editAuthority().request().selectedWayKey());
         for(var range:proof.ranges()) {
             int first=Math.max(range.firstIndex(),parent.originalRange().firstIndex()),last=Math.min(range.lastIndex(),parent.originalRange().lastIndex());
             if(first>last)continue;
@@ -348,8 +393,8 @@ public final class ParentBackedComposer {
                 // The Precise parent may have removed an ordinary original vertex already.
                 // Its exact arc position and curve still have to match. The captured
                 // protection contract and Move mode additionally require the original ID.
-                boolean needsOriginalId=parent.root().request().geometryMode()==AlignmentMode.MOVE_EXISTING_NODES
-                        ||!parent.root().network().closure().removableExistingNodeKeys().contains(key);
+                boolean needsOriginalId=parent.editAuthority().request().geometryMode()==AlignmentMode.MOVE_EXISTING_NODES
+                        ||!parent.editAuthority().network().closure().removableExistingNodeKeys().contains(key);
                 if(needsOriginalId) {
                     int vertex=arc.fraction()==0?arc.parentEdge():arc.fraction()==1?arc.parentEdge()+1:-1;
                     var id=new FinalRoutePointId.ExistingWayNodeOccurrence(way.key(),key,occurrence);

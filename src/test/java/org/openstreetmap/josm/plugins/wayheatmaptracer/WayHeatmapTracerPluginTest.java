@@ -21,6 +21,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.openstreetmap.josm.actions.JosmAction;
 import org.openstreetmap.josm.gui.MainApplication;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.actions.AlignWayAction;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.actions.ExportDiagnosticsAction;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.actions.GeometryCleanupSettingsAction;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.actions.SelectLongestSegmentAction;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.CenterlineCandidate;
@@ -68,6 +69,13 @@ class WayHeatmapTracerPluginTest {
             System.out.println("JOSM19555_PRECISE_SHORTCUT assignedKey=" + preciseShortcut.getAssignedKey()
                 + " assignedModifiers=" + preciseShortcut.getAssignedModifier() + " registryMatches=" + registryMatches);
             assertSame(actions.get(1), MainApplication.getRegisteredActionShortcut(preciseShortcut));
+            var export = actions.get(7);
+            var exportStroke = export.getShortcut().getKeyStroke();
+            var previewRoot = new javax.swing.JRootPane();
+            ExportDiagnosticsAction.bindToPreview(previewRoot);
+            var previewKey = previewRoot.getInputMap(javax.swing.JComponent.WHEN_IN_FOCUSED_WINDOW).get(exportStroke);
+            assertSame(export, previewRoot.getActionMap().get(previewKey),
+                "Focused previews must use the registered diagnostics action");
             assertEquals(preciseShortcut.getKeyStroke(), PublicGuiSmokeMain.entryStroke(
                 org.openstreetmap.josm.plugins.wayheatmaptracer.model.TrackerMode.LEGACY_THEN_B,
                 (AlignWayAction) actions.get(1)), "Dispatch the actual JOSM assignment");

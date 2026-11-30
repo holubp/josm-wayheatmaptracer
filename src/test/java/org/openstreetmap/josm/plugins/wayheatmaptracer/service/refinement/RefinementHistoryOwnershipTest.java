@@ -15,6 +15,25 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.Refine
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.TileHeatmapSampler.*;
 
 class RefinementHistoryOwnershipTest {
+    @Test void explicitPreciseRequestCannotPublishAnUnboundChild() throws Exception {
+        edt(() -> {
+            var session = session(AlignmentMode.MOVE_EXISTING_NODES);
+            var root = session.current();
+            var ticket = session.begin(TrackerMode.CORRIDOR_AWARE, AlignmentMode.PRECISE_SHAPE);
+            assertEquals(AlignmentMode.PRECISE_SHAPE, ticket.mode());
+            assertEquals(AlignmentMode.MOVE_EXISTING_NODES, session.effectiveMode());
+            var decoded = new OperationTicket(ticket.session(),ticket.sequence(),ticket.parent(),ticket.choice(),
+                ticket.engine(),ticket.mode(),ticket.kind(),ticket.smoothingInput(),ticket.preciseTransition());
+            assertEquals(ticket,decoded);
+            assertThrows(IllegalStateException.class,() -> session.reserve(decoded,1,4096));
+            assertFalse(publishReserved(session, ticket, child(ticket, "unbound-precise")));
+            session.workerSettled(ticket);
+            assertSame(root, session.current());
+            assertEquals(AlignmentMode.MOVE_EXISTING_NODES, session.begin(TrackerMode.CORRIDOR_AWARE).mode());
+            session.close();
+        });
+    }
+
     @Test void rootAuthorityBuffersCannotEscapeTheHistoryCap() throws Exception {
         edt(() -> {
             var authority=RefinementParentFixtures.authority(AlignmentMode.PRECISE_SHAPE);

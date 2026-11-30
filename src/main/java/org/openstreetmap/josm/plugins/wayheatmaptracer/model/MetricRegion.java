@@ -52,7 +52,13 @@ public final class MetricRegion {
 
     /** Groups immutable axis bounds in original polygon order for repeated guarded queries. */
     public YMembershipIndex prepareGroupedYMembership(CancellationProbe cancellation,LongConsumer admission) {
-        return prepareYMembership(cancellation,admission,null,groupedMembershipLeafCount());
+        return prepareGroupedYMembership(cancellation, admission, null);
+    }
+
+    /** Prepares grouped bounds with the same attempt ownership as the ordinary index. */
+    public YMembershipIndex prepareGroupedYMembership(CancellationProbe cancellation, LongConsumer admission,
+            AttemptMemoryLedger.Owner owner) {
+        return prepareYMembership(cancellation, admission, owner, groupedMembershipLeafCount());
     }
 
     private YMembershipIndex prepareYMembership(CancellationProbe cancellation,LongConsumer admission,

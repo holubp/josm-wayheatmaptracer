@@ -48,6 +48,7 @@ final class RefinementActionDiagnostics {
     private final TrackerMode engine;
     private final RefinementControls.Strength strength;
     private final AlignmentMode mode;
+    private final AlignmentMode requestedMode;
     private final String sourceKind;
     private final String sourceHash;
     private final Choice displayed;
@@ -65,12 +66,14 @@ final class RefinementActionDiagnostics {
     record WorkerObservation(String phase, boolean entered, boolean returned, OptionalInt calls) { }
     private ParentTraceReference.EnvelopeRefusal envelopeRefusal;
     private RefinementAttemptDiagnostics.FailureFacts failure;
+    private RefinementPipeline.ShapeRefusal shapeRefusal;
 
     RefinementActionDiagnostics(TrackerMode engine, RefinementControls.Strength strength,
-            AlignmentMode mode, String sourceKind, String sourceHash, Choice displayed) {
+            AlignmentMode mode, AlignmentMode requestedMode, String sourceKind, String sourceHash, Choice displayed) {
         this.engine = engine;
         this.strength = strength;
         this.mode = Objects.requireNonNull(mode);
+        this.requestedMode = requestedMode == null ? mode : requestedMode;
         this.sourceKind = Objects.requireNonNull(sourceKind);
         this.sourceHash = sourceHash;
         this.displayed = displayed;
@@ -105,11 +108,16 @@ final class RefinementActionDiagnostics {
         if (finished != null) return;
         observedFailure(error);
         cause = stale || staleSource ? "STALE" : cancelled || failure.kind() == RefinementAttemptDiagnostics.FailureKind.CANCELLED
-            ? "CANCELLED" : envelopeRefusal != null ? "PARENT_OUTSIDE_EDIT_ENVELOPE"
+            ? "CANCELLED" : error instanceof ModernReviewRoot.ShapeOnlyRoot ? "PRECISE_SHAPE_REQUIRED"
+            : envelopeRefusal != null ? "PARENT_OUTSIDE_EDIT_ENVELOPE"
             : failure.resourceLimited() ? "RESOURCE_LIMIT" : failure.refusalReason().isPresent()
             ? "SESSION_REFUSAL" : failure.kind() == RefinementAttemptDiagnostics.FailureKind.EXECUTOR_REJECTED
             ? "EXECUTOR_REJECTED" : "FAILED";
         finished = System.nanoTime();
+    }
+
+    void shapeRefusal(RefinementPipeline.ShapeRefusal refusal) {
+        shapeRefusal = refusal;
     }
 
     void settle(RefinementAttemptDiagnostics.Phase completedPhase, RefinementAttemptDiagnostics.Publication completedPublication,
@@ -136,7 +144,7 @@ final class RefinementActionDiagnostics {
             : calls;
         var value = Json.createObjectBuilder().add("schema", 1).add("attempt", id.toString())
             .add("operation", strength == null ? "REFINE" : "SMOOTH")
-            .add("geometryMode", mode.name()).add("sourceKind", sourceKind)
+            .add("geometryMode", mode.name()).add("requestedGeometryMode", requestedMode.name()).add("sourceKind", sourceKind)
             .add("phase", observedPhase).add("cause", terminalCause)
             .add("elapsedWallNanoseconds", Math.max(0, (finished == null ? System.nanoTime() : finished) - started));
         nullable(value, "requestedEngine", engine == null ? null : engine.name());
@@ -149,6 +157,13 @@ final class RefinementActionDiagnostics {
         if (parent == null) value.addNull("parent"); else value.add("parent", parent.json());
         if (parentGeometry == null) value.addNull("parentGeometry");
         else value.add("parentGeometry", Json.createObjectBuilder().add("artifact", parentGeometry.name()).add("sha256", parentGeometry.sha256()));
+        if (shapeRefusal != null) {
+            value.add("candidateRefusal", Json.createObjectBuilder()
+                .add("reason", shapeRefusal.reason().name())
+                .add("candidateId", shapeRefusal.candidateId())
+                .add("palette", shapeRefusal.source().palette())
+                .add("mapping", shapeRefusal.source().mapping()));
+        }
         if (observedCalls.isEmpty()) value.addNull("nativeCalls");
         else value.add("nativeCalls", observedCalls.getAsInt());
         if (running && sentToWorker && !observation.entered() && !observation.returned()) value.addNull("nativeEngineEntered");

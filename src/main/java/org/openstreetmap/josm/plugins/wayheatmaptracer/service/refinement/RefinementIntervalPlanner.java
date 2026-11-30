@@ -17,7 +17,7 @@ public final class RefinementIntervalPlanner {
     }
     public List<Interval> plan(ParentTraceReference parent) {
         Objects.requireNonNull(parent);
-        var root=parent.root();var network=root.network();var way=(DetachedWay)network.primitives().get(root.request().selectedWayKey());
+        var root=parent.editAuthority();var network=root.network();var way=(DetachedWay)network.primitives().get(root.request().selectedWayKey());
         var selected=parent.originalRange();
         var editable=network.closure().editableWayOccurrences().getOrDefault(way.key(),List.of());
         var proof=root.frozenGeometryProof();var frozen=proof.map(RefinementRootAuthority.FrozenGeometryProof::ranges).orElse(List.of());

@@ -5,6 +5,8 @@ import org.junit.jupiter.api.Test;
 import org.openstreetmap.josm.data.coor.LatLon;
 import org.openstreetmap.josm.data.osm.*;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.*;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.CorridorOptimizationParameters;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.DetachedScalarProfileSampler;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementModels.*;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.*;
 class RefinementRepairContractTest {
@@ -303,8 +305,19 @@ class RefinementRepairContractTest {
    var field=root.evidence().fields().get("native");
    long scratch=run.nativeRun().orElseThrow().corridorReceipt().orElseThrow().sampling().orElseThrow().materializationEstimateBytes()
        +65536L+2L*(5L*field.width()*field.height()+(long)(field.width()-1)*(field.height()-1));
-   assertEquals(cap-scratch-parent.bindingScratchBytes(root.evidence()),owner.currentBytes(),
-       "Competing and tracker/domain charges persist after sampler, certificate and validation scratch settle");
+   var request=run.request();
+   var input=request.corridorInput().orElseThrow();
+   var profiles=new DetachedScalarProfileSampler().sampleRadiusThree(root.evidence(),"native",
+       input.profileLocations(),request.permissions().ordinaryRadiusMeters(),input.lateralStepMeters(),
+       CancellationProbe.NONE,request.profileChainage().sourceOriginGroundMeters()).profiles().levelZeroProfiles();
+   long samples=profiles.stream().mapToLong(row->row.intensitySamples().size()).sum();
+   long states=CorridorOptimizationParameters.defaults().maxOffsetStates();
+   // The refusal retains no original domain or bridge. Include its temporary
+   // row and bridge admission in the exact settlement balance.
+   long trackDomain=65536L+256L*samples+profiles.size()*(4096L+256L*states)
+       +states*states*256L*(16+2);
+   assertEquals(cap-scratch-trackDomain-parent.bindingScratchBytes(root.evidence()),owner.currentBytes(),
+       "Competing and tracker charges survive after temporary sampling, binding and track-domain charges settle");
    assertEquals(cap,ledger.peakBytes());
   }
   assertEquals(0,ledger.currentBytes());

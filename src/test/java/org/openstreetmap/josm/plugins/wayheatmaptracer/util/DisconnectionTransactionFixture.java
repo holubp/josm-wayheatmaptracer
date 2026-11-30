@@ -31,7 +31,6 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.model.SharedNodeDisconnec
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.TrackerMode;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.LiveBPreviewService;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.snapshot.LiveNetworkSnapshotValidator;
-import org.openstreetmap.josm.plugins.wayheatmaptracer.service.snapshot.NetworkSnapshotCapture;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.CancellationProbe;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.ModernSingleWayEditPlanAdapter;
 
@@ -97,11 +96,9 @@ record DisconnectionTransactionFixture(DataSet data, Way selected, List<Node> or
         AlignmentEditPlan plan = assessment.plan().orElseThrow();
         assertEquals(2, plan.disconnectedOccurrenceReplacements().size());
         assertEquals(partialBoundary ? 2 : 0, plan.after().proposedPortReplacements().size());
-        AtomicReference<NetworkSnapshotCapture.CapturedSnapshot> receipt = new AtomicReference<>();
-        V022AtomicApplyTest.onEdt(() -> receipt.set(NetworkSnapshotCapture.captureBound(
-                data, captured.get().specification())));
+        var receipt = captured.get().originalReceipt().orElseThrow();
         return new DisconnectionTransactionFixture(data, selected, List.copyOf(nodes), List.copyOf(receivers),
-                plan, new LiveNetworkSnapshotValidator(receipt.get(), plan,
+                plan, new LiveNetworkSnapshotValidator(receipt, plan,
                         () -> plan.before().sourceGeneration()), captured.get(), raster, epoch);
     }
 

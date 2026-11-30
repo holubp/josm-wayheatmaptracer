@@ -7,6 +7,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 
 /**
@@ -19,6 +20,7 @@ import java.util.Set;
  */
 public final class AttemptMemoryLedger {
     public static final long MAX_BYTES = 256L * 1024L * 1024L;
+    public static final long MAX_RETRY_BYTES = 2 * MAX_BYTES;
 
     private static final long OBJECT_HEADER_BYTES = 16;
     private static final long ARRAY_HEADER_BYTES = 16;
@@ -28,9 +30,10 @@ public final class AttemptMemoryLedger {
     private final long limitBytes;
     private Map<IdentityKey, Charge> charges = new HashMap<>();
     private Thread exchangePreflight;
-    private long currentBytes;
-    private long peakBytes;
+    private volatile long currentBytes;
+    private volatile long peakBytes;
     private Owner root;
+    private Owner retryOwner;
 
     /** Creates a testable ledger whose cap may be reduced, but never raised above production. */
     public AttemptMemoryLedger(long limitBytes) {
@@ -45,6 +48,7 @@ public final class AttemptMemoryLedger {
         return new AttemptMemoryLedger(MAX_BYTES);
     }
 
+    /** Ordinary admission ceiling, regardless of any confirmed retry scope. */
     public long limitBytes() {
         return limitBytes;
     }
@@ -55,7 +59,7 @@ public final class AttemptMemoryLedger {
         if (root != null) {
             throw new IllegalStateException("attempt root owner already created");
         }
-        root = new Owner(this, null, "attempt");
+        root = new Owner(this, null, "attempt", limitBytes);
         return root;
     }
 
@@ -68,6 +72,17 @@ public final class AttemptMemoryLedger {
     public synchronized long peakBytes() {
         return peakBytes;
     }
+
+    /** Approximate display values without waiting for a reservation exchange on the worker. */
+    public UsageObservation observeUsage() {
+        long current = currentBytes;
+        return new UsageObservation(current, Math.max(current, peakBytes), limitBytes);
+    }
+
+    public record UsageObservation(long currentBytes, long peakBytes, long limitBytes) { }
+
+    /** Factual live bytes, effective cap and requested change at one refused admission. */
+    public record AdmissionRefusal(long requestedBytes, long currentBytes, long limitBytes) { }
 
     /** Conservative aligned charge for a primitive or reference array. */
     public static long arrayBytes(long length, long elementBytes) {
@@ -98,7 +113,7 @@ public final class AttemptMemoryLedger {
     }
 
     private synchronized Reservation reserve(Owner owner, long bytes) {
-        return reserveWithin(owner,limitBytes,bytes);
+        return reserveWithin(owner, owner.limitBytes, bytes);
     }
     private synchronized Reservation reserveWithin(Owner owner,long maximumAttemptBytes,long bytes) {
         rejectExchangeMutation();
@@ -106,9 +121,9 @@ public final class AttemptMemoryLedger {
         if (bytes < 0 || maximumAttemptBytes<0) {
             throw new IllegalArgumentException("reservation bytes must be non-negative");
         }
-        long effectiveLimit=Math.min(limitBytes,maximumAttemptBytes);
+        long effectiveLimit = Math.min(owner.limitBytes, maximumAttemptBytes);
         if (bytes > effectiveLimit - currentBytes) {
-            throw new ResourceLimitException(bytes, currentBytes, effectiveLimit);
+            throw limited(owner, bytes, effectiveLimit);
         }
         currentBytes = Math.addExact(currentBytes, bytes);
         peakBytes = Math.max(peakBytes, currentBytes);
@@ -162,6 +177,7 @@ public final class AttemptMemoryLedger {
         if (owner.leases.containsKey(charge)) {
             throw new IllegalStateException("owner already retains this identity");
         }
+        checkLeasePublication(owner, owner, charge);
         charge.references = Math.addExact(charge.references, 1);
         MemoryLease lease = new MemoryLease(this, owner, identity, charge);
         owner.leases.put(charge, lease);
@@ -230,6 +246,9 @@ public final class AttemptMemoryLedger {
                     throw new IllegalStateException("identity has inconsistent retained-memory charges");
                 }
             }
+            if (existing == null) {
+                checkLeasePublication(source, destination, charge);
+            }
             int discarded = existing == null ? leases.size() - 1 : leases.size();
             if (charge.references <= discarded) {
                 throw new IllegalStateException("memory lease reference count underflow during transfer");
@@ -258,6 +277,41 @@ public final class AttemptMemoryLedger {
                 discarded.active = false;
             }
         }
+    }
+
+    private void checkLeasePublication(Owner source, Owner destination, Charge charge) {
+        // With one elevated subtree, every owner outside it retains the ordinary ceiling.
+        // At an elevated total, sharing an ordinary-pinned identity cannot extend elevated retention.
+        if (currentBytes > destination.limitBytes && !hasOrdinaryLease(root, charge)) {
+            throw limited(source, 0, destination.limitBytes);
+        }
+    }
+
+    private ResourceLimitException limited(Owner owner, long requestedBytes, long refusalLimitBytes) {
+        return limited(owner, requestedBytes, currentBytes, refusalLimitBytes);
+    }
+
+    private ResourceLimitException limited(Owner owner, long requestedBytes, long baseBytes, long refusalLimitBytes) {
+        var refusal = new AdmissionRefusal(requestedBytes, baseBytes, refusalLimitBytes);
+        for (Owner ancestor = owner; ancestor != null; ancestor = ancestor.parent) {
+            ancestor.lastRefusal = refusal;
+        }
+        return new ResourceLimitException(requestedBytes, baseBytes, refusalLimitBytes, peakBytes);
+    }
+
+    private boolean hasOrdinaryLease(Owner owner, Charge charge) {
+        if (owner == retryOwner) {
+            return false;
+        }
+        if (owner.leases.containsKey(charge)) {
+            return true;
+        }
+        for (Owner child : owner.children) {
+            if (hasOrdinaryLease(child, charge)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void rejectExchangeMutation() {
@@ -315,7 +369,9 @@ public final class AttemptMemoryLedger {
             boolean outside=existing!=null&&existing.references>references.getOrDefault(existing,0);
             if(outside&&existing.bytes!=bytes)throw new IllegalArgumentException("Retained group conflicts with an existing co-owned charge");
             long added=outside?0:bytes;long base=currentBytes-reclaimable;
-            if(added>limitBytes-base)throw new ResourceLimitException(added-reclaimable,currentBytes,limitBytes);
+            if (added > destination.limitBytes - base) {
+                throw limited(source, added, base, destination.limitBytes);
+            }
             post=Math.addExact(base,added);
             stagedCharges=new HashMap<>();
             for(var entry:charges.entrySet()) {
@@ -341,8 +397,8 @@ public final class AttemptMemoryLedger {
         for(int index=0;index<reservations.size();index++)reservations.get(index).state=Reservation.State.CLOSED;
         for(int index=0;index<leases.size();index++){var lease=leases.get(index);lease.active=false;lease.charge.references--;}
         for(int index=owners.size()-1;index>=0;index--) {
-            var owner=owners.get(index);owner.reservations.clear();owner.leases.clear();owner.children.clear();owner.closed=true;
-            if(owner.parent!=null)owner.parent.children.remove(owner);
+            var owner=owners.get(index);owner.reservations.clear();owner.leases.clear();
+            retireOwner(owner);
         }
         if(addReference)retainedCharge.references++;
         charges=stagedCharges;destination.leases=stagedDestination;currentBytes=post;peakBytes=Math.max(peakBytes,post);
@@ -370,10 +426,17 @@ public final class AttemptMemoryLedger {
         for (MemoryLease lease : List.copyOf(owner.leases.values())) {
             close(lease);
         }
+        retireOwner(owner);
+    }
+
+    private void retireOwner(Owner owner) {
         owner.closed = true;
         owner.children.clear();
         if (owner.parent != null) {
             owner.parent.children.remove(owner);
+        }
+        if (owner == retryOwner) {
+            retryOwner = null;
         }
     }
 
@@ -410,29 +473,73 @@ public final class AttemptMemoryLedger {
         private final AttemptMemoryLedger ledger;
         private final Owner parent;
         private final String name;
+        private final long limitBytes;
         private final Set<Owner> children = Collections.newSetFromMap(new IdentityHashMap<>());
         private final Set<Reservation> reservations = Collections.newSetFromMap(new IdentityHashMap<>());
         private Map<IdentityKey, MemoryLease> leases = new HashMap<>();
         private boolean closed;
+        private volatile AdmissionRefusal lastRefusal;
 
-        private Owner(AttemptMemoryLedger ledger, Owner parent, String name) {
+        private Owner(AttemptMemoryLedger ledger, Owner parent, String name, long limitBytes) {
             this.ledger = ledger;
             this.parent = parent;
             this.name = name;
+            this.limitBytes = limitBytes;
         }
 
         public Owner child(String childName) {
+            validateChildName(childName);
+            synchronized (ledger) {
+                ledger.rejectExchangeMutation();
+                ensureOpen();
+                return addChild(childName, limitBytes);
+            }
+        }
+
+        /**
+         * Opens the sole elevated scope for a confirmed retry on this shared ledger.
+         * Close it when the retry settles. Its descendants inherit the absolute shared
+         * ceiling, and live charges outside the scope still count toward that ceiling.
+         */
+        public Owner confirmedRetryChild(String childName, long retryLimitBytes) {
+            validateChildName(childName);
+            synchronized (ledger) {
+                ledger.rejectExchangeMutation();
+                ensureOpen();
+                if (retryLimitBytes <= ledger.limitBytes || retryLimitBytes > MAX_RETRY_BYTES) {
+                    throw new IllegalArgumentException("retry limit must exceed the ordinary limit and be at most "
+                            + MAX_RETRY_BYTES);
+                }
+                if (ledger.retryOwner != null) {
+                    throw new IllegalStateException("a confirmed retry scope is already open");
+                }
+                Owner retry = addChild(childName, retryLimitBytes);
+                ledger.retryOwner = retry;
+                return retry;
+            }
+        }
+
+        private static void validateChildName(String childName) {
             Objects.requireNonNull(childName, "childName");
             if (childName.isBlank()) {
                 throw new IllegalArgumentException("childName must not be blank");
             }
-            synchronized (ledger) {
-                ledger.rejectExchangeMutation();
-                ensureOpen();
-                Owner child = new Owner(ledger, this, childName);
-                children.add(child);
-                return child;
-            }
+        }
+
+        private Owner addChild(String childName, long childLimitBytes) {
+            Owner child = new Owner(ledger, this, childName, childLimitBytes);
+            children.add(child);
+            return child;
+        }
+
+        /** Returns this owner's admission ceiling for total live bytes on the shared ledger. */
+        public long limitBytes() {
+            return limitBytes;
+        }
+
+        /** Most recent admission refusal in this subtree, including after the scope closes. */
+        public Optional<AdmissionRefusal> lastAdmissionRefusal() {
+            return Optional.ofNullable(lastRefusal);
         }
 
         public Reservation reserve(long bytes) {
@@ -450,7 +557,7 @@ public final class AttemptMemoryLedger {
         public long retainedExchangeEntries(Owner destination) {
             return ledger.retainedExchangeEntries(this,destination);
         }
-        /** Atomic tighter total-attempt admission; never raises the attempt's production cap. */
+        /** Atomic tighter total-attempt admission within this owner's ceiling. */
         public Reservation reserveWithin(long maximumAttemptBytes,long bytes) {
             return ledger.reserveWithin(this,maximumAttemptBytes,bytes);
         }
@@ -618,12 +725,15 @@ public final class AttemptMemoryLedger {
         private final long currentBytes;
         private final long limitBytes;
 
-        private ResourceLimitException(long requestedBytes, long currentBytes, long limitBytes) {
+        private final long observedPeakBytes;
+
+        private ResourceLimitException(long requestedBytes, long currentBytes, long limitBytes, long observedPeakBytes) {
             super("attempt memory limit exceeded: current=" + currentBytes + ", requested="
                     + requestedBytes + ", limit=" + limitBytes);
             this.requestedBytes = requestedBytes;
             this.currentBytes = currentBytes;
             this.limitBytes = limitBytes;
+            this.observedPeakBytes = observedPeakBytes;
         }
 
         public long requestedBytes() {
@@ -636,6 +746,10 @@ public final class AttemptMemoryLedger {
 
         public long limitBytes() {
             return limitBytes;
+        }
+
+        long observedPeakBytes() {
+            return observedPeakBytes;
         }
     }
 }

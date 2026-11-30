@@ -5,6 +5,7 @@ import java.util.*;
 import org.junit.jupiter.api.Test;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.*;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.FinalGeometryEvaluator;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.GeometryWorkContext;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementModels.*;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.*;
 
@@ -50,6 +51,38 @@ class ParentBackedComposerTest {
         var result=new ParentBackedComposer().compose("move",parent,List.of(choice(parent,new OccurrenceRange(1,3),54)));
         assertEquals(List.of(0,1,2,3,4),result.pointIds().stream().map(i->((FinalRoutePointId.ExistingWayNodeOccurrence)i).originalOccurrenceIndex()).toList());
         for(int i=0;i<5;i++)assertEquals(result.points().get(i),result.assignments().get(result.pointIds().get(i)));
+    }
+    @Test void observesOriginalNodeDisplacementEvenWhenProposalExceedsMovementAuthority() {
+        var parent=parent(AlignmentMode.MOVE_EXISTING_NODES);
+        var evidence=parent.root().evidence();
+        var image=ImageCostField.fromEvidence(evidence,"native");
+        var composer=new ParentBackedComposer();
+        var range=new OccurrenceRange(1,3);
+        var ordinary=choice(parent,range,54);
+        // Slide along the original path while remaining close to it. Only comparison
+        // to the assigned node's own original coordinate exceeds the 8 m limit.
+        var points=new ArrayList<>(ordinary.points());
+        points.set(1,new MetricPoint(91,50));
+        var excessive=new ParentBackedComposer.Choice(ordinary.reference(),points,ordinary.pointIds(),
+                ordinary.correspondence(),"excessive",ordinary.palette());
+        try(var owner=AttemptMemoryLedger.production().rootOwner()) {
+            long visitLimit=LegacyRefinementWorkflow.SourcePreparationControl.production().refinementVisits();
+            var work=new GeometryWorkContext(visitLimit,AttemptMemoryLedger.MAX_BYTES,Long.MAX_VALUE,
+                    CancellationProbe.NONE,owner);
+            var phase=work.phaseView(visitLimit);
+            assertTrue(work.observedMaxProposalNodeDisplacementMeters().isEmpty());
+            assertFalse(work.observedProposalNodeDisplacementRefusal());
+            var blocked=composer.assessPostprocessed(parent,composer.compose("excessive",parent,List.of(excessive)),
+                    evidence,image,phase,CancellationProbe.NONE);
+            assertEquals(FinalGeometryEvaluator.Disposition.HARD_BLOCKED,blocked.quality().disposition());
+            assertTrue(blocked.quality().has(FinalGeometryEvaluator.FindingCode.PROTECTED_ASSIGNMENT_MISMATCH));
+            assertEquals(11,work.observedMaxProposalNodeDisplacementMeters().orElseThrow(),1e-7);
+            assertTrue(work.observedProposalNodeDisplacementRefusal());
+            composer.assessPostprocessed(parent,composer.compose("smaller",parent,List.of(ordinary)),
+                    evidence,image,work,CancellationProbe.NONE);
+            assertEquals(11,phase.observedMaxProposalNodeDisplacementMeters().orElseThrow(),1e-7);
+            assertTrue(phase.observedProposalNodeDisplacementRefusal());
+        }
     }
     @Test void retainedPreciseFractionIsNotRecomputedWhenItsWholeEdgeSurvives() {
         var source=parent(AlignmentMode.PRECISE_SHAPE);

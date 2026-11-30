@@ -146,6 +146,12 @@ public final class ApplyAlignmentEditPlanCommand extends Command {
         this.description = requireText(description, "description");
         this.mutationProbe = Objects.requireNonNull(mutationProbe, "mutationProbe");
         this.lockedValidator = lockedValidator;
+        if (plan.moveChordFacts() != null) {
+            var network = lockedValidator instanceof LiveNetworkSnapshotValidator live ? live
+                    : lockedValidator instanceof SourcePreparedApplyValidator prepared ? prepared.network() : null;
+            if (network == null) throw new IllegalArgumentException("Move chord command requires locked live recapture");
+            network.requireMoveChordCommand(dataSet, plan);
+        }
         this.notificationWarning = Objects.requireNonNull(notificationWarning, "notificationWarning");
         if (plan.validation().disposition() == ValidationReport.Disposition.HARD_BLOCKED) {
             throw new IllegalArgumentException("A structurally blocked alignment plan cannot be applied");

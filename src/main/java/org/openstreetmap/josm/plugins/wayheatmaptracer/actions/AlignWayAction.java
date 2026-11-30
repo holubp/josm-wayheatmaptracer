@@ -1124,6 +1124,7 @@ public class AlignWayAction extends JosmAction {
         boolean[] rebuildingChoices={false};
         JDialog dialog = new JDialog(MainApplication.getMainFrame(),
                 tr("Interval Alignment Preview"), false);
+        ExportDiagnosticsAction.bindToPreview(dialog.getRootPane());
         JPanel panel = new JPanel(new BorderLayout(4,4));
         JPanel body=new JPanel(new BorderLayout(4,4));
         JPanel footer=new JPanel(new BorderLayout(4,4));
@@ -1379,8 +1380,8 @@ public class AlignWayAction extends JosmAction {
                     completed[0]=true;dialog.dispose();overlay.hide();return;
                 }
                 AlignmentEditPlan currentPlan = state.currentPlanForApply();
-                NetworkSnapshotCapture.CapturedSnapshot receipt = computed.captured().originalReceipt().orElseGet(()->NetworkSnapshotCapture.captureBound(
-                        dataSet, computed.captured().specification()));
+                NetworkSnapshotCapture.CapturedSnapshot receipt = computed.captured().originalReceipt().orElseGet(() -> NetworkSnapshotCapture.captureNativeBound(
+                        dataSet, computed.captured().specification(), computed.captured().geometryMode()));
                 var generation=detachedNativeCommandGeneration(computed.captured(),previewSourceOwner,detachedCommandContext(dataSet,computed.captured().managedRaster()==null?imageryLayer:null,computed.captured().managedRaster()!=null?previewSourceOwner:null));
                 LiveNetworkSnapshotValidator network = new LiveNetworkSnapshotValidator(receipt,
                         currentPlan,generation);
@@ -1512,6 +1513,7 @@ public class AlignWayAction extends JosmAction {
             var source = computed.captured().disconnectionSource();
             if (source == null) throw new IllegalStateException("The original pre-island source is unavailable; run a new slide.");
             JDialog chooser = new JDialog(preview, tr("Disconnect selected way at shared nodes"), false);
+            ExportDiagnosticsAction.bindToPreview(chooser.getRootPane());
             var buttons = disconnectionChooserControls(source, computed.request().selectedWayKey(),
                     computed.request().selectedRange(), current, () -> {
                         if (!livePreviewSession.isCurrentWindow(owner, preview, activePreviewDialog,
@@ -1847,6 +1849,7 @@ public class AlignWayAction extends JosmAction {
         JDialog dialog = new JDialog(MainApplication.getMainFrame(),
                 tr("{0} Alignment Preview",
                         livePreviewEngineLabel(slideConfig.heatmap().trackerMode())), false);
+        ExportDiagnosticsAction.bindToPreview(dialog.getRootPane());
         dialog.setContentPane(panel);
         dialog.setDefaultCloseOperation(JDialog.DISPOSE_ON_CLOSE);
         packReviewDialog(dialog);
@@ -2890,8 +2893,8 @@ public class AlignWayAction extends JosmAction {
         if (review == null || !(review.equals(current) || review.matches(current)) || !review.canApply()) {
             throw new IllegalStateException("The reviewed candidate plan is stale");
         }
-        NetworkSnapshotCapture.CapturedSnapshot receipt = computed.captured().originalReceipt().orElseGet(()->NetworkSnapshotCapture.captureBound(
-                dataSet, computed.captured().specification()));
+        NetworkSnapshotCapture.CapturedSnapshot receipt = computed.captured().originalReceipt().orElseGet(() -> NetworkSnapshotCapture.captureNativeBound(
+                dataSet, computed.captured().specification(), computed.captured().geometryMode()));
         LiveNetworkSnapshotValidator network = new LiveNetworkSnapshotValidator(receipt, plan, sourceGeneration);
         LockedApplyValidator validator = Objects.requireNonNull(validatorFactory.apply(network, plan),
                 "locked validator");
@@ -4006,7 +4009,7 @@ public class AlignWayAction extends JosmAction {
             new RefinementControls.Availability(true, ""),
             new RefinementControls.Availability(false, tr("This is the first preview stage.")),
             new RefinementControls.Availability(false, tr("There is no later preview stage.")),
-            noRefinement, noRefinement, noSmoothing));
+            noRefinement, noRefinement, noSmoothing, owner.originalConfig().heatmap().alignmentMode(), Optional.empty()));
     }
 
     private void showNativeRefinementDisplay(SelectionContext selection,LegacyRefinementWorkflow.Display displayed,String projectionCode) {
@@ -4080,23 +4083,83 @@ public class AlignWayAction extends JosmAction {
             java.util.concurrent.ForkJoinPool.commonPool(),320,320).port();
     }
     private void attachRefinementLifecycle(JDialog review,LegacyRefinementWorkflow owner) {
+        owner.attachLimitConfirmation(offer -> {
+            var dialog = new org.openstreetmap.josm.plugins.wayheatmaptracer.ui.RefinementLimitConfirmation(
+                review, offer.description(), offer.confirm(), offer.cancel());
+            ExportDiagnosticsAction.bindToPreview(dialog.getRootPane());
+            dialog.setVisible(true);
+            return dialog::dispose;
+        });
         var progress=new JDialog(MainApplication.getMainFrame(),tr("Updating heatmap result"),false);
         progress.setName("refinement-progress");
+        ExportDiagnosticsAction.bindToPreview(progress.getRootPane());
         progress.getRootPane().putClientProperty("wayheatmaptracer.refinementOwner",owner);
-        var status=new JTextArea(tr("Updating the selected result. The map and diagnostics menu remain available."),3,42);
+        var status=new JTextArea(tr("Updating the selected result. The map and diagnostics menu remain available."),8,42);
         status.setEditable(false);status.setLineWrap(true);status.setWrapStyleWord(true);
+        status.setName("refinement-progress-metrics");
+        status.getAccessibleContext().setAccessibleName(tr("Refinement progress and resource use"));
         var cancel=new JButton(tr("Cancel"));cancel.setName("refinement-cancel");
-        Runnable cancelWork=()->{status.setText(tr("Cancelling; waiting for the current operation to settle."));owner.cancel();};
+        Runnable cancelWork=()->{
+            if (!cancel.isEnabled()) return;
+            cancel.setEnabled(false);
+            status.setText(tr("Cancelling. Waiting for the current operation to stop."));
+            owner.cancel();
+        };
         cancel.addActionListener(event->cancelWork.run());
+        long[] started={0L};
+        var timer=new javax.swing.Timer(400,event->{
+            if (!progress.isVisible()) return;
+            owner.liveProgress().ifPresent(snapshot->{
+                String content = formatRefinementProgress(snapshot, System.nanoTime() - started[0]);
+                if (!content.equals(status.getText())) status.setText(content);
+            });
+        });
+        timer.setCoalesce(true);
         var buttons=new JPanel(new java.awt.FlowLayout(java.awt.FlowLayout.TRAILING));buttons.add(cancel);
         var contents=new JPanel(new BorderLayout(4,4));contents.add(new JScrollPane(status),BorderLayout.CENTER);contents.add(buttons,BorderLayout.SOUTH);
         progress.setContentPane(contents);progress.setDefaultCloseOperation(JDialog.DO_NOTHING_ON_CLOSE);progress.pack();progress.setLocationRelativeTo(MainApplication.getMainFrame());
         progress.addWindowListener(new WindowAdapter(){@Override public void windowClosing(WindowEvent event){cancelWork.run();}});
-        review.addWindowListener(new WindowAdapter(){@Override public void windowClosed(WindowEvent event){progress.dispose();}});
+        review.addWindowListener(new WindowAdapter(){@Override public void windowClosed(WindowEvent event){timer.stop();progress.dispose();}});
         owner.attachLifecycle(new RefinementReviewLifecycle(()->review.setVisible(false),
             ()->{if(owner.ownsPublication()&&review.isDisplayable())review.setVisible(true);},
-            ()->{if(!owner.ownsPublication()||!review.isDisplayable())throw new IllegalStateException("The review owner is closed");status.setText(tr("Updating the selected result. The map and diagnostics menu remain available."));progress.setVisible(true);},
-            ()->progress.setVisible(false),message->{status.setText(message);}));
+            ()->{
+                if(!owner.ownsPublication()||!review.isDisplayable())throw new IllegalStateException("The review owner is closed");
+                started[0]=System.nanoTime();
+                cancel.setEnabled(true);
+                status.setText(tr("Updating the selected result. The map and diagnostics menu remain available."));
+                progress.setVisible(true);
+                timer.start();
+            },
+            ()->{timer.stop();progress.setVisible(false);},message->{status.setText(message);}));
+    }
+
+    static String formatRefinementProgress(LegacyRefinementWorkflow.LiveProgress snapshot, long elapsedNanos) {
+        String phase = switch (snapshot.phase()) {
+            case PREPARATION -> tr("Preparing the selected preview");
+            case ACQUISITION -> tr("Loading heatmap evidence");
+            case SOURCE_PREPARATION -> tr("Preparing heatmap evidence");
+            case PIPELINE -> tr("Computing refinement");
+            case MATERIALIZATION -> tr("Checking the proposed edit");
+            case PUBLICATION -> tr("Preparing the result for review");
+        };
+        String status = snapshot.cancelling() ? tr("Cancelling. Waiting for the current operation to stop.") : phase;
+        var text = new StringBuilder(status).append('\n')
+            .append(tr("Elapsed: {0} s", Math.max(0L, elapsedNanos)/1_000_000_000L)).append('\n')
+            .append(tr("Accounted memory: {0} MiB now, {1} MiB session peak, {2} MiB limit",
+                snapshot.accountedBytes()/1_048_576L, snapshot.peakBytes()/1_048_576L, snapshot.byteLimit()/1_048_576L));
+        if (snapshot.observedVisits().isPresent())
+            text.append('\n').append(tr("Geometry work: at least {0} of {1} visits charged",
+                snapshot.observedVisits().orElseThrow(), snapshot.visitLimit().orElseThrow()));
+        if (snapshot.chargedTransitions().isPresent())
+            text.append('\n').append(tr("Native transitions charged: {0}", snapshot.chargedTransitions().orElseThrow()));
+        if (snapshot.editRadiusMeters().isPresent())
+            text.append('\n').append(tr("Original edit radius: {0,number,0.00} m", snapshot.editRadiusMeters().orElseThrow()));
+        if (snapshot.observedMaxNodeShiftMeters().isPresent())
+            text.append('\n').append(tr("Largest trial node shift from the original: {0,number,0.00} m",
+                snapshot.observedMaxNodeShiftMeters().orElseThrow()));
+        if (snapshot.observedNodeShiftRefusal())
+            text.append('\n').append(tr("A trial moved a node beyond the original edit radius."));
+        return text.toString();
     }
 
     private void showCandidatePreview(
@@ -4271,6 +4334,7 @@ public class AlignWayAction extends JosmAction {
         contents.add(buttons, BorderLayout.SOUTH);
 
         JDialog dialog = new JDialog(MainApplication.getMainFrame(), tr("Preview Heatmap Alignment"), false);
+        ExportDiagnosticsAction.bindToPreview(dialog.getRootPane());
         dialog.setName("legacy-review");
         dialog.getRootPane().putClientProperty("wayheatmaptracer.refinementOwner",workflow[0]);
         activePreviewDialog = dialog;
@@ -5087,6 +5151,7 @@ public class AlignWayAction extends JosmAction {
 
     private void showWorkerFailure(String message) {
         JDialog dialog = createWorkerFailureDialog(MainApplication.getMainFrame(), message);
+        ExportDiagnosticsAction.bindToPreview(dialog.getRootPane());
         dialog.setVisible(true);
     }
 
