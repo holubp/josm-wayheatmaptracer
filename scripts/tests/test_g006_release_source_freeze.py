@@ -7,6 +7,7 @@ only the lifetime of B's temporary binding-workspace reservation.
 RC19 adds the source-bound B V2 kernel and canonical closed-way handling.
 The Corridor A retained-row overlay adds an explicit detached-only secant stride.
 The diagnostics overlay retains B preparation refusals without changing its debits.
+RC21 uses exact grouped membership for large decision regions.
 """
 import hashlib
 import pathlib
@@ -62,6 +63,9 @@ RC19_DIAGNOSTIC_B_SHA256 = {
 RC20_B_REFUSAL_COMPATIBILITY_SHA256 = {
     f"{B_DIR}/LongitudinalModeReliability.java": "0cc7a7d2aa948f0ab7e8e8e41bac91c0e00e6736127e5d381bece59d58a6e769",
     f"{B_DIR}/ProbabilisticProfileFactory.java": "c85ab6a8c5acc291adf9c0680aabfb9ac33eb556fb689afb38f470c17321c488",
+}
+RC21_REVIEWED_B_GROUPED_MEMBERSHIP_SHA256 = {
+    f"{B_DIR}/ProbabilisticProfileFactory.java": "d69938fffdfd4f3544f10d2293eca50d7b6cc0a2f07974f258e419b1e13d2c9a",
 }
 RC19_REVIEWED_CLOSED_WAY_SHA256 = {
     "src/main/java/org/openstreetmap/josm/plugins/wayheatmaptracer/service/AlignmentService.java":
@@ -269,6 +273,7 @@ def expected_b_sources():
     return {
         **B_SHA256, **G004_REVIEWED_SOURCE_SHA256, **G010_REVIEWED_B_OWNERSHIP_SHA256,
         **RC19_REVIEWED_B_V2_SHA256, **RC19_DIAGNOSTIC_B_SHA256, **RC20_B_REFUSAL_COMPATIBILITY_SHA256,
+        **RC21_REVIEWED_B_GROUPED_MEMBERSHIP_SHA256,
     }
 
 

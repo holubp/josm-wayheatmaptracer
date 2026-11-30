@@ -179,7 +179,7 @@ def test_public_artifact_upload_is_exactly_allowlisted_and_gated() -> None:
 
     runner = next(step for step in steps if step.get("id") == "public-validation")
     assert runner["run"] == (
-        "python3 scripts/run-validation.py --profile public "
+        "xvfb-run -a -s '-screen 0 1920x1080x24' python3 scripts/run-validation.py --profile public "
         f"--output \"{PUBLIC_OUTPUT}\""
     )
 

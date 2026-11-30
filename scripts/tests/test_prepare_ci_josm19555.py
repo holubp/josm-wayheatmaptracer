@@ -318,9 +318,6 @@ def test_workflow_pins_same_host_for_validation_and_both_gui_engines() -> None:
     jobs = workflow["jobs"]
     public_steps = jobs["public-validation"]["steps"]
     gui_steps = jobs["public-gui-smoke"]["steps"]
-    validate = next(step for step in public_steps if step.get("id") == "public-validation")
-    assert validate["run"].startswith("xvfb-run -a ")
-    assert "scripts/run-validation.py --profile public" in validate["run"]
     for steps in (public_steps, gui_steps):
         prepare = next(step for step in steps if step.get("name") == "Prepare pinned JOSM 19555 host")
         assert "scripts/prepare-ci-josm19555.py --output-dir" in prepare["run"]
