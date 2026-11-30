@@ -30,7 +30,7 @@ jobs:
           echo "ORG_GRADLE_PROJECT_josm19555HostJar=$RUNNER_TEMP/josm19555-host/JOSM-Linux-java11-19555.jar" >> "$GITHUB_ENV"
       - name: Run public validation
         id: public-validation
-        run: python3 scripts/run-validation.py --profile public --output "$RUNNER_TEMP/josm-public-validation"
+        run: xvfb-run -a -s '-screen 0 1920x1080x24' python3 scripts/run-validation.py --profile public --output "$RUNNER_TEMP/josm-public-validation"
       - name: Include JOSM host receipt in public evidence
         if: always()
         run: |
