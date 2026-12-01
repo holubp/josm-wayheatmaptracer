@@ -3,6 +3,7 @@ package org.openstreetmap.josm.plugins.wayheatmaptracer;
 import java.awt.AWTEvent;
 import java.awt.Component;
 import java.awt.Container;
+import java.awt.Dimension;
 import java.awt.GraphicsEnvironment;
 import java.awt.Toolkit;
 import java.awt.Window;
@@ -21,6 +22,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
 
 import javax.swing.JDialog;
 import javax.swing.JButton;
@@ -1431,12 +1433,13 @@ public final class PublicGuiSmokeMain {
             if (current == root) reachedRoot = true;
             if (current != control) {
                 var inAncestor = SwingUtilities.convertRectangle(control, rectangle, current);
+                var visible = new java.awt.Rectangle(current.getSize());
                 try {
-                    requireFooterBounds(new java.awt.Rectangle(0, 0, current.getWidth(), current.getHeight()), inAncestor);
+                    requireFooterBounds(visible, inAncestor);
                 } catch (IllegalStateException clipped) {
                     throw new IllegalStateException("Clipped review control " + control.getName() + " at "
                             + inAncestor + " inside " + current.getClass().getSimpleName()
-                            + " of size " + current.getSize(), clipped);
+                            + " with visible bounds " + visible, clipped);
                 }
             }
             if (windowBoundary.test(current)) break;
@@ -1765,10 +1768,9 @@ public final class PublicGuiSmokeMain {
 
     private static void checkModernLayout(JDialog dialog, boolean interval, boolean descendant) throws Exception {
         checkEnlargedReviewLayout(dialog);
-        onEventThread(() -> {
-            var original = dialog.getSize();
-            try {
-                dialog.setSize(800, 600); dialog.validate();
+        var original = onEventThread(dialog::getSize);
+        try {
+            atReviewSize(dialog, new Dimension(800, 600), () -> {
                 var root = dialog.getContentPane();
                 for (String name : List.of("modern-apply", "refineA", "refineB", "smooth", "redo")) {
                     var button = requiredNamed(root, name, javax.swing.JButton.class);
@@ -1818,13 +1820,15 @@ public final class PublicGuiSmokeMain {
                             throw new IllegalStateException("Long interval diagnostics do not scroll");
                     } finally { quality.setText(old); quality.setCaretPosition(0); }
                 }
-            } finally { dialog.setSize(original); dialog.validate(); }
-            return null;
-        });
+            });
+        } finally {
+            atReviewSize(dialog, original, () -> { });
+        }
     }
 
     private static void checkEnlargedReviewLayout(JDialog dialog) throws Exception {
-        onEventThread(() -> {
+        var fonts = new java.util.LinkedHashMap<Component, java.awt.Font>();
+        var size = onEventThread(() -> {
             var configuration = dialog.getOwner().getGraphicsConfiguration();
             var screen = new java.awt.Rectangle(configuration.getBounds());
             var insets = Toolkit.getDefaultToolkit().getScreenInsets(configuration);
@@ -1833,8 +1837,6 @@ public final class PublicGuiSmokeMain {
             screen.width -= insets.left + insets.right;
             screen.height -= insets.top + insets.bottom;
             if (!screen.contains(dialog.getBounds())) throw new IllegalStateException("Review opens outside its usable monitor");
-            var size = dialog.getSize();
-            var fonts = new java.util.LinkedHashMap<Component, java.awt.Font>();
             var components = new java.util.ArrayDeque<Component>();
             var root = dialog.getContentPane();
             components.add(root);
@@ -1843,21 +1845,21 @@ public final class PublicGuiSmokeMain {
                 if (part instanceof Container container) components.addAll(List.of(container.getComponents()));
                 if (part.getFont() != null) fonts.put(part, part.getFont());
             }
-            try {
+            return dialog.getSize();
+        });
+        try {
+            onEventThread(() -> {
                 fonts.forEach((part, font) -> part.setFont(font.deriveFont(Math.max(18f, font.getSize2D()))));
-                dialog.setSize(800, 600);
-                dialog.validate();
+                return null;
+            });
+            atReviewSize(dialog, new Dimension(800, 600), () -> {
+                var root = dialog.getContentPane();
                 for (String name : List.of("modern-apply", "modern-close", "modern-confirm", "modern-disconnect",
                         "modern-precise-rerun", "legacy-apply", "legacy-confirm", "refineA", "refineB", "smooth")) {
                     var actions = new ArrayList<JButton>();
                     collectNamed(root, name, JButton.class, actions);
                     for (var action : actions) if (action.isShowing()) {
-                        try {
-                            requireFooterHierarchy(root, action, true);
-                        } catch (IllegalStateException clipped) {
-                            throw new IllegalStateException("Enlarged review action bounds are clipped: " + name
-                                    + " " + action.getBounds() + " within " + root.getSize(), clipped);
-                        }
+                        requireFooterHierarchy(root, action, true);
                         if (action.getWidth() < action.getPreferredSize().width)
                             throw new IllegalStateException("Enlarged review action text is clipped: " + name);
                     }
@@ -1874,13 +1876,50 @@ public final class PublicGuiSmokeMain {
                             && viewport.getHeight() < field.getFontMetrics(field.getFont()).getHeight())
                         throw new IllegalStateException("Enlarged review details have no visible line: " + name);
                 }
-            } finally {
+            });
+        } finally {
+            onEventThread(() -> {
                 fonts.forEach(Component::setFont);
-                dialog.setSize(size);
-                dialog.validate();
-            }
-            return null;
+                return null;
+            });
+            atReviewSize(dialog, size, () -> { });
+        }
+    }
+
+    private static void atReviewSize(JDialog dialog, Dimension requested, Runnable verify) throws Exception {
+        var target = onEventThread(() -> {
+            var minimum = dialog.isMinimumSizeSet() ? dialog.getMinimumSize() : new Dimension();
+            var size = new Dimension(Math.max(requested.width, minimum.width), Math.max(requested.height, minimum.height));
+            dialog.setSize(size);
+            dialog.validate();
+            return size;
         });
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+        Dimension previous = null;
+        Dimension observed;
+        // X11 may deliver a pending native resize even while Swing code is on the EDT.
+        do {
+            Toolkit.getDefaultToolkit().sync();
+            observed = onEventThread(dialog::getSize);
+            if (target.equals(observed) && target.equals(previous) && onEventThread(() -> {
+                dialog.validate();
+                return verifyReviewSize(dialog::getSize, target, verify);
+            })) return;
+            previous = observed;
+            Thread.sleep(25);
+        } while (System.nanoTime() < deadline);
+        throw new IllegalStateException("Review size did not settle at " + target + "; last observation " + observed);
+    }
+
+    static boolean verifyReviewSize(Supplier<Dimension> size, Dimension expected, Runnable verify) {
+        if (!expected.equals(size.get())) return false;
+        try {
+            verify.run();
+        } catch (IllegalStateException failure) {
+            if (!expected.equals(size.get())) return false;
+            throw failure;
+        }
+        return expected.equals(size.get());
     }
 
     private static void requireSelectableReviewChoice(Container root, JComboBox<?> choice) {

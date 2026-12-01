@@ -16,6 +16,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.WayHeatmapTracerPlugin;
 
 class LastSlideBuildIdentityTest {
     @ParameterizedTest
@@ -73,10 +74,16 @@ class LastSlideBuildIdentityTest {
     }
 
     @Test
-    void missingDirectoryAndDevelopmentClassesKeepFallback(@TempDir Path directory) {
+    void missingDirectoryAndDevelopmentClassesKeepFallback(@TempDir Path directory) throws Exception {
         assertEquals("development", LastSlideDebugBundle.buildIdentityFromPath(directory.resolve("missing.jar")));
         assertEquals("development", LastSlideDebugBundle.buildIdentityFromPath(directory));
-        assertEquals("development", LastSlideDebugBundle.buildIdentity());
+        var source = Path.of(WayHeatmapTracerPlugin.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+        if (Files.isRegularFile(source)) {
+            assertEquals(expected(Files.readAllBytes(source)), LastSlideDebugBundle.buildIdentity());
+        } else {
+            assertTrue(Files.isDirectory(source), "Expected a packaged JAR or a development class directory");
+            assertEquals("development", LastSlideDebugBundle.buildIdentity());
+        }
     }
 
     @Test

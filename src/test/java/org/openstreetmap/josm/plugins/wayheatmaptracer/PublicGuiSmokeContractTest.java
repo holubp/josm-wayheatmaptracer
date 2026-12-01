@@ -317,6 +317,28 @@ class PublicGuiSmokeContractTest {
         footer.setSize(100, 100);
         PublicGuiSmokeMain.requireFooterHierarchy(root, button, true);
         assertThrows(IllegalStateException.class, () -> PublicGuiSmokeMain.requireFooterHierarchy(root, button, false));
+
+        var expected = new java.awt.Dimension(800, 600);
+        var changed = new java.awt.Dimension(800, 540);
+        var observed = new java.util.concurrent.atomic.AtomicReference<>(changed);
+        Runnable verifyClipping = () -> {
+            footer.setSize(30, 30);
+            PublicGuiSmokeMain.requireFooterHierarchy(root, button, true);
+        };
+        assertFalse(PublicGuiSmokeMain.verifyReviewSize(observed::get, expected,
+                () -> { throw new AssertionError("An in-flight resize must settle before measuring layout"); }));
+        observed.set(expected);
+        assertFalse(PublicGuiSmokeMain.verifyReviewSize(observed::get, expected, () -> {
+            observed.set(changed);
+            verifyClipping.run();
+        }));
+        observed.set(expected);
+        var failure = assertThrows(IllegalStateException.class,
+                () -> PublicGuiSmokeMain.verifyReviewSize(observed::get, expected, verifyClipping));
+        assertTrue(failure.getMessage().contains("visible bounds java.awt.Rectangle[x=0,y=0,width=30,height=30]"));
+        footer.setSize(100, 100);
+        assertTrue(PublicGuiSmokeMain.verifyReviewSize(observed::get, expected,
+                () -> PublicGuiSmokeMain.requireFooterHierarchy(root, button, true)));
     }
     @Test void footerHierarchyStopsAtWindowBoundaryBeforeOwner() {
         var outsideBoundary = new JPanel(null); outsideBoundary.setSize(20, 20);
