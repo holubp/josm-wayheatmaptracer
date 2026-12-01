@@ -142,7 +142,7 @@ final class Format15NestedArchiveReader {
         }
         match.archive = Format15ArchiveReader.read(new ByteArrayInputStream(bytes));
         long retained = match.archive.artifacts().values().stream()
-                .mapToLong(artifact -> artifact.bytes().length).sum();
+                .mapToLong(Format15Artifact::sizeBytes).sum();
         budget.retain(retained);
     }
 

@@ -142,7 +142,7 @@ public final class Format15ArchiveReader {
             int size = requiredInteger(map, "size");
             String sha = requiredString(map, "sha256");
             Format15Artifact artifact = members.get(name);
-            if (artifact == null || !listed.add(name) || artifact.bytes().length != size
+            if (artifact == null || !listed.add(name) || artifact.sizeBytes() != size
                 || !artifact.sha256().equals(sha)) {
                 throw new Format15ArchiveException("Format-15 artifact checksum or size mismatch");
             }

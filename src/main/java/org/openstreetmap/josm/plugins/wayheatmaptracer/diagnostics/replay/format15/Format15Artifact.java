@@ -57,7 +57,8 @@ public final class Format15Artifact {
         return sha256;
     }
 
-    int sizeBytes() {
+    /** Returns the number of bytes in the immutable content. */
+    public int sizeBytes() {
         return bytes.length;
     }
 }

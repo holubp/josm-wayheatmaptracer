@@ -134,16 +134,7 @@ public record EvidenceSnapshot(
                 .field(lineage.sourcePalette()).field(lineage.correlationGroup().name())
                 .field(lineage.completeAggregate());
             lineage.scalarOperations().forEach(operation -> encoder.field("operation").field(operation));
-            if(work!=null){field.encodeCanonical(encoder,work);return;}
-            double[] values = field.copiedValues();
-            boolean[] valid = field.copiedValidity();
-            for (int index = 0; index < values.length; index++) {
-                encoder.field(valid[index]).fieldHexDouble(values[index]);
-            }
-            boolean[] interpolationValid = field.copiedInterpolationValidity();
-            for (boolean completeCellSupport : interpolationValid) {
-                encoder.field("cell-support").field(completeCellSupport);
-            }
+            field.encodeCanonical(encoder, work);
         });
         return encoder.sha256();
     }

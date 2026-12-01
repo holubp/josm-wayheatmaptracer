@@ -2,6 +2,7 @@ package org.openstreetmap.josm.plugins.wayheatmaptracer.service;
 
 import java.awt.geom.Point2D;
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
 
 import org.openstreetmap.josm.data.coor.EastNorth;
@@ -26,7 +27,7 @@ public final class PolylineMath {
         }
         double total = length(polyline);
         int count = Math.max(2, (int) Math.round(total / Math.max(1.0, spacing)) + 1);
-        return resampleByCount(polyline, count);
+        return resampleByCount(polyline, count, total);
     }
 
     /**
@@ -44,15 +45,46 @@ public final class PolylineMath {
             return List.of(polyline.get(0));
         }
 
-        double total = length(polyline);
+        return resampleByCount(polyline, count, length(polyline));
+    }
+
+    private static List<EastNorth> resampleByCount(List<EastNorth> polyline, int count, double total) {
         if (total == 0.0) {
             return new ArrayList<>(polyline);
         }
 
         List<EastNorth> result = new ArrayList<>(count);
+        Iterator<EastNorth> points = polyline.iterator();
+        EastNorth start = points.next();
+        EastNorth end = points.next();
+        double walked = 0.0;
+        double segment = start.distance(end);
+        double segmentEnd = walked + segment;
         for (int i = 0; i < count; i++) {
             double target = total * i / (count - 1.0);
-            result.add(interpolate(polyline, target));
+            if (Double.isNaN(target)) {
+                // In particular, infinity times zero falls through without advancing past the next target.
+                result.add(polyline.get(polyline.size() - 1));
+                continue;
+            }
+
+            // Keep the first segment whose end reaches the target, including exact ties and zero-length segments.
+            while (!(segmentEnd >= target) && points.hasNext()) {
+                walked = segmentEnd;
+                start = end;
+                end = points.next();
+                segment = start.distance(end);
+                segmentEnd = walked + segment;
+            }
+            if (segmentEnd >= target) {
+                double factor = segment == 0.0 ? 0.0 : (target - walked) / segment;
+                result.add(new EastNorth(
+                    start.east() + (end.east() - start.east()) * factor,
+                    start.north() + (end.north() - start.north()) * factor
+                ));
+            } else {
+                result.add(end);
+            }
         }
         return result;
     }
@@ -194,24 +226,6 @@ public final class PolylineMath {
         return new ProjectionOnPolyline(point, fraction, point.distance(source));
     }
 
-    private static EastNorth interpolate(List<EastNorth> polyline, double targetDistance) {
-        double walked = 0.0;
-        for (int i = 1; i < polyline.size(); i++) {
-            EastNorth start = polyline.get(i - 1);
-            EastNorth end = polyline.get(i);
-            double segment = start.distance(end);
-            if (walked + segment >= targetDistance) {
-                double factor = segment == 0.0 ? 0.0 : (targetDistance - walked) / segment;
-                return new EastNorth(
-                    start.east() + (end.east() - start.east()) * factor,
-                    start.north() + (end.north() - start.north()) * factor
-                );
-            }
-            walked += segment;
-        }
-        return polyline.get(polyline.size() - 1);
-    }
-
     /**
      * Computes total polyline length.
      *
@@ -219,9 +233,16 @@ public final class PolylineMath {
      * @return total length in projected units/meters
      */
     public static double length(List<EastNorth> polyline) {
+        if (polyline.size() < 2) {
+            return 0.0;
+        }
+        Iterator<EastNorth> points = polyline.iterator();
+        EastNorth previous = points.next();
         double total = 0.0;
-        for (int i = 1; i < polyline.size(); i++) {
-            total += polyline.get(i - 1).distance(polyline.get(i));
+        while (points.hasNext()) {
+            EastNorth point = points.next();
+            total += previous.distance(point);
+            previous = point;
         }
         return total;
     }

@@ -2,6 +2,8 @@ package org.openstreetmap.josm.plugins.wayheatmaptracer.model;
 
 import java.util.OptionalDouble;
 
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.GeometryWorkContext;
+
 /** Immutable scalar heatmap evidence with validity independent from numeric intensity. */
 public final class ScalarEvidenceField {
     private final int width;
@@ -101,14 +103,18 @@ public final class ScalarEvidenceField {
         if(destination==null||destination.length!=interpolationValid.length)throw new IllegalArgumentException("Cell copy dimensions differ");
         for(int i=0;i<interpolationValid.length;i++){work.visit(org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.GeometryWorkContext.Kind.COPY,1);destination[i]=interpolationValid[i];}
     }
-    /** Streaming equivalent of canonical serialization's defensive-copy branch. */
-    void encodeCanonical(CanonicalEncoder encoder,org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.GeometryWorkContext work) {
-        for(int i=0;i<values.length;i++) {
-            work.visit(org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.GeometryWorkContext.Kind.HASH,1);
-            encoder.field(valid[i]).fieldHexDouble(values[i]);
+    /** Streams immutable scalar and support values, charging each item when work is metered. */
+    void encodeCanonical(CanonicalEncoder encoder, GeometryWorkContext work) {
+        for (int index = 0; index < values.length; index++) {
+            if (work != null) {
+                work.visit(GeometryWorkContext.Kind.HASH, 1);
+            }
+            encoder.field(valid[index]).fieldHexDouble(values[index]);
         }
-        for(boolean complete:interpolationValid) {
-            work.visit(org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.GeometryWorkContext.Kind.HASH,1);
+        for (boolean complete : interpolationValid) {
+            if (work != null) {
+                work.visit(GeometryWorkContext.Kind.HASH, 1);
+            }
             encoder.field("cell-support").field(complete);
         }
     }

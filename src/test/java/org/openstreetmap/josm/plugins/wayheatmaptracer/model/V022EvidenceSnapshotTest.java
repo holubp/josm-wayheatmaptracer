@@ -7,11 +7,17 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.evidence.ScalarEvidenceFactory;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.GeometryWorkContext;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.snapshot.DetachedValueVerifier;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.AttemptMemoryLedger;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.CancellationProbe;
 
 class V022EvidenceSnapshotTest {
     @Test
@@ -29,6 +35,76 @@ class V022EvidenceSnapshotTest {
         special.copiedValidity()[2] = true;
         assertEquals("e6e9129dd632b61a77283246ee3f69e751f53752f71ae6d927852e15b8d8b299",
             evidence.canonicalHash());
+    }
+
+    @Test
+    void canonicalHashPreservesSortedFieldAndMaskReceipt() {
+        Map<String, ScalarEvidenceField> fields = canonicalFixtureFields();
+        EvidenceSnapshot evidence = snapshot(fields);
+        Map<String, ScalarEvidenceField> reversed = new LinkedHashMap<>();
+        reversed.put("a-special", fields.get("a-special"));
+        reversed.put("z-ordinary", fields.get("z-ordinary"));
+        assertEquals("e4fc6627c0eed7a2363fa400937830aa23b9cebee1cefbecf68e5c0845b0e548", evidence.canonicalHash());
+        assertEquals(evidence.canonicalHash(), snapshot(reversed).canonicalHash());
+    }
+
+    @Test
+    void streamingScalarEncodingMatchesFormerCopyBasedEncoding() {
+        var ledger = new AttemptMemoryLedger(4096);
+        try (var owner = ledger.rootOwner()) {
+            var work = new GeometryWorkContext(10, 4096, Long.MAX_VALUE, CancellationProbe.NONE, owner);
+            var former = new CanonicalEncoder();
+            var streaming = new CanonicalEncoder();
+            for (ScalarEvidenceField field : canonicalFixtureFields().values()) {
+                double[] values = field.copiedValues();
+                boolean[] valid = field.copiedValidity();
+                for (int index = 0; index < values.length; index++) {
+                    former.field(valid[index]).field(Double.toHexString(values[index]));
+                }
+                for (boolean completeCellSupport : field.copiedInterpolationValidity()) {
+                    former.field("cell-support").field(completeCellSupport);
+                }
+                field.encodeCanonical(streaming, work);
+            }
+            assertEquals(former.sha256(), streaming.sha256());
+            assertEquals(10L, work.counters().get(GeometryWorkContext.Kind.HASH).longValue());
+        }
+    }
+
+    @Test
+    void meteredCanonicalHashPreservesDebitsAndSettlesScratchOnRefusal() {
+        EvidenceSnapshot evidence = snapshot(canonicalFixtureFields());
+        long baselineHashVisits = 1342L;
+        int baselineCheckpoints = 1254;
+        var ledger = new AttemptMemoryLedger(4096);
+        try (var owner = ledger.rootOwner()) {
+            var checkpoints = new AtomicInteger();
+            var admitted = new GeometryWorkContext(baselineHashVisits + 1, 4096, Long.MAX_VALUE,
+                () -> {
+                    checkpoints.incrementAndGet();
+                    return false;
+                }, owner);
+            assertEquals(evidence.canonicalHash(), evidence.canonicalHash(admitted));
+            assertEquals(baselineHashVisits, admitted.counters().get(GeometryWorkContext.Kind.HASH).longValue());
+            assertEquals(1L, admitted.counters().get(GeometryWorkContext.Kind.RESERVATION).longValue());
+            assertEquals(baselineCheckpoints, checkpoints.get());
+            assertEquals(4096L, ledger.peakBytes());
+            assertEquals(0L, ledger.currentBytes());
+
+            var limited = new GeometryWorkContext(baselineHashVisits, 4096, Long.MAX_VALUE,
+                CancellationProbe.NONE, owner);
+            assertEquals(GeometryWorkContext.LimitReached.Reason.VISITS,
+                assertThrows(GeometryWorkContext.LimitReached.class, () -> evidence.canonicalHash(limited)).reason());
+            assertEquals(baselineHashVisits, limited.visits());
+            assertEquals(0L, ledger.currentBytes());
+
+            checkpoints.set(0);
+            var cancelled = new GeometryWorkContext(baselineHashVisits + 1, 4096, Long.MAX_VALUE,
+                () -> checkpoints.incrementAndGet() == baselineCheckpoints, owner);
+            assertThrows(CancellationException.class, () -> evidence.canonicalHash(cancelled));
+            assertEquals(baselineHashVisits, cancelled.visits());
+            assertEquals(0L, ledger.currentBytes());
+        }
     }
 
     @Test
@@ -184,6 +260,15 @@ class V022EvidenceSnapshotTest {
     private static ScalarEvidenceField field(String palette) {
         return new ScalarEvidenceField(2, 2, new double[] {0.2, 0.8, 0.4, 0.6},
             new boolean[] {true, true, true, true}, lineage(palette));
+    }
+
+    private static Map<String, ScalarEvidenceField> canonicalFixtureFields() {
+        Map<String, ScalarEvidenceField> fields = new LinkedHashMap<>();
+        fields.put("z-ordinary", field("hot"));
+        fields.put("a-special", new ScalarEvidenceField(2, 2,
+            new double[] {-0.0, +0.0, Double.longBitsToDouble(0x7ff8_0000_0000_0012L), Double.NEGATIVE_INFINITY},
+            new boolean[] {true, true, false, false}, new boolean[] {false}, lineage("bluered")));
+        return fields;
     }
 
     private static EvidenceFieldLineage lineage(String palette) {

@@ -1048,8 +1048,9 @@ public final class CorridorCenterlineOptimizer {
                 }
             }
             states = next;
-            maximumPairStates = Math.max(maximumPairStates, countStates(states));
-            if ((work != null||prepared!=null||gapPlan!=null) && countStates(states) == 0) {
+            int rowPairStates = countStates(states);
+            maximumPairStates = Math.max(maximumPairStates, rowPairStates);
+            if ((work != null||prepared!=null||gapPlan!=null) && rowPairStates == 0) {
                 if(work!=null)work.outcome = HardGeometryOutcome.NO_LEGAL_PATH;
                 return new ExactSolution(List.of(), maximumOffsetStates, maximumPairStates,
                     transitionEvaluations, profileCostEvaluations, pointTableEntries,

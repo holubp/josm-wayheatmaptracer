@@ -424,7 +424,7 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
         Format15Artifact originalWork=null;
         if(nativeOriginalWorkSupplier!=null)try {
             var known=nativeOriginalWorkSupplier.get();
-            if(known!=null&&known.name().equals("original-native-work.json")&&known.bytes().length<=65536)originalWork=known;
+            if(known!=null&&known.name().equals("original-native-work.json")&&known.sizeBytes()<=65536)originalWork=known;
         }catch(RuntimeException unavailable){PluginLog.verbose("Original native preparation work unavailable: %s",unavailable.getClass().getSimpleName());}
         String cause=terminal&&busy?"CANCELLED":attempt.cause();
         String json="{\"schema\":2,\"attempt\":\""+attempt.attempt()+"\",\"phase\":\"BOOTSTRAP\",\"cause\":\""+cause
@@ -589,7 +589,7 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
                     boolean full=facts<=8L*1024*1024;
                     try(var conversion=rootMemory.reserve(32L*1024*1024)) {
                         var bundle=(full?nativeContextSupplier:nativeContextFallback).apply(originalNativeContextChoice);
-                        long bytes=4096;for(var artifact:bundle.artifacts().values())bytes=Math.addExact(bytes,Math.addExact(256,artifact.bytes().length));
+                        long bytes=4096;for(var artifact:bundle.artifacts().values())bytes=Math.addExact(bytes,Math.addExact(256,artifact.sizeBytes()));
                         if(bytes>32L*1024*1024)throw new ExportBudgetRefused();
                         conversion.close();retained.reserve(bytes).adopt(bundle);nativeDiagnosticContext=bundle;nativeDiagnosticContextMemory=retained;
                         legacyContextAvailability=full?"retained-full-native-root-only":"retained-native-root-metadata-only";
@@ -624,7 +624,7 @@ public final class LegacyRefinementWorkflow implements AutoCloseable, org.openst
             var artifacts=new LinkedHashMap<>(bundle.artifacts());
             addActionArtifact(artifacts,terminal);
             if(nativeOriginalWorkSupplier!=null)try {
-                var originalWork=nativeOriginalWorkSupplier.get();if(originalWork!=null&&originalWork.name().equals("original-native-work.json")&&originalWork.bytes().length<=65536)artifacts.put(originalWork.name(),originalWork);
+                var originalWork=nativeOriginalWorkSupplier.get();if(originalWork!=null&&originalWork.name().equals("original-native-work.json")&&originalWork.sizeBytes()<=65536)artifacts.put(originalWork.name(),originalWork);
             }catch(RuntimeException unavailable){PluginLog.verbose("Original retained native work unavailable: %s",unavailable.getClass().getSimpleName());}
             var smoothing=latestSmoothingReceipt;var protocol=latestSmoothingProtocol;
             if(terminal&&busy&&activeProgress!=null&&activeEntry!=null&&activeEntry.workerReturned) {smoothing=activeProgress.smoothingReceipt;protocol=activeProgress.smoothingProtocol;}

@@ -65,7 +65,7 @@ public final class Format15BundleWriter {
             }
             first = false;
             json.append("{\"name\":").append(quote(name)).append(",\"size\":")
-                .append(artifact.bytes().length).append(",\"sha256\":")
+                .append(artifact.sizeBytes()).append(",\"sha256\":")
                 .append(quote(artifact.sha256())).append('}');
         }
         return json.append("]}\n").toString();
