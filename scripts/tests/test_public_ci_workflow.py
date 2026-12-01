@@ -210,7 +210,8 @@ def test_public_gui_smoke_is_xvfb_gated_and_failure_remains_a_job_failure() -> N
     assert isinstance(public, dict) and isinstance(smoke, dict)
     assert smoke.get("continue-on-error") in (None, "false")
     assert smoke["runs-on"] == "ubuntu-24.04"
-    assert smoke["needs"] == "public-validation"
+    assert smoke["needs"] == ["qualification-route", "public-validation", "rc-package"]
+    assert "needs.public-validation.result == 'success' || needs.rc-package.result == 'success'" in smoke["if"]
     assert smoke["timeout-minutes"] == "15"
     assert smoke["strategy"] == {
         "fail-fast": "false",
@@ -227,6 +228,7 @@ def test_public_gui_smoke_is_xvfb_gated_and_failure_remains_a_job_failure() -> N
             {"engine": "LEGACY_V02", "report": "public-gui-smoke-stepwise-precise-b-a", "mode": "PRECISE_SHAPE", "order": "B_A"},
             {"engine": "LEGACY_V02", "report": "public-gui-smoke-stepwise-move-a-b", "mode": "MOVE_EXISTING_NODES", "order": "A_B"},
             {"engine": "LEGACY_V02", "report": "public-gui-smoke-stepwise-move-b-a", "mode": "MOVE_EXISTING_NODES", "order": "B_A"},
+            {"engine": "LEGACY_V02", "report": "public-gui-smoke-move-to-precise", "mode": "MOVE_EXISTING_NODES", "order": "MOVE_TO_PRECISE"},
         ]},
     }
     steps = smoke["steps"]
@@ -241,7 +243,7 @@ def test_public_gui_smoke_is_xvfb_gated_and_failure_remains_a_job_failure() -> N
     require_summary = next(step for step in steps if step.get("name") == "Require public GUI smoke summary after a passing run")
     assert require_summary["if"] == "success()"
     assert require_summary["run"] == "test -s build/reports/${{ matrix.report }}/summary.json"
-    report_upload = next(step for step in steps if step.get("uses") == "actions/upload-artifact@v4")
+    report_upload = next(step for step in steps if step.get("name") == "Upload public GUI smoke summary")
     assert report_upload["if"] == "always()"
     assert report_upload["with"]["path"] == "build/reports/${{ matrix.report }}/summary.json"
     assert report_upload["with"]["name"] == "${{ matrix.report }}-summary"
@@ -276,6 +278,7 @@ def test_legacy_normal_performance_runs_three_forks_and_uploads_raw_evidence() -
     assert upload["with"]["name"] == "public-legacy-normal-performance"
     assert upload["with"]["if-no-files-found"] == "ignore"
     assert upload["with"]["path"] == "${{ runner.temp }}/legacy-normal-performance/"
+    assert upload["with"]["overwrite"] == "true"
 
 
 def test_tracker_performance_uses_explicit_same_policy_and_retains_failed_forks() -> None:
@@ -300,3 +303,57 @@ def test_tracker_performance_uses_explicit_same_policy_and_retains_failed_forks(
     upload = next(step for step in steps if step.get("uses") == "actions/upload-artifact@v4")
     assert upload["if"] == "always()"
     assert upload["with"]["path"] == "${{ runner.temp }}/legacy-tracker-performance/"
+    assert upload["with"]["overwrite"] == "true"
+
+
+def test_rc_package_is_promoted_only_after_every_release_gate():
+    jobs = _workflow()["jobs"]
+    assert jobs["public-validation"]["if"] == "needs.qualification-route.outputs.mode == 'ordinary'"
+    route = jobs["qualification-route"]
+    assert route["permissions"] == {"actions": "read", "contents": "read"}
+    selection = next(step for step in route["steps"] if step.get("id") == "route")["run"]
+    for expression in ('actions/workflows/build.yml/runs', '-f head_sha="$commit"',
+                       '.head_repository.full_name == $repo', '.head_sha == $commit', '.conclusion == "success"',
+                       'startswith("codex/rc-qualification-")', 'verify-tag', 'mode=ordinary'):
+        assert expression in selection
+    assert any('git diff --check "$base" "$GITHUB_SHA" --' in step.get("run", "") for step in route["steps"])
+    assert jobs["rc-package"]["needs"] == "qualification-route"
+    assert jobs["rc-junit"]["needs"] == "rc-package"
+    assert jobs["rc-package"]["outputs"]["package-artifact-id"] == "${{ steps.package-artifact.outputs.artifact-id }}"
+    for consumer in ("rc-junit", "public-gui-smoke", "rc-qualified"):
+        downloads = [step for step in jobs[consumer]["steps"] if step.get("uses") == "actions/download-artifact@v4"]
+        exact_package = next(step for step in downloads if "artifact-ids" in step["with"])
+        assert exact_package["with"]["artifact-ids"] == "${{ needs.rc-package.outputs.package-artifact-id }}"
+        assert exact_package["with"]["merge-multiple"] == "true"
+    assert jobs["rc-junit"]["strategy"] == {"fail-fast": "false", "matrix": {"shard": ["0", "1", "2", "3"]}}
+    assert jobs["rc-qualified"]["needs"] == ["rc-package", "rc-junit", "public-gui-smoke",
+                                            "legacy-normal-performance", "legacy-tracker-performance"]
+    upload = jobs["rc-qualified"]["steps"][-1]
+    assert upload["uses"] == "actions/upload-artifact@v4" and "if" not in upload
+    assert upload["with"]["name"] == "qualified-wayheatmaptracer"
+    assert upload["with"]["path"].splitlines() == [
+        "${{ runner.temp }}/rc-package/wayheatmaptracer.jar",
+        "${{ runner.temp }}/rc-package/qualification.json",
+    ]
+    for gate in ("legacy-normal-performance", "legacy-tracker-performance"):
+        assert jobs[gate]["needs"] == "qualification-route"
+        assert jobs[gate]["if"] == "needs.qualification-route.outputs.mode != 'qualified-tag'"
+
+
+def test_candidate_gui_uses_the_package_on_its_runtime_classpath():
+    steps = _workflow()["jobs"]["public-gui-smoke"]["steps"]
+    package = next(step for step in steps if step.get("name") == "Select and verify the exact candidate package")
+    smoke = next(step for step in steps if "v022PublicGuiSmoke" in step.get("run", ""))
+    assert steps.index(package) < steps.index(smoke)
+    assert 'verify-package "$RUNNER_TEMP/rc-package"' in package["run"]
+    assert 'ORG_GRADLE_PROJECT_publicCandidateJar=$RUNNER_TEMP/rc-package/wayheatmaptracer.jar' in package["run"]
+    task = (ROOT / "build.gradle.kts").read_text().split('tasks.register<JavaExec>("v022PublicGuiSmoke")', 1)[1]
+    assert 'else {\n        require(candidateJar.isFile)' in task
+    assert 'classpath = files(candidateJar) + configurations["toolsRuntimeClasspath"]' in task
+    assert 'val smokeJar = candidateJar ?: tasks.jar.get().archiveFile.get().asFile' in task
+    upload = next(step for step in steps if step.get("name") == "Upload candidate GUI package identity")
+    assert upload["if"] == "needs.rc-package.result == 'success'"
+    assert upload["with"]["name"] == "rc-gui-${{ matrix.report }}"
+    assert upload["with"]["path"] == "build/reports/${{ matrix.report }}/gui-package.json"
+    final = _workflow()["jobs"]["rc-qualified"]["steps"]
+    assert any(step.get("with", {}).get("pattern") == "rc-gui-*" for step in final)

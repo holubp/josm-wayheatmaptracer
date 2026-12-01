@@ -318,7 +318,7 @@ def test_workflow_pins_same_host_for_validation_and_both_gui_engines() -> None:
     jobs = workflow["jobs"]
     public_steps = jobs["public-validation"]["steps"]
     gui_steps = jobs["public-gui-smoke"]["steps"]
-    for steps in (public_steps, gui_steps):
+    for steps in (public_steps, gui_steps, jobs["rc-package"]["steps"], jobs["rc-junit"]["steps"]):
         prepare = next(step for step in steps if step.get("name") == "Prepare pinned JOSM 19555 host")
         assert "scripts/prepare-ci-josm19555.py --output-dir" in prepare["run"]
         assert "ORG_GRADLE_PROJECT_josm19555HostJar=" in prepare["run"]
@@ -348,4 +348,5 @@ def test_workflow_pins_same_host_for_validation_and_both_gui_engines() -> None:
         {"engine": "LEGACY_V02", "report": "public-gui-smoke-stepwise-precise-b-a", "mode": "PRECISE_SHAPE", "order": "B_A"},
         {"engine": "LEGACY_V02", "report": "public-gui-smoke-stepwise-move-a-b", "mode": "MOVE_EXISTING_NODES", "order": "A_B"},
         {"engine": "LEGACY_V02", "report": "public-gui-smoke-stepwise-move-b-a", "mode": "MOVE_EXISTING_NODES", "order": "B_A"},
+        {"engine": "LEGACY_V02", "report": "public-gui-smoke-move-to-precise", "mode": "MOVE_EXISTING_NODES", "order": "MOVE_TO_PRECISE"},
     ]

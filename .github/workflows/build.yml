@@ -10,7 +10,211 @@ permissions:
   contents: read
 
 jobs:
+  qualification-route:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      mode: ${{ steps.route.outputs.mode }}
+      diff-base: ${{ steps.diff.outputs.base }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'push' && (startsWith(github.ref, 'refs/heads/codex/rc-qualification-') || (startsWith(github.ref, 'refs/tags/v') && contains(github.ref, '-rc.')))
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select candidate, already qualified tag or ordinary validation
+        id: route
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mode=ordinary
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/codex/rc-qualification-* ]]; then
+            mode=candidate
+          elif [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+$ ]]; then
+            commit=$(git rev-parse HEAD)
+            if runs=$(gh api --paginate -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/runs" \
+                  -f event=push -f status=success -f head_sha="$commit" -F per_page=100); then
+              while IFS=$'\t' read -r run attempt; do
+                [[ "$run" =~ ^[0-9]+$ && "$attempt" =~ ^[0-9]+$ ]] || continue
+                download=$(mktemp -d)
+                if gh run download "$run" --repo "$GITHUB_REPOSITORY" --name qualified-wayheatmaptracer --dir "$download" &&
+                    python3 scripts/ci/rc-qualification.py verify-tag "$download" "$run" "$attempt"; then
+                  echo "Tag commit $commit is bound to the qualified package from run $run attempt $attempt"
+                  mode=qualified-tag
+                  break
+                fi
+              done < <(jq -r --arg repo "$GITHUB_REPOSITORY" --arg commit "$commit" '
+                .workflow_runs[] | select(.conclusion == "success" and .event == "push" and
+                  .head_sha == $commit and .head_repository.full_name == $repo and
+                  (.head_branch | startswith("codex/rc-qualification-"))) | [.id, .run_attempt] | @tsv' <<< "$runs")
+            fi
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+      - name: Check committed release diff and frozen source
+        if: steps.route.outputs.mode == 'candidate'
+        id: diff
+        run: |
+          base_tag=$(git describe --first-parent --tags --match 'v[0-9]*' --abbrev=0 HEAD^)
+          base=$(git rev-parse "$base_tag^{commit}")
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git diff --exit-code HEAD --
+          git diff --check "$base" "$GITHUB_SHA" --
+          echo "Checked committed diff $base_tag ($base)..$GITHUB_SHA"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@v5
+        if: steps.route.outputs.mode == 'candidate'
+        with:
+          python-version: "3.11"
+      - name: Run public Python, source freeze and sampling checks
+        if: steps.route.outputs.mode == 'candidate'
+        run: |
+          python3 -m pip install "pytest==9.1.1" "PyYAML==6.0.2"
+          python3 -m pytest -q scripts/tests
+          python3 scripts/validate-sampling-scale.py --pretty
+          git diff --exit-code HEAD --
+
+  rc-package:
+    needs: qualification-route
+    if: needs.qualification-route.outputs.mode == 'candidate'
+    outputs:
+      package-artifact-id: ${{ steps.package-artifact.outputs.artifact-id }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Prepare pinned JOSM 19555 host
+        run: |
+          python3 scripts/prepare-ci-josm19555.py --output-dir "$RUNNER_TEMP/josm19555-host"
+          echo "ORG_GRADLE_PROJECT_josm19555HostJar=$RUNNER_TEMP/josm19555-host/JOSM-Linux-java11-19555.jar" >> "$GITHUB_ENV"
+      - name: Build once and discover all public JUnit classes
+        env:
+          DIFF_BASE: ${{ needs.qualification-route.outputs.diff-base }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/rc-package"
+          sh gradlew build -x test javadoc compileToolsJava discoverPublicJUnit --console=plain \
+            -PvalidationProfile=public -I scripts/ci/public-junit.init.gradle \
+            -PpublicJUnitInventory="$RUNNER_TEMP/public-junit.tsv"
+          python3 scripts/ci/rc-qualification.py package "$RUNNER_TEMP/public-junit.tsv" "$RUNNER_TEMP/rc-package/package.json" "$DIFF_BASE"
+          cp build/libs/wayheatmaptracer.jar "$RUNNER_TEMP/rc-package/wayheatmaptracer.jar"
+      - uses: actions/upload-artifact@v4
+        id: package-artifact
+        with:
+          name: rc-package-input
+          path: |
+            ${{ runner.temp }}/rc-package/wayheatmaptracer.jar
+            ${{ runner.temp }}/rc-package/package.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 5
+
+  rc-junit:
+    needs: rc-package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.rc-package.outputs.package-artifact-id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/rc-package
+      - name: Prepare pinned JOSM 19555 host
+        run: |
+          python3 scripts/prepare-ci-josm19555.py --output-dir "$RUNNER_TEMP/josm19555-host"
+          echo "ORG_GRADLE_PROJECT_josm19555HostJar=$RUNNER_TEMP/josm19555-host/JOSM-Linux-java11-19555.jar" >> "$GITHUB_ENV"
+      - name: Run the assigned exact JUnit classes against the candidate package
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: python3 scripts/ci/rc-qualification.py shard "$RUNNER_TEMP/rc-package" "$SHARD"
+      - name: Upload public shard JUnit XML
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rc-junit-${{ matrix.shard }}
+          path: |
+            build/test-results/test/TEST-*.xml
+            build/test-results/test/shard-package.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 5
+
+  rc-qualified:
+    needs: [rc-package, rc-junit, public-gui-smoke, legacy-normal-performance, legacy-tracker-performance]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.rc-package.outputs.package-artifact-id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/rc-package
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: rc-junit-*
+          path: ${{ runner.temp }}/rc-junit
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: rc-gui-*
+          path: ${{ runner.temp }}/rc-gui
+      - name: Qualify the exact candidate package after every required job passes
+        run: |
+          for shard in 0 1 2 3; do
+            mv "$RUNNER_TEMP/rc-junit/rc-junit-$shard" "$RUNNER_TEMP/rc-junit/$shard"
+          done
+          python3 -m pip install "PyYAML==6.0.2"
+          python3 scripts/ci/rc-qualification.py qualify "$RUNNER_TEMP/rc-package" "$RUNNER_TEMP/rc-junit" \
+            "$RUNNER_TEMP/rc-gui" "$RUNNER_TEMP/rc-package/qualification.json"
+      - name: Upload exact qualified jar and provenance
+        uses: actions/upload-artifact@v4
+        with:
+          name: qualified-wayheatmaptracer
+          path: |
+            ${{ runner.temp }}/rc-package/wayheatmaptracer.jar
+            ${{ runner.temp }}/rc-package/qualification.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 15
+
   public-validation:
+    needs: qualification-route
+    if: needs.qualification-route.outputs.mode == 'ordinary'
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     steps:
@@ -328,7 +532,10 @@ jobs:
           retention-days: 5
 
   public-gui-smoke:
-    needs: public-validation
+    needs: [qualification-route, public-validation, rc-package]
+    if: >-
+      always() && !cancelled() && needs.qualification-route.result == 'success' &&
+      (needs.public-validation.result == 'success' || needs.rc-package.result == 'success')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
@@ -383,15 +590,33 @@ jobs:
             report: public-gui-smoke-stepwise-move-b-a
             mode: MOVE_EXISTING_NODES
             order: B_A
+          - engine: LEGACY_V02
+            report: public-gui-smoke-move-to-precise
+            mode: MOVE_EXISTING_NODES
+            order: MOVE_TO_PRECISE
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: true
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - uses: actions/download-artifact@v4
+        if: needs.rc-package.result == 'success'
+        with:
+          artifact-ids: ${{ needs.rc-package.outputs.package-artifact-id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/rc-package
+      - name: Select and verify the exact candidate package
+        if: needs.rc-package.result == 'success'
+        run: |
+          python3 scripts/ci/rc-qualification.py verify-package "$RUNNER_TEMP/rc-package"
+          echo "ORG_GRADLE_PROJECT_publicCandidateJar=$RUNNER_TEMP/rc-package/wayheatmaptracer.jar" >> "$GITHUB_ENV"
       - name: Prepare pinned JOSM 19555 host
         run: |
           python3 scripts/prepare-ci-josm19555.py --output-dir "$RUNNER_TEMP/josm19555-host"
@@ -410,6 +635,20 @@ jobs:
       - name: Require public GUI smoke summary after a passing run
         if: success()
         run: test -s build/reports/${{ matrix.report }}/summary.json
+      - name: Require passing candidate GUI and host receipts
+        if: needs.rc-package.result == 'success'
+        env:
+          REPORT: ${{ matrix.report }}
+        run: python3 scripts/ci/rc-qualification.py record-gui "$RUNNER_TEMP/rc-package" "build/reports/$REPORT"
+      - name: Upload candidate GUI package identity
+        uses: actions/upload-artifact@v4
+        if: needs.rc-package.result == 'success'
+        with:
+          name: rc-gui-${{ matrix.report }}
+          path: build/reports/${{ matrix.report }}/gui-package.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 5
       - name: Upload public GUI smoke summary
         uses: actions/upload-artifact@v4
         if: always()
@@ -417,6 +656,7 @@ jobs:
           name: ${{ matrix.report }}-summary
           path: build/reports/${{ matrix.report }}/summary.json
           if-no-files-found: ignore
+          overwrite: true
           retention-days: 5
       - name: Upload public GUI host receipt
         uses: actions/upload-artifact@v4
@@ -425,6 +665,7 @@ jobs:
           name: ${{ matrix.report }}-host-runtime
           path: build/reports/${{ matrix.report }}/host-runtime.json
           if-no-files-found: ignore
+          overwrite: true
           retention-days: 5
 
   g004-gui-diagnostic:
@@ -565,6 +806,8 @@ jobs:
           retention-days: 5
 
   legacy-normal-performance:
+    needs: qualification-route
+    if: needs.qualification-route.outputs.mode != 'qualified-tag'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -573,6 +816,9 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: true
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -617,9 +863,12 @@ jobs:
           name: public-legacy-normal-performance
           path: ${{ runner.temp }}/legacy-normal-performance/
           if-no-files-found: ignore
+          overwrite: true
           retention-days: 5
 
   legacy-tracker-performance:
+    needs: qualification-route
+    if: needs.qualification-route.outputs.mode != 'qualified-tag'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -628,6 +877,9 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: true
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -675,4 +927,5 @@ jobs:
           name: public-legacy-tracker-performance
           path: ${{ runner.temp }}/legacy-tracker-performance/
           if-no-files-found: ignore
+          overwrite: true
           retention-days: 5

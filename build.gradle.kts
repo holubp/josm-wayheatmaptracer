@@ -180,8 +180,15 @@ tasks.register<JavaExec>("v022GenerateFixtures") {
 tasks.register<JavaExec>("v022PublicGuiSmoke") {
     group = "verification"
     description = "Runs the public analytic A, B or Legacy-then-B fixture through the real JOSM GUI"
-    dependsOn(tasks.jar)
-    classpath = sourceSets["tools"].runtimeClasspath
+    val candidateJar = providers.gradleProperty("publicCandidateJar").orNull?.let { file(it) }
+    if (candidateJar == null) {
+        dependsOn(tasks.jar)
+        classpath = sourceSets["tools"].runtimeClasspath
+    } else {
+        require(candidateJar.isFile) { "publicCandidateJar must name an existing candidate jar" }
+        // The smoke harness and plugin are both in the package being qualified.
+        classpath = files(candidateJar) + configurations["toolsRuntimeClasspath"] + configurations["runtimeClasspath"]
+    }
     mainClass.set("org.openstreetmap.josm.plugins.wayheatmaptracer.PublicGuiSmokeMain")
     // JOSM 19555 checks these exports during GUI startup and opens a blocking
     // sanity dialog when its Java process lacks them.
@@ -217,8 +224,8 @@ tasks.register<JavaExec>("v022PublicGuiSmoke") {
     systemProperty("josm.pref", root.get().file("isolated-home/preferences").asFile.absolutePath)
     systemProperty("josm.userdata", root.get().file("isolated-home/userdata").asFile.absolutePath)
     systemProperty("josm.cache", root.get().file("isolated-home/cache").asFile.absolutePath)
-    args(root.get().file("summary.json").asFile.absolutePath,
-        tasks.jar.get().archiveFile.get().asFile.absolutePath)
+    val smokeJar = candidateJar ?: tasks.jar.get().archiveFile.get().asFile
+    args(root.get().file("summary.json").asFile.absolutePath, smokeJar.absolutePath)
 }
 
 tasks.jar {

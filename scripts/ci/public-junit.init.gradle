@@ -1,0 +1,20 @@
+// Scope candidate-class substitution and discovery to the public RC jobs.
+gradle.projectsEvaluated {
+    def project = gradle.rootProject
+    def sourceSets = project.extensions.getByType(org.gradle.api.tasks.SourceSetContainer)
+    def candidateJar = project.providers.gradleProperty('publicCandidateJar').orNull
+    project.tasks.register('discoverPublicJUnit', JavaExec) {
+        dependsOn(project.tasks.named('testClasses'))
+        classpath = sourceSets.test.runtimeClasspath
+        mainClass.set(project.file('scripts/ci/PublicJUnitInventory.java').absolutePath)
+        args(project.providers.gradleProperty('publicJUnitInventory').get())
+        args(sourceSets.test.output.classesDirs.files.collect { it.absolutePath })
+    }
+    if (candidateJar != null) {
+        project.tasks.named('test', Test) {
+            classpath = sourceSets.test.output + project.files(candidateJar) + project.configurations.testRuntimeClasspath
+            reports.junitXml.includeSystemOutLog = false
+            reports.junitXml.includeSystemErrLog = false
+        }
+    }
+}

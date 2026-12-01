@@ -109,17 +109,20 @@ def test_diagnostic_job_does_not_change_public_release_gates_or_permissions() ->
     assert set(jobs) == {
         "public-validation", "public-gui-smoke", "g004-gui-diagnostic",
         "legacy-normal-performance", "legacy-tracker-performance", "g004-focused-tests",
+        "qualification-route", "rc-package", "rc-junit", "rc-qualified",
     }
-    assert jobs["public-gui-smoke"]["needs"] == "public-validation"
+    assert jobs["public-gui-smoke"]["needs"] == ["qualification-route", "public-validation", "rc-package"]
     public_matrix = jobs["public-gui-smoke"]["strategy"]["matrix"]["include"]
-    assert len(public_matrix) == 12
-    assert public_matrix[-4:] == DIAGNOSTIC_MATRIX[7:11]
+    assert len(public_matrix) == 13
+    assert public_matrix[-5:-1] == DIAGNOSTIC_MATRIX[7:11]
     assert jobs["public-gui-smoke"]["strategy"]["matrix"]["include"][:3] == [
         {"engine": "PROBABILISTIC", "report": "public-gui-smoke-migrate-b", "mode": "PRECISE_SHAPE", "order": "A_B"},
         {"engine": "PROBABILISTIC", "report": "public-gui-smoke-native-interval", "mode": "PRECISE_SHAPE", "order": "INTERVAL"},
         {"engine": "LEGACY_THEN_B", "report": "public-gui-smoke-migrate-sequential", "mode": "PRECISE_SHAPE", "order": "A_B"},
     ]
     assert public_matrix[2] == DIAGNOSTIC_MATRIX[-1]
-    assert public_matrix[3:] == DIAGNOSTIC_MATRIX[2:-1]
+    assert public_matrix[3:-1] == DIAGNOSTIC_MATRIX[2:-1]
+    assert public_matrix[-1] == {"engine": "LEGACY_V02", "report": "public-gui-smoke-move-to-precise",
+                                 "mode": "MOVE_EXISTING_NODES", "order": "MOVE_TO_PRECISE"}
     assert jobs["public-validation"]["timeout-minutes"] == "300"
     assert jobs["public-validation"]["steps"][-1]["with"]["name"] == "public-validated-wayheatmaptracer"
