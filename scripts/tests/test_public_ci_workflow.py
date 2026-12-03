@@ -326,8 +326,14 @@ def test_rc_package_is_promoted_only_after_every_release_gate():
         assert exact_package["with"]["artifact-ids"] == "${{ needs.rc-package.outputs.package-artifact-id }}"
         assert exact_package["with"]["merge-multiple"] == "true"
     assert jobs["rc-junit"]["strategy"] == {"fail-fast": "false", "matrix": {"shard": ["0", "1", "2", "3"]}}
-    assert jobs["rc-qualified"]["needs"] == ["rc-package", "rc-junit", "public-gui-smoke",
-                                            "legacy-normal-performance", "legacy-tracker-performance"]
+    qualification_gates = ["rc-package", "rc-junit", "public-gui-smoke",
+                           "legacy-normal-performance", "legacy-tracker-performance"]
+    assert jobs["rc-qualified"]["needs"] == ["qualification-route", *qualification_gates]
+    assert jobs["rc-qualified"]["if"] == " && ".join([
+        "always()", "!cancelled()", "needs.qualification-route.result == 'success'",
+        "needs.qualification-route.outputs.mode == 'candidate'",
+        *(f"needs.{gate}.result == 'success'" for gate in qualification_gates),
+    ])
     upload = jobs["rc-qualified"]["steps"][-1]
     assert upload["uses"] == "actions/upload-artifact@v4" and "if" not in upload
     assert upload["with"]["name"] == "qualified-wayheatmaptracer"

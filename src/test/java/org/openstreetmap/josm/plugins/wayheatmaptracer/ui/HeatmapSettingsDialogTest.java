@@ -130,6 +130,13 @@ class HeatmapSettingsDialogTest {
                 JScrollPane scroll = find(dialog, JScrollPane.class, candidate -> true);
                 assertNotNull(scroll);
                 assertTrue(scroll.getViewport().getHeight() < 325);
+                Container form = assertInstanceOf(Container.class, scroll.getViewport().getView());
+                JButton pasteCookies = find(dialog, JButton.class, button -> "Paste cookie header...".equals(button.getText()));
+                assertNotNull(pasteCookies);
+                assertTrue(SwingUtilities.isDescendingFrom(pasteCookies, form.getComponent(0)),
+                    "Cookie access belongs in the first settings section");
+                assertTrue(visibleInsideViewport(pasteCookies, scroll),
+                    "Pasting cookies should be available without scrolling");
                 for (String action : new String[]{"OptionPane.okButtonText", "OptionPane.cancelButtonText"}) {
                     JButton button = find(dialog, JButton.class,
                         candidate -> candidate.getText().equals(UIManager.getString(action)));

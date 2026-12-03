@@ -142,6 +142,8 @@ class RefinementControlsTest {
             focus(controls[0], "refineB-menu");
             key(robot, KeyEvent.VK_SPACE);
             key(robot, KeyEvent.VK_ENTER);
+            mousePrecise(robot, controls[0], "refineA-menu");
+            mousePrecise(robot, controls[0], "refineB-menu");
             focus(controls[0], "candidate");
             robot.keyPress(KeyEvent.VK_ALT);
             key(robot, KeyEvent.VK_DOWN);
@@ -164,7 +166,9 @@ class RefinementControlsTest {
             focus(controls[0], "refine-precise-retry");
             key(robot, KeyEvent.VK_SPACE);
             SwingUtilities.invokeAndWait(() -> {
-                assertEquals(List.of("precise:CORRIDOR_AWARE", "precise:PROBABILISTIC", "select:hot", "undo", "redo", "retry:b"), events.events);
+                assertEquals(List.of("precise:CORRIDOR_AWARE", "precise:PROBABILISTIC",
+                        "precise:CORRIDOR_AWARE", "precise:PROBABILISTIC", "select:hot",
+                        "undo", "redo", "retry:b"), events.events);
                 assertEquals(1, exports.get());
                 var scroll = (JScrollPane) find(controls[0], "refinement-quality-scroll");
                 assertTrue(scroll.getVerticalScrollBar().getValue() > 0);
@@ -204,6 +208,31 @@ class RefinementControlsTest {
     private static void key(Robot robot, int key) {
         robot.keyPress(key);
         robot.keyRelease(key);
+        robot.waitForIdle();
+    }
+
+    private static void mousePrecise(Robot robot, Container controls, String name) throws Exception {
+        var target = new java.awt.Component[1];
+        SwingUtilities.invokeAndWait(() -> target[0] = find(controls, name));
+        click(robot, target[0]);
+        SwingUtilities.invokeAndWait(() -> {
+            var menu = ((JButton) target[0]).getComponentPopupMenu();
+            assertTrue(menu.isShowing(), name + " did not open its menu");
+            target[0] = find(menu, name + "-precise");
+        });
+        click(robot, target[0]);
+    }
+
+    private static void click(Robot robot, Component component) throws Exception {
+        var center = new java.awt.Point[1];
+        SwingUtilities.invokeAndWait(() -> {
+            assertTrue(component.isShowing());
+            center[0] = component.getLocationOnScreen();
+            center[0].translate(component.getWidth() / 2, component.getHeight() / 2);
+        });
+        robot.mouseMove(center[0].x, center[0].y);
+        robot.mousePress(java.awt.event.InputEvent.BUTTON1_DOWN_MASK);
+        robot.mouseRelease(java.awt.event.InputEvent.BUTTON1_DOWN_MASK);
         robot.waitForIdle();
     }
 

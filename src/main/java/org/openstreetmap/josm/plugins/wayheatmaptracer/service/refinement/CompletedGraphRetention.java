@@ -6,10 +6,12 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.*;
 /** Post-frame same-ledger settlement. Acquisition/currentness owners are never retired here. */
 final class CompletedGraphRetention {
     enum Status { NOT_ATTEMPTED, SETTLED, UNAVAILABLE }
-    // 512 bytes per traversal slot covers identity indexes, record metadata and preflight staging.
-    // This is transient metadata capacity, charged to the unchanged operation ledger, not a new work pool.
+    // Graph and exchange metadata share the same transient cap on the operation ledger.
     private static final long METADATA_BYTES=64L*1024*1024;
-    private static final int METADATA_ENTRIES=(int)((METADATA_BYTES-4096)/512);
+    private static final long METADATA_HEADER_BYTES=4096L;
+    // Graph traversal slots cover identity indexes and record metadata.
+    private static final long GRAPH_SLOT_BYTES=512L;
+    private static final int METADATA_ENTRIES=(int)((METADATA_BYTES-METADATA_HEADER_BYTES)/GRAPH_SLOT_BYTES);
     // Exchange stages references to existing objects, not the recursive graph inventory.
     // 256 bytes per slot covers list/identity-table references, boxed counts, HashMap nodes
     // (including collision tree nodes), and spare/new map capacity while a table grows.
@@ -18,29 +20,42 @@ final class CompletedGraphRetention {
         private final AttemptMemoryLedger.Owner owner;
         private long admitted;
         private boolean exchanging;
-        InventoryCapacity(AttemptMemoryLedger.Owner owner){this.owner=owner;owner.reserve(4096);}
+        InventoryCapacity(AttemptMemoryLedger.Owner owner){this.owner=owner;owner.reserve(METADATA_HEADER_BYTES);}
         void admit(long needed) {
             if(needed>METADATA_ENTRIES)throw new RefinementSession.Refused(RefinementModels.RefusalReason.PAYLOAD_LIMIT);
             if(needed<=admitted)return;
             if(exchanging)throw new RefinementSession.Refused(RefinementModels.RefusalReason.PAYLOAD_LIMIT);
-            long rounded=Math.min(METADATA_ENTRIES,((needed+63)/64)*64);
-            owner.reserve(Math.multiplyExact(512L,rounded-admitted));
+            long rounded=Math.min(METADATA_ENTRIES,roundSlots(needed));
+            owner.reserve(Math.multiplyExact(GRAPH_SLOT_BYTES,rounded-admitted));
             admitted=rounded;
         }
-        void prepareExchange(RefinementRootAuthority.Inventory.Traversal traversal,
-                AttemptMemoryLedger.Owner working,AttemptMemoryLedger.Owner destination) {
+        CancellationProbe prepareExchange(AttemptMemoryLedger.Owner working,
+                AttemptMemoryLedger.Owner destination,CancellationProbe probe) {
+            if(exchanging)throw new RefinementSession.Refused(RefinementModels.RefusalReason.PAYLOAD_LIMIT);
             long exchangeSlots=working.retainedExchangeEntries(destination);
-            long combinedSlots=Math.addExact(traversal.entries(),exchangeSlots);
-            if(combinedSlots>METADATA_ENTRIES)throw new RefinementSession.Refused(RefinementModels.RefusalReason.PAYLOAD_LIMIT);
-            long rounded=Math.min(METADATA_ENTRIES,((combinedSlots+63)/64)*64);
-            // The graph inventory remains admitted while the independent exchange tables are staged.
-            long exchangeBytes=Math.addExact(4096L,Math.multiplyExact(EXCHANGE_SLOT_BYTES,rounded-traversal.entries()));
-            long graphBytes=Math.addExact(4096L,Math.multiplyExact(512L,admitted));
-            if(exchangeBytes>METADATA_BYTES-graphBytes)throw new RefinementSession.Refused(RefinementModels.RefusalReason.PAYLOAD_LIMIT);
+            // Preserve all already-rounded graph reservations while staging the separate exchange tables.
+            long graphBytes=METADATA_HEADER_BYTES+GRAPH_SLOT_BYTES*admitted;
+            long remaining=METADATA_BYTES-graphBytes;
+            if(exchangeSlots>(remaining-METADATA_HEADER_BYTES)/EXCHANGE_SLOT_BYTES)
+                throw new RefinementSession.Refused(RefinementModels.RefusalReason.PAYLOAD_LIMIT);
+            long exchangeBytes=METADATA_HEADER_BYTES+EXCHANGE_SLOT_BYTES*roundSlots(exchangeSlots);
+            if(exchangeBytes>remaining)throw new RefinementSession.Refused(RefinementModels.RefusalReason.PAYLOAD_LIMIT);
             owner.reserve(exchangeBytes);
-            admitted=rounded;
             exchanging=true;
+            return new CancellationProbe() {
+                private long remainingCheckpoints=exchangeSlots;
+                @Override public boolean cancelled() {
+                    probe.checkpoint();
+                    // The exchange monitor now excludes same-ledger growth throughout preflight.
+                    if(remainingCheckpoints==exchangeSlots && working.retainedExchangeEntries(destination)>exchangeSlots
+                            || remainingCheckpoints==0)
+                        throw new RefinementSession.Refused(RefinementModels.RefusalReason.PAYLOAD_LIMIT);
+                    remainingCheckpoints--;
+                    return false;
+                }
+            };
         }
+        private static long roundSlots(long slots) {return ((slots+63)/64)*64;}
     }
     private final RefinementRootAuthority root;
     private final AttemptMemoryLedger.Owner operation;
@@ -113,8 +128,8 @@ final class CompletedGraphRetention {
             long bytes=Math.addExact(256L,Math.multiplyExact(64L,members.size()));
             for(long value:charges.values()){probe.checkpoint();bytes=Math.addExact(bytes,value);}
             var group=new RetainedGroup(bytes,members);
-            capacity.prepareExchange(traversal,working,destination);
-            working.replaceWithRetainedGroup(destination,run,bytes,()->{traversal.allocate(1);return false;});exchanged=true;
+            var exchange=capacity.prepareExchange(working,destination,probe);
+            working.replaceWithRetainedGroup(destination,run,bytes,exchange);exchanged=true;
             settled.put(run,group);status=Status.SETTLED;
         } finally {if(!exchanged){destination.close();status=Status.UNAVAILABLE;}}
     }
@@ -134,8 +149,8 @@ final class CompletedGraphRetention {
             for(var candidate:result.candidates())for(var source:candidate.retainedSources().values())source(source,destination,borrowed,traversal);
             var charges=RefinementRootAuthority.completedCharges(borrowed,traversal,result);
             long bytes=headerInCapacity?4096:0;for(long value:charges.values()){probe.checkpoint();bytes=Math.addExact(bytes,value);}
-            inventoryCapacity.prepareExchange(traversal,capacity,destination);
-            capacity.replaceWithRetainedGroup(destination,result,bytes,()->{traversal.allocate(1);return false;});exchanged=true;status=Status.SETTLED;
+            var exchange=inventoryCapacity.prepareExchange(capacity,destination,probe);
+            capacity.replaceWithRetainedGroup(destination,result,bytes,exchange);exchanged=true;status=Status.SETTLED;
         } finally {if(!exchanged){destination.close();status=Status.UNAVAILABLE;}}
     }
 }

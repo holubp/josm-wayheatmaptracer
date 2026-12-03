@@ -7,6 +7,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.openstreetmap.josm.data.coor.EastNorth;
 import org.openstreetmap.josm.data.coor.LatLon;
 import org.openstreetmap.josm.data.UndoRedoHandler;
@@ -312,6 +313,113 @@ class LegacyRootAuthorityCaptureTest {
         }
     }
 
+    @ParameterizedTest
+    @EnumSource(value = TrackerMode.class, names = {"CORRIDOR_AWARE", "PROBABILISTIC"})
+    void preciseGuideUsesOriginalFrozenIslandAndRetainsEditableMovePreview(TrackerMode engine) throws Exception {
+        var bootstrap = new LegacyRefinementBootstrap();
+        var preparation = new LegacyRefinementBootstrap.PrecisePreparation[1];
+        var review = new LegacyReviewOwner[1];
+        var fixture = new Fixture[1];
+        try (var memory = AttemptMemoryLedger.production().rootOwner()) {
+            var work = new GeometryWorkContext(Long.MAX_VALUE, Long.MAX_VALUE, Long.MAX_VALUE,
+                CancellationProbe.NONE, memory);
+            SwingUtilities.invokeAndWait(() -> {
+                var f = fixture(false, AlignmentMode.MOVE_EXISTING_NODES, false, 7);
+                fixture[0] = f;
+                var nodes = f.selection().segmentNodes();
+                for (int i = 0; i < nodes.size(); i++) {
+                    nodes.get(i).setCoor(new LatLon(50, 14 + (i - 3) * .0005));
+                    nodes.get(i).setModified(false);
+                }
+                var junction = nodes.get(3);
+                junction.put("barrier", "gate");
+                junction.setModified(false);
+                var remote = new Node(new LatLon(50.00045, 14));
+                f.data().addPrimitive(remote);
+                var branch = new Way();
+                branch.setNodes(List.of(junction, remote));
+                branch.put("highway", "path");
+                f.data().addPrimitive(branch);
+                branch.setModified(false);
+                remote.setModified(false);
+                review[0] = originalReview(f, f.selection(), Set.of(1, 2, 4, 5));
+                preparation[0] = bootstrap.captureForPrecise(review[0], null, engine, work);
+            });
+            try (var precise = preparation[0]) {
+                var root = bootstrap.complete(precise, null, work);
+                SwingUtilities.invokeAndWait(() -> {
+                    var binder = new ParentReferenceBinder();
+                    var stage = root.stage();
+                    var candidate = stage.candidates().stream().filter(c -> c.id().equals(stage.selected()))
+                        .findFirst().orElseThrow();
+                    var move = binder.bind(root.authority(), stage.id(), candidate);
+                    try (var session = liveSession(root)) {
+                        var ticket = session.begin(engine, AlignmentMode.PRECISE_SHAPE);
+                        var operation = RefinementOperationBinding.switchToPrecise(session, root.authority(), stage,
+                            ticket, precise.target().value(), work);
+                        var target = operation.editAuthority();
+                        var way = (DetachedWay) target.network().primitives().get(target.request().selectedWayKey());
+                        var frame = target.evidence().coordinateFrame();
+                        var originals = way.nodeKeys().stream()
+                            .map(key -> ((DetachedNode) target.network().primitives().get(key)).coordinate())
+                            .map(frame::toMetric).toList();
+                        var island = precise.target().value().partition().fixedIslands().get(0).range();
+                        assertEquals(new OccurrenceRange(2, 4), island);
+                        assertTrue(root.authority().network().closure().movableExistingNodeKeys().contains(way.nodeKeys().get(2)));
+                        assertTrue(target.network().closure().protectedExistingNodeKeys().contains(way.nodeKeys().get(2)));
+                        assertNotEquals(originals.get(2), move.occurrencePosition(2));
+                        assertNotEquals(originals.get(4), move.occurrencePosition(4));
+
+                        var guide = binder.bind(operation);
+                        for (int i = 0; i < originals.size(); i++) {
+                            assertEquals(i >= 2 && i <= 4 ? originals.get(i) : move.occurrencePosition(i),
+                                guide.occurrencePosition(i), "Occurrence " + i);
+                        }
+                        assertEquals(move.parentIdentity(), guide.parentIdentity());
+                        assertEquals(move.parentChoice(), guide.parentChoice());
+                        assertEquals(move.parentStage(), guide.parentStage());
+                        assertNotEquals(move.canonicalIdentity(), guide.canonicalIdentity());
+                        assertSame(candidate, operation.parent());
+                        assertSame(operation, guide.operationBinding().orElseThrow());
+                        assertSame(operation.receipt().snapshot(), guide.editAuthority().network());
+                        assertEquals(ParentTraceReference.Unavailable.FROZEN_GEOMETRY_SPAN,
+                            assertThrows(ParentTraceReference.UnavailableException.class, guide::requireRefinementGeometryAuthority).reason());
+                        assertDoesNotThrow(() -> RefinementSourcePlanner.plan(ticket, precise.original().settings(), guide));
+                        var interval = guide.slice(new OccurrenceRange(0, island.firstIndex()));
+                        var edited = new ArrayList<>(interval.points());
+                        var midpoint = ParentTraceReference.interpolate(edited.get(0), edited.get(1), .5);
+                        edited.add(1, new MetricPoint(midpoint.xMeters(), midpoint.yMeters() - .25));
+                        List<FinalRoutePointId> ids = java.util.stream.IntStream.range(0, edited.size())
+                            .mapToObj(index -> (FinalRoutePointId) new FinalRoutePointId.GeneratedCandidatePoint("child", index)).toList();
+                        var replacement = new ParentBackedComposer.Choice(interval, edited, ids,
+                            List.of(new ParentArc(0, 0, 0), new ParentArc(1, 2, 0), new ParentArc(2, 2, 1)), "child", "hot");
+                        var composed = new ParentBackedComposer().compose("composed-test", guide, List.of(replacement));
+                        assertEquals(guide.points().size() + 1, composed.points().size());
+                        assertEquals(edited.get(1), composed.points().get(1));
+                        ParentBackedComposer.requireFrozenGeometryPreserved(guide, composed);
+                        for (int occurrence = island.firstIndex(); occurrence <= island.lastIndex(); occurrence++) {
+                            var id = new FinalRoutePointId.ExistingWayNodeOccurrence(way.key(), way.nodeKeys().get(occurrence), occurrence);
+                            assertEquals(originals.get(occurrence), composed.assignments().get(id));
+                        }
+                        var changed = new FinalRoutePointId.ExistingWayNodeOccurrence(way.key(), way.nodeKeys().get(2), 2);
+                        var tamperedPoints = new ArrayList<>(composed.points());
+                        tamperedPoints.set(composed.pointIds().indexOf(changed), move.occurrencePosition(2));
+                        var tamperedAssignments = new LinkedHashMap<>(composed.assignments());
+                        tamperedAssignments.put(changed, move.occurrencePosition(2));
+                        var tampered = new ParentBackedComposer.Composed(composed.id(), tamperedPoints, composed.pointIds(),
+                            tamperedAssignments, composed.correspondence(), composed.spans());
+                        assertThrows(IllegalArgumentException.class,
+                            () -> ParentBackedComposer.requireFrozenGeometryPreserved(guide, tampered));
+                        assertNotEquals(originals.get(2), move.occurrencePosition(2));
+                        assertFalse(fixture[0].data().isModified());
+                    }
+                });
+            }
+        } finally {
+            if (review[0] != null) SwingUtilities.invokeAndWait(review[0]::close);
+        }
+    }
+
     @Test void preciseCaptureAndRevalidationSettleOperationMemoryOnCancellationOrRefusal() throws Exception {
         SwingUtilities.invokeAndWait(() -> {
             var fixture = fixture(false, AlignmentMode.MOVE_EXISTING_NODES);
@@ -371,9 +479,18 @@ class LegacyRootAuthorityCaptureTest {
     }
 
     private static LegacyReviewOwner originalReview(Fixture fixture, SelectionContext selection) {
+        return originalReview(fixture, selection, Set.of());
+    }
+
+    private static LegacyReviewOwner originalReview(Fixture fixture, SelectionContext selection, Set<Integer> moved) {
         var projection = ProjectionRegistry.getProjection();
         var original = selection.segmentNodes().stream().map(node -> node.getEastNorth(projection)).toList();
-        var candidate = new CenterlineCandidate("original", 1, List.of(), List.of()).withFinalPreviewPoints(original);
+        var preview = new ArrayList<>(original);
+        for (int occurrence : moved) {
+            var point = original.get(occurrence);
+            preview.set(occurrence, new EastNorth(point.east(), point.north() - 3));
+        }
+        var candidate = new CenterlineCandidate("original", 1, List.of(), List.of()).withFinalPreviewPoints(preview);
         var review = LegacyReviewOwner.begin(fixture.data(), selection, fixture.config());
         int size = 768;
         var image = new java.awt.image.BufferedImage(size, size, java.awt.image.BufferedImage.TYPE_INT_ARGB);
@@ -383,7 +500,7 @@ class LegacyRootAuthorityCaptureTest {
             new VisibleSourceEpoch().captureStable(), OptionalDouble.of(10.114), OptionalDouble.of(1.56));
         var detector = new DetectorAttempt("hot", "hot", TrackerMode.LEGACY_V02, DetectorAttemptStatus.APPLICABLE,
             List.of(candidate.id()), "", "");
-        review.captured(new AlignmentResult(selection, image, List.of(candidate), original, original,
+        review.captured(new AlignmentResult(selection, image, List.of(candidate), original, preview,
             List.of(), null, null, List.of(detector), List.of(candidate)),
             LegacyVisibleRefinementBootstrapTest.factualFrame(metadata, size, size, 0, 0));
         return review;
@@ -439,8 +556,11 @@ class LegacyRootAuthorityCaptureTest {
         return fixture(adjust, mode, false);
     }
     private static Fixture fixture(boolean adjust, AlignmentMode mode, boolean simplify) {
+        return fixture(adjust, mode, simplify, 5);
+    }
+    private static Fixture fixture(boolean adjust, AlignmentMode mode, boolean simplify, int count) {
         DataSet data = new DataSet(); var nodes = new ArrayList<Node>();
-        for (int i=0;i<5;i++) {var n=new Node(new LatLon(50,14+(i-2)*.0001));n.setOsmId(101+i,1);data.addPrimitive(n);nodes.add(n);}
+        for (int i=0;i<count;i++) {var n=new Node(new LatLon(50,14+(i-count/2)*.0001));n.setOsmId(101+i,1);data.addPrimitive(n);nodes.add(n);}
         Way way=new Way();way.setNodes(nodes);way.put("highway","path");data.addPrimitive(way);
         if (mode == AlignmentMode.PRECISE_SHAPE) {
             Node north=new Node(new LatLon(50.0002,14));data.addPrimitive(north);

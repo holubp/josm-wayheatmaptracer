@@ -182,19 +182,7 @@ public final class HeatmapSettingsDialog {
 
     private JScrollPane scrollableForm() {
         JPanel form = new JPanel(new GridBagLayout());
-        JPanel panel = section(form, tr("Starting alignment"));
-        row(panel, tr("Starting algorithm"), trackerMode);
-        row(panel, tr("Alignment mode"), alignmentMode);
-        note(panel, tr("Both alignment modes are available to Legacy, Corridor-aware A and experimental B. "
-            + "Move Existing Nodes keeps the selected node sequence; Precise Shape can change it."));
-        row(panel, tr("Alignment source (A and B)"), sourceMode);
-        note(panel, tr("Legacy selects managed tiles when access is configured and uses a visible layer otherwise. "
-            + "A and B can select a source explicitly. Automatic prefers managed tiles when access is configured."));
-        note(panel, tr("Refinement keeps the original capture and sampling. Refine and Smoothen use the displayed result’s edit mode. "
-            + "In Move Existing Nodes, use the A or B menu to Run in Precise Shape for one refinement. "
-            + "These settings configure the next starting alignment."));
-
-        panel = section(form, tr("Managed Strava layer and tiles"));
+        JPanel panel = section(form, tr("Managed Strava layer and tiles"));
         JButton pasteCookies = new JButton(tr("Paste cookie header..."));
         pasteCookies.addActionListener(event -> showCookiePasteDialog());
         option(panel, pasteCookies);
@@ -209,6 +197,18 @@ public final class HeatmapSettingsDialog {
         option(panel, clearManagedTileCache);
         option(panel, showAggregateIntensityLayer);
         note(panel, tr("The aggregate layer requires managed Strava access and is for display only."));
+
+        panel = section(form, tr("Starting alignment"));
+        row(panel, tr("Starting algorithm"), trackerMode);
+        row(panel, tr("Alignment mode"), alignmentMode);
+        note(panel, tr("Both alignment modes are available to Legacy, Corridor-aware A and experimental B. "
+            + "Move Existing Nodes keeps the selected node sequence; Precise Shape can change it."));
+        row(panel, tr("Alignment source (A and B)"), sourceMode);
+        note(panel, tr("Legacy selects managed tiles when access is configured and uses a visible layer otherwise. "
+            + "A and B can select a source explicitly. Automatic prefers managed tiles when access is configured."));
+        note(panel, tr("Refinement keeps the original capture and sampling. Refine and Smoothen use the displayed result’s edit mode. "
+            + "In Move Existing Nodes, use the A or B menu to Run in Precise Shape for one refinement. "
+            + "These settings configure the next starting alignment."));
 
         panel = section(form, tr("Visible-layer selection and sampling"));
         row(panel, tr("Exact heatmap layer title"), manualLayer);

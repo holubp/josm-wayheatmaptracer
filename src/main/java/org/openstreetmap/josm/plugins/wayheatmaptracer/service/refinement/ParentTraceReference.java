@@ -4,6 +4,8 @@ import java.util.*;
 import java.nio.charset.StandardCharsets;
 import java.security.*;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.*;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.LiveBPreviewService.PreciseRefinementRefusal;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.LiveBPreviewService.PreciseRefinementUnavailable;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.PostprocessingValidationWork;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.refinement.RefinementModels.*;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.tracing.*;
@@ -216,9 +218,78 @@ public final class ParentTraceReference {
                 || !parentIdentity.equals(operation.referenceIdentity())) {
             throw new IllegalArgumentException("Reference differs from the operation parent");
         }
-        return new ParentTraceReference(operation.root(),stage,choice,nativeId,selectedSource,parentIdentity,points,arcs,
-            range,operationIdentity,measuredSampling,sliceProof,legacyClosedGuide,reviewedMoveGeometry,operation);
+        var guide = operation.ticket().preciseTransition() ? preciseTransitionGuide(operation.editAuthority()) : points;
+        boolean adjusted = guide != points;
+        try {
+            var bound = new ParentTraceReference(operation.root(),stage,choice,nativeId,selectedSource,parentIdentity,guide,arcs,
+                range,operationIdentity,measuredSampling,sliceProof,!adjusted && legacyClosedGuide,
+                adjusted ? null : reviewedMoveGeometry,operation);
+            if (adjusted) bound.requireComplete();
+            return bound;
+        } catch (OutsideEditEnvelope | UnavailableException failure) {
+            if (!adjusted) throw failure;
+            throw unsafePreciseGuide("The protected Precise intervals cannot be joined safely to this Move preview.");
+        }
     }
+
+    /** Substitutes captured original geometry only for whole, newly constrained islands of an exact Move preview. */
+    private List<MetricPoint> preciseTransitionGuide(RefinementRootAuthority target) {
+        var partition = target.frozenGeometryProof().flatMap(RefinementRootAuthority.FrozenGeometryProof::capturedPartition)
+            .orElseThrow(() -> unsafePreciseGuide("The protected Precise intervals could not be verified."));
+        if (partition.fixedIslands().isEmpty()) return points;
+        if (!range.equals(root.request().selectedRange()) || points.size() != range.size() || arcs.size() != range.size()
+                || !missing.isEmpty() || !ambiguous.isEmpty() || degenerate) {
+            throw unsafePreciseGuide("This Move preview does not have exact occurrence geometry for the protected Precise intervals.");
+        }
+        for (int vertex = 0; vertex < arcs.size(); vertex++) {
+            var arc = arcs.get(vertex);
+            if (arc.originalOccurrence() != range.firstIndex() + vertex || arc.parentEdge() != Math.min(vertex, points.size() - 2)
+                    || arc.fraction() != (vertex == points.size() - 1 ? 1 : 0)) {
+                throw unsafePreciseGuide("This Move preview does not have exact occurrence geometry for the protected Precise intervals.");
+            }
+        }
+
+        var source = root.network();
+        var edit = target.network();
+        var sourceWay = (DetachedWay) source.primitives().get(root.request().selectedWayKey());
+        var targetWay = (DetachedWay) edit.primitives().get(target.request().selectedWayKey());
+        var disconnections = SharedNodeDisconnectionPlanner.forRequest(target.request(), edit);
+        var frame = root.evidence().coordinateFrame();
+        List<MetricPoint> guide = points;
+        for (var island : partition.fixedIslands()) {
+            var captured = new ArrayList<MetricPoint>(island.range().size());
+            boolean affected = false;
+            for (int occurrence = island.range().firstIndex(); occurrence <= island.range().lastIndex(); occurrence++) {
+                var key = island.occurrenceKeys().get(occurrence - island.range().firstIndex());
+                if (!sourceWay.nodeKeys().get(occurrence).equals(key) || !targetWay.nodeKeys().get(occurrence).equals(key)
+                        || !(source.primitives().get(key) instanceof DetachedNode original)
+                        || !(edit.primitives().get(key) instanceof DetachedNode fixed)
+                        || !original.coordinate().equals(fixed.coordinate()) || !fixed.equals(partition.parityPrimitives().get(key))
+                        || !edit.closure().protectedExistingNodeKeys().contains(key) || disconnections.mayPosition(occurrence)) {
+                    throw unsafePreciseGuide("The protected Precise intervals could not be verified against the original way.");
+                }
+                var point = frame.toMetric(original.coordinate());
+                if (points.get(occurrence - range.firstIndex()).distanceTo(point) > 1e-7) {
+                    if (!source.closure().movableExistingNodeKeys().contains(key))
+                        throw unsafePreciseGuide("This Move preview displaces a position that was already fixed.");
+                    affected = true;
+                }
+                captured.add(point);
+            }
+            if (affected) {
+                if (guide == points) guide = new ArrayList<>(points);
+                for (int index = 0; index < captured.size(); index++)
+                    guide.set(island.range().firstIndex() - range.firstIndex() + index, captured.get(index));
+            }
+        }
+        return guide;
+    }
+
+    private static PreciseRefinementUnavailable unsafePreciseGuide(String reason) {
+        return new PreciseRefinementUnavailable(PreciseRefinementRefusal.PROTECTED_PARENT_GEOMETRY,
+            reason + " Start a fresh Precise Shape alignment.");
+    }
+
     private static List<MetricPoint> canonicalImmovableVertices(RefinementRootAuthority root,List<MetricPoint> source,
             List<ParentArc> arcs,boolean preciseTransition) {
         var points=new ArrayList<>(source);var way=(DetachedWay)root.network().primitives().get(root.request().selectedWayKey());
@@ -237,8 +308,7 @@ public final class ParentTraceReference {
             var captured=root.evidence().coordinateFrame().toMetric(node.coordinate());
             if (points.get(vertex).distanceTo(captured)>1e-7) {
                 if (preciseTransition) {
-                    throw new org.openstreetmap.josm.plugins.wayheatmaptracer.service.LiveBPreviewService.PreciseRefinementUnavailable(
-                        org.openstreetmap.josm.plugins.wayheatmaptracer.service.LiveBPreviewService.PreciseRefinementRefusal.PROTECTED_PARENT_GEOMETRY,
+                    throw new PreciseRefinementUnavailable(PreciseRefinementRefusal.PROTECTED_PARENT_GEOMETRY,
                         "This Move preview changes an occurrence that Precise must keep fixed. Choose another Move preview.");
                 }
                 throw new IllegalArgumentException("Parent moved an originally immovable anchor");

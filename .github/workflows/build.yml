@@ -170,7 +170,15 @@ jobs:
           retention-days: 5
 
   rc-qualified:
-    needs: [rc-package, rc-junit, public-gui-smoke, legacy-normal-performance, legacy-tracker-performance]
+    needs: [qualification-route, rc-package, rc-junit, public-gui-smoke, legacy-normal-performance, legacy-tracker-performance]
+    if: >-
+      always() && !cancelled() && needs.qualification-route.result == 'success' &&
+      needs.qualification-route.outputs.mode == 'candidate' &&
+      needs.rc-package.result == 'success' &&
+      needs.rc-junit.result == 'success' &&
+      needs.public-gui-smoke.result == 'success' &&
+      needs.legacy-normal-performance.result == 'success' &&
+      needs.legacy-tracker-performance.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
