@@ -1,0 +1,250 @@
+package org.openstreetmap.josm.plugins.wayheatmaptracer.ui;
+
+import java.awt.BorderLayout;
+import java.awt.Component;
+import java.awt.FlowLayout;
+import java.awt.KeyboardFocusManager;
+import java.awt.KeyEventDispatcher;
+import java.awt.event.KeyEvent;
+import java.util.Optional;
+import javax.swing.*;
+import javax.swing.text.JTextComponent;
+import org.openstreetmap.josm.gui.dialogs.ToggleDialog;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.HighwayReviewController.*;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewArea.Reason;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanOptions;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewStatus;
+
+/** Modeless review panel. The controller remains the sole owner of review state. */
+public final class HighwayReviewDialog extends ToggleDialog {
+    /** Host bridge: methods execute on the controller's owner thread. */
+    public interface Operations {
+        default void prepare() { }
+        default void cancelPreparation() { }
+        default void scan(ScanMode mode) { }
+        default void cancelScan() { }
+        default void options(ReviewScanOptions options) { }
+        default void filter(Optional<ReviewStatus> status) { }
+        default void select(AreaKey key) { }
+        default void navigate(int direction) { }
+        default void mark(ReviewStatus status) { }
+        default Optional<ResetConfirmation> previewReset(ResetScope scope) { return Optional.empty(); }
+        default void confirmReset(ResetConfirmation confirmation) { }
+        default void focus(Row row) { }
+        default void clearHighlight() { }
+    }
+
+    private final Panel panel;
+    private final Operations operations;
+    private final Component map;
+    private final KeyEventDispatcher keys = this::dispatchKey;
+    private boolean disposed;
+
+    public HighwayReviewDialog(Operations operations, ReviewScanOptions options, Component map) {
+        super("Missing highway review", "missinghighwayreview", "Review possible missing paths", null, 360);
+        this.operations = operations;
+        this.map = map;
+        panel = new Panel(operations, options);
+        createLayout(panel, true, java.util.List.of());
+        KeyboardFocusManager.getCurrentKeyboardFocusManager().addKeyEventDispatcher(keys);
+    }
+
+    /** Publish the latest immutable owner view on the EDT. */
+    public void update(View view) { panel.update(view); }
+
+    private boolean dispatchKey(KeyEvent event) {
+        if (disposed || !isDialogShowing() || event.getID() != KeyEvent.KEY_PRESSED
+                || event.getModifiersEx() != (KeyEvent.ALT_DOWN_MASK | KeyEvent.SHIFT_DOWN_MASK)) return false;
+        Component focus = KeyboardFocusManager.getCurrentKeyboardFocusManager().getFocusOwner();
+        if (focus instanceof JTextComponent || focus == null || !(SwingUtilities.isDescendingFrom(focus, this)
+                || focus == map || map instanceof java.awt.Container && SwingUtilities.isDescendingFrom(focus, (java.awt.Container) map))) return false;
+        // Preserve an existing focused component's shortcut before handling ours.
+        KeyStroke stroke = KeyStroke.getKeyStrokeForEvent(event);
+        for (Component current = focus; current != null; current = current.getParent()) {
+            if (current instanceof JComponent component) {
+                int condition = current == focus ? JComponent.WHEN_FOCUSED : JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT;
+                if (component.getInputMap(condition).get(stroke) != null
+                        || component.getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW).get(stroke) != null) return false;
+            }
+        }
+        switch (event.getKeyCode()) {
+            case KeyEvent.VK_RIGHT -> operations.navigate(1);
+            case KeyEvent.VK_LEFT -> operations.navigate(-1);
+            case KeyEvent.VK_I -> operations.mark(ReviewStatus.IGNORED);
+            case KeyEvent.VK_D -> operations.mark(ReviewStatus.DONE);
+            default -> { return false; }
+        }
+        return true;
+    }
+
+    @Override public void destroy() {
+        if (!disposed) {
+            disposed = true;
+            KeyboardFocusManager.getCurrentKeyboardFocusManager().removeKeyEventDispatcher(keys);
+            operations.clearHighlight();
+            super.destroy();
+        }
+    }
+
+    /** Swing content is separately constructible for headless owner-port tests. */
+    static final class Panel extends JPanel {
+        final JList<String> rows = new JList<>(new DefaultListModel<>());
+        private final Operations operations;
+        private final JLabel preparation = new JLabel();
+        private final JLabel scanState = new JLabel();
+        private final JLabel coverage = new JLabel();
+        private final JLabel permission = new JLabel();
+        private final JButton prepare = new JButton("Prepare imagery");
+        private final JButton cancelPreparation = new JButton("Cancel preparation");
+        private final JButton scan = new JButton("Scan for missing paths");
+        private final JButton covered = new JButton("Scan covered area only");
+        private final JButton cancelScan = new JButton("Cancel scan");
+        private final JButton ignored = new JButton("Ignore");
+        private final JButton done = new JButton("Done");
+        private final JButton reopen = new JButton("To review");
+        private final JButton clearArea = new JButton("Clear statuses in downloaded area");
+        private final JButton clearAll = new JButton("Clear all statuses");
+        private final JSpinner minimum;
+        private final JSpinner tolerance;
+        private java.util.List<Row> displayed = java.util.List.of();
+        private boolean updating;
+        private AreaKey highlighted;
+
+        Panel(Operations operations, ReviewScanOptions options) {
+            super(new BorderLayout());
+            this.operations = operations;
+            minimum = new JSpinner(new SpinnerNumberModel(options.minimumOutsideLengthMetres(), .1, 100000., 1.));
+            tolerance = new JSpinner(new SpinnerNumberModel(options.highwayToleranceMetres(), .1, 100000., 1.));
+            JPanel controls = new JPanel(); controls.setLayout(new BoxLayout(controls, BoxLayout.Y_AXIS));
+            controls.add(line(new JLabel("Minimum outside length (m)"), minimum));
+            controls.add(line(new JLabel("Highway tolerance (m)"), tolerance));
+            controls.add(line(prepare, cancelPreparation)); controls.add(preparation);
+            controls.add(line(scan, covered, cancelScan)); controls.add(scanState); controls.add(coverage); controls.add(permission);
+            JComboBox<String> filter = new JComboBox<>(new String[]{"To review", "All", "Ignored", "Done"});
+            controls.add(line(new JLabel("Show"), filter));
+            add(controls, BorderLayout.NORTH); add(new JScrollPane(rows), BorderLayout.CENTER);
+            JPanel actions = new JPanel(); actions.setLayout(new BoxLayout(actions, BoxLayout.Y_AXIS));
+            JButton previous = new JButton("Previous"), next = new JButton("Next");
+            actions.add(line(previous, next, ignored, done, reopen)); actions.add(line(clearArea, clearAll));
+            actions.add(new JLabel("Magenta: missing way; cyan: deviation; amber: reviewed footprint"));
+            actions.add(new JLabel("Alt+Shift+Left/Right: navigate; Alt+Shift+I/D: Ignore/Done"));
+            add(actions, BorderLayout.SOUTH);
+            prepare.addActionListener(e -> operations.prepare()); cancelPreparation.addActionListener(e -> operations.cancelPreparation());
+            scan.addActionListener(e -> operations.scan(ScanMode.FULL)); covered.addActionListener(e -> operations.scan(ScanMode.COVERED_ONLY));
+            cancelScan.addActionListener(e -> operations.cancelScan());
+            minimum.addChangeListener(e -> updateOptions()); tolerance.addChangeListener(e -> updateOptions());
+            filter.addActionListener(e -> operations.filter(switch (filter.getSelectedIndex()) {
+                case 0 -> Optional.of(ReviewStatus.TO_REVIEW); case 2 -> Optional.of(ReviewStatus.IGNORED);
+                case 3 -> Optional.of(ReviewStatus.DONE); default -> Optional.empty(); }));
+            rows.addListSelectionListener(e -> {
+                if (!updating && !e.getValueIsAdjusting() && rows.getSelectedIndex() >= 0) {
+                    Row row = displayed.get(rows.getSelectedIndex()); operations.select(row.key());
+                }
+            });
+            previous.addActionListener(e -> operations.navigate(-1)); next.addActionListener(e -> operations.navigate(1));
+            ignored.addActionListener(e -> operations.mark(ReviewStatus.IGNORED)); done.addActionListener(e -> operations.mark(ReviewStatus.DONE));
+            reopen.addActionListener(e -> operations.mark(ReviewStatus.TO_REVIEW));
+            clearArea.addActionListener(e -> reset(ResetScope.DOWNLOADED_AREA)); clearAll.addActionListener(e -> reset(ResetScope.ALL));
+        }
+        private static JPanel line(Component... components) {
+            JPanel result = new JPanel(new FlowLayout(FlowLayout.LEADING));
+            for (Component component : components) result.add(component);
+            return result;
+        }
+        private void updateOptions() {
+            operations.options(new ReviewScanOptions(((Number) minimum.getValue()).doubleValue(), ((Number) tolerance.getValue()).doubleValue()));
+        }
+        private void reset(ResetScope scope) {
+            operations.previewReset(scope).ifPresent(value -> {
+                String area = scope == ResetScope.ALL ? "all saved areas, sources and activities" : "the active downloaded area, across all sources and activities";
+                if (JOptionPane.showConfirmDialog(this, "Clear statuses in " + area + "?\nAffected saved areas: " + value.affectedCount(),
+                        "Confirm status reset", JOptionPane.OK_CANCEL_OPTION) == JOptionPane.OK_OPTION) operations.confirmReset(value);
+            });
+        }
+        private static String escape(String value) {
+            return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
+        }
+        void update(View view) {
+            updating = true;
+            try {
+                displayed = view.rows();
+                DefaultListModel<String> model = (DefaultListModel<String>) rows.getModel(); model.clear();
+                int selected = -1;
+                for (int i = 0; i < displayed.size(); i++) {
+                    Row row = displayed.get(i);
+                    String reasons = row.reasons().isEmpty() ? "Saved footprint" :
+                        (row.reasons().contains(Reason.MISSING_WAY) ? "Missing way" : "") +
+                        (row.reasons().contains(Reason.SUSPICIOUS_DEVIATION) ? " Deviation" : "");
+                    model.addElement(row.status() + ": " + reasons);
+                    if (view.selectedArea().map(r -> r.key().equals(row.key())).orElse(false)) selected = i;
+                }
+                rows.setSelectedIndex(selected);
+                AreaKey nextHighlight = view.selectedArea().map(Row::key).orElse(null);
+                if (!java.util.Objects.equals(highlighted, nextHighlight)) {
+                    highlighted = nextHighlight;
+                    if (view.selectedArea().isPresent()) operations.focus(view.selectedArea().get());
+                    else operations.clearHighlight();
+                }
+                preparation.setText("Preparation: " + view.preparationState() + " (" + view.preparationReason() + ")");
+                scanState.setText("Scan: " + view.scanState() + " (" + view.failure() + ")" + (view.stale() ? " — results stale" : ""));
+                coverage.setText("Uncovered imagery: " + (view.preparationUncovered().area().isEmpty() ? "none" : "present")
+                        + "; scan coverage: " + view.coverage().keySet());
+                permission.setText(view.capabilities().map(c -> {
+                    StringBuilder text = new StringBuilder("<html>");
+                    if (!c.localAnalysis().allowed()) text.append("Analysis: ").append(escape(c.localAnalysis().reason())).append("<br>");
+                    if (!c.retention().allowed()) text.append("Retention: ").append(escape(c.retention().reason())).append("<br>");
+                    if (!c.backgroundAcquisition().allowed()) text.append("Acquisition: ").append(escape(c.backgroundAcquisition().reason())).append("<br>");
+                    return text.append("</html>").toString();
+                }).orElse("Source unavailable"));
+                Actions a = view.actions(); prepare.setEnabled(a.canPrepare()); cancelPreparation.setEnabled(view.preparationState().active());
+                scan.setEnabled(a.canScan()); covered.setEnabled(a.canScanCoveredOnly()); cancelScan.setEnabled(a.canCancelScan());
+                ignored.setEnabled(a.canMarkSelected()); done.setEnabled(a.canMarkSelected()); reopen.setEnabled(a.canMarkSelected());
+                clearArea.setEnabled(a.canClearDownloaded()); clearAll.setEnabled(a.canClearAll());
+            } finally { updating = false; }
+        }
+    }
+    /** Exact geographic footprint and classified lines, rendered without editing OSM. */
+    public static final class MapHighlight implements org.openstreetmap.josm.gui.layer.MapViewPaintable, AutoCloseable {
+        private final org.openstreetmap.josm.gui.MapView map;
+        private Row row;
+        public MapHighlight(org.openstreetmap.josm.gui.MapView map) { this.map = java.util.Objects.requireNonNull(map); }
+        public void focus(Row selected) {
+            row = java.util.Objects.requireNonNull(selected);
+            map.addTemporaryLayer(this);
+            java.awt.geom.Rectangle2D b = selected.footprint().area().getBounds2D();
+            if (!b.isEmpty()) map.zoomTo(new org.openstreetmap.josm.data.Bounds(b.getMinY(), b.getMinX(), b.getMaxY(), b.getMaxX()));
+            map.repaint();
+        }
+        public void clear() { row = null; map.removeTemporaryLayer(this); map.repaint(); }
+        @Override public void close() { clear(); }
+        @Override public void paint(java.awt.Graphics2D graphics, org.openstreetmap.josm.gui.MapView view,
+                                    org.openstreetmap.josm.data.Bounds bounds) {
+            if (row == null) return;
+            java.awt.Graphics2D g = (java.awt.Graphics2D) graphics.create();
+            try {
+                java.awt.geom.Path2D path = new java.awt.geom.Path2D.Double(java.awt.geom.Path2D.WIND_EVEN_ODD);
+                double[] p = new double[6];
+                for (var it = row.footprint().area().getPathIterator(null, 1e-8); !it.isDone(); it.next()) {
+                    int type = it.currentSegment(p);
+                    if (type == java.awt.geom.PathIterator.SEG_CLOSE) { path.closePath(); continue; }
+                    java.awt.geom.Point2D q = view.getPoint2D(new org.openstreetmap.josm.data.coor.LatLon(p[1], p[0]));
+                    if (type == java.awt.geom.PathIterator.SEG_MOVETO) path.moveTo(q.getX(), q.getY());
+                    else if (type == java.awt.geom.PathIterator.SEG_LINETO) path.lineTo(q.getX(), q.getY());
+                }
+                g.setColor(new java.awt.Color(255, 190, 0, 50)); g.fill(path);
+                g.setColor(new java.awt.Color(255, 190, 0)); g.setStroke(new java.awt.BasicStroke(2)); g.draw(path);
+                for (var portion : row.portions()) {
+                    g.setColor(portion.reason() == Reason.MISSING_WAY ? java.awt.Color.MAGENTA : java.awt.Color.CYAN);
+                    g.setStroke(new java.awt.BasicStroke(4));
+                    java.awt.geom.Path2D line = new java.awt.geom.Path2D.Double(); boolean first = true;
+                    for (var point : portion.points()) {
+                        var q = view.getPoint2D(new org.openstreetmap.josm.data.coor.LatLon(point.lat(), point.lon()));
+                        if (first) { line.moveTo(q.getX(), q.getY()); first = false; } else line.lineTo(q.getX(), q.getY());
+                    }
+                    g.draw(line);
+                }
+            } finally { g.dispose(); }
+        }
+    }
+
+}
