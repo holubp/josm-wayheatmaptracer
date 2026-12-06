@@ -204,15 +204,97 @@ class HighwayGapDetectorTest {
         assertEquals(4, partial.readCalls);
     }
 
-    @Test void decodedTileCapacityRefusesWithCoverageBeforeReading() {
-        Scene tooMany = displaced(30, 9);
-        tooMany.unpreparedTiles = 65;
-        tooMany.extraTilesPrepared = true;
-        var result = tooMany.scan();
+    @Test void moreThan64ActiveTilesKeepOneFullLengthFindingAcrossTheSeam() {
+        Scene scene = displaced(30, 9);
+        var local = scene.scan();
+        scene.readsByAddress.clear();
+        scene.unpreparedTiles = 61;
+        scene.extraTilesPrepared = true;
+
+        var result = scene.scan();
+        assertPortion(result, Reason.SUSPICIOUS_DEVIATION, 24, 35);
+        assertEquals(portions(local).get(0).points(), portions(result).get(0).points());
+        assertEquals(portions(local).get(0).supportedLengthMetres(), portions(result).get(0).supportedLengthMetres());
+        assertTrue(scene.contains(result, Coverage.ASSESSED, 0, 6));
+        assertTrue(scene.contains(result, Coverage.ASSESSED, (123 * Scene.TILE + 5) * scene.pitch, -5));
+        assertFalse(scene.contains(result, Coverage.CAPACITY, 0, 6));
+        assertEquals(65, scene.readsByAddress.size());
+    }
+
+    @Test void excessiveHighwaySegmentsStillRefuseWithCoverageBeforeReading() {
+        Scene scene = displaced(30, 9);
+        scene.roads.addAll(java.util.Collections.nCopies(200_000, scene.roads.get(0)));
+        var result = scene.scan();
         assertTrue(result.areas().isEmpty());
-        assertTrue(tooMany.contains(result, Coverage.CAPACITY, 0, 6));
-        assertFalse(tooMany.contains(result, Coverage.ASSESSED, 0, 6));
-        assertEquals(0, tooMany.readCalls);
+        assertTrue(scene.contains(result, Coverage.CAPACITY, 0, 6));
+        assertFalse(scene.contains(result, Coverage.ASSESSED, 0, 6));
+        assertEquals(0, scene.readCalls);
+    }
+
+    @Test void smallCachesPreserveCoverageGroupingLabelsAndGeometryAcrossSeams() {
+        Scene mixed = displaced(64, 9);
+        mixed.ridge(-31, -3, 0, -3, .55, 1.1);
+        Scene hole = displaced(70, 9);
+        hole.hole = hole.box(-4, -4, 4, -2);
+        for (Scene scene : List.of(mixed, hole)) {
+            var expected = scene.scan();
+            assertEquals(2, portions(expected).size());
+            for (int cacheSize : List.of(1, 2)) {
+                scene.readsByAddress.clear();
+                var actual = scene.scan(STANDARD, new HighwayGapDetector(cacheSize));
+                assertSameScan(expected, actual);
+                assertTrue(scene.readsByAddress.values().stream().anyMatch(reads -> reads > 1));
+            }
+        }
+    }
+
+    @Test void anUnusedPreparedTileStillHasItsFrozenIdentityRead() {
+        Scene scene = displaced(30, 9);
+        scene.extraUnused = new ManagedTileAddress("all", "hot", Scene.ZOOM, Scene.TILE_X + 7, scene.tileY);
+        scene.changed = scene.extraUnused;
+        var result = scene.scan();
+        assertTrue(result.areas().isEmpty());
+        assertTrue(scene.contains(result, Coverage.CHANGED_IMAGERY, 0, 6));
+        assertEquals(1, scene.readsByAddress.get(scene.extraUnused));
+    }
+
+    @Test void changedTileAfterEvictionRefusesTheWholeScan() {
+        Scene scene = displaced(30, 9);
+        // The first tile is cached during validation and then evicted while sampling its neighbour.
+        scene.changedOnReread = scene.tiles.keySet().iterator().next();
+        var result = scene.scan(STANDARD, new HighwayGapDetector(1));
+        assertTrue(result.areas().isEmpty());
+        assertTrue(scene.contains(result, Coverage.CHANGED_IMAGERY, 0, 6));
+        assertFalse(scene.contains(result, Coverage.ASSESSED, 0, 6));
+        assertEquals(2, scene.readsByAddress.get(scene.changedOnReread));
+    }
+
+    @Test void cancelledCacheMissAbortsTheWholeScan() {
+        Scene scene = displaced(30, 9);
+        scene.cancelOnReread = true;
+        assertThrows(CancellationException.class, () -> scene.scan(STANDARD, new HighwayGapDetector(1)));
+        assertEquals(scene.tiles.size() + 1, scene.readCalls);
+    }
+
+    private static void assertSameScan(ReviewScanResult expected, ReviewScanResult actual) {
+        assertEquals(expected.coverage().keySet(), actual.coverage().keySet());
+        expected.coverage().forEach((reason, footprint) ->
+                assertTrue(footprint.area().equals(actual.coverage().get(reason).area()), reason.toString()));
+        assertEquals(expected.areas().size(), actual.areas().size());
+        for (int i = 0; i < expected.areas().size(); i++) {
+            var expectedArea = expected.areas().get(i);
+            var actualArea = actual.areas().get(i);
+            assertTrue(expectedArea.footprint().area().equals(actualArea.footprint().area()));
+            assertEquals(expectedArea.portions().size(), actualArea.portions().size());
+            for (int j = 0; j < expectedArea.portions().size(); j++) {
+                var expectedPortion = expectedArea.portions().get(j);
+                var actualPortion = actualArea.portions().get(j);
+                assertEquals(expectedPortion.reason(), actualPortion.reason());
+                assertEquals(expectedPortion.points(), actualPortion.points());
+                assertEquals(expectedPortion.supportedLengthMetres(), actualPortion.supportedLengthMetres());
+                assertTrue(expectedPortion.footprint().area().equals(actualPortion.footprint().area()));
+            }
+        }
     }
 
     @Test void nativePixelsTooCoarseToResolveTheComparisonAreUnassessed() {
@@ -299,13 +381,18 @@ class HighwayGapDetectorTest {
         final double originY;
         final double pitch;
         final Map<ManagedTileAddress, BufferedImage> tiles = new LinkedHashMap<>();
+        final Map<ManagedTileAddress, Integer> readsByAddress = new LinkedHashMap<>();
         final List<HighwaySegment> roads = new ArrayList<>();
+        final BufferedImage blank = new BufferedImage(TILE, TILE, BufferedImage.TYPE_INT_RGB);
         List<ManagedTileAddress> unknown = List.of();
         ManagedTileAddress changed;
+        ManagedTileAddress changedOnReread;
+        ManagedTileAddress extraUnused;
         Area hole = new Area();
         ComparisonSupport support;
         boolean reverseTiles;
         boolean cancelFirstRead;
+        boolean cancelOnReread;
         int readCalls;
         int unpreparedTiles;
         boolean extraTilesPrepared;
@@ -362,6 +449,10 @@ class HighwayGapDetectorTest {
         }
 
         ReviewScanResult scan(ReviewScanOptions options) {
+            return scan(options, new HighwayGapDetector());
+        }
+
+        ReviewScanResult scan(ReviewScanOptions options, HighwayGapDetector detector) {
             Area downloaded = box(-72, -69, 72, 69);
             downloaded.subtract(hole);
             Area unknownImagery = new Area();
@@ -401,11 +492,15 @@ class HighwayGapDetectorTest {
             Footprint empty = new Footprint(new Area());
             var eligible = new java.util.LinkedHashSet<>(addresses);
             eligible.addAll(outside);
+            if (extraUnused != null) {
+                eligible.add(extraUnused);
+                manifest.put(extraUnused, new TileIdentity(SOURCE, extraUnused, "a".repeat(64)));
+            }
             var input = new ReviewScanInput(SOURCE, options, new Footprint(downloaded), new Footprint(assessable),
                     new Footprint(unknownImagery), empty, empty, empty,
                     Optional.of(support == null ? HighwayGapDetector.comparisonSupport(options) : support),
                     roads, eligible, manifest, "synthetic");
-            return new HighwayGapDetector().detect(input, this, new CancellationToken());
+            return detector.detect(input, this, new CancellationToken());
         }
 
         Area box(double west, double south, double east, double north) {
@@ -426,9 +521,12 @@ class HighwayGapDetectorTest {
 
         @Override public Optional<BufferedImage> read(TileIdentity identity, CancellationToken token) {
             readCalls++;
-            if (cancelFirstRead) token.cancel();
-            return identity.address().equals(changed) || !identity.sha256().equals("a".repeat(64))
-                    ? Optional.empty() : Optional.of(tiles.get(identity.address()));
+            var address = identity.address();
+            boolean reread = readsByAddress.merge(address, 1, Integer::sum) > 1;
+            if (cancelFirstRead || (cancelOnReread && reread)) token.cancel();
+            return address.equals(changed) || (reread && address.equals(changedOnReread))
+                    || !identity.sha256().equals("a".repeat(64))
+                    ? Optional.empty() : Optional.of(tiles.getOrDefault(address, blank));
         }
 
         private static double lon(double pixel) {

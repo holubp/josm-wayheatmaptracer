@@ -32,6 +32,7 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewArea
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanInput.ComparisonSupport;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanInput.Footprint;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanInput.HighwaySegment;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanInput.TileIdentity;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanResult.Coverage;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.CancellationToken;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileAddress;
@@ -40,7 +41,7 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.TileDecoderClassifie
 /** Image-first, read-only comparison of native heatmap ridges with detached highway stretches. */
 public final class HighwayGapDetector {
     private static final int TILE = TileDecoderClassifier.TILE_SIZE;
-    private static final int MAX_TILES = 64;
+    private static final int CACHED_TILES = 64;
     private static final int MAX_CENTRES = 120_000;
     private static final int MAX_ROADS = 200_000;
     private static final int MAX_PORTIONS = 1_000;
@@ -56,6 +57,16 @@ public final class HighwayGapDetector {
     private static final double MIN_COMPARISON_OVERLAP_METRES = 6;
     private static final double MIN_GROUP_OVERLAP_METRES = 8;
     private static final double GROUP_DIRECTION = Math.cos(Math.toRadians(18));
+    private final int cachedTiles;
+
+    public HighwayGapDetector() {
+        this(CACHED_TILES);
+    }
+
+    HighwayGapDetector(int cachedTiles) {
+        if (cachedTiles < 1) throw new IllegalArgumentException("Scalar tile cache must hold at least one tile");
+        this.cachedTiles = cachedTiles;
+    }
 
     /** Physical image and OSM halo needed around each compared ridge sample. */
     public static ComparisonSupport comparisonSupport(ReviewScanOptions options) {
@@ -89,39 +100,36 @@ public final class HighwayGapDetector {
             return coverage.refused(UNKNOWN_COMPARISON_SUPPORT);
         }
         if (coverage.assessed.isEmpty()) return coverage.result(List.of());
-        if (input.tileManifest().size() > MAX_TILES
-                || input.highways().size() > MAX_ROADS || halo > 100_000) {
+        if (input.highways().size() > MAX_ROADS || halo > 100_000) {
             return coverage.refused(CAPACITY);
         }
 
         Frame frame = new Frame(input.source().zoom());
-        Raster raster = new Raster(frame, coverage.available, input.source().palette());
+        Raster raster = new Raster(frame, coverage.available, input.source().palette(), reader, token, cachedTiles);
         List<ManagedTileAddress> addresses = input.tileManifest().keySet().stream()
                 .sorted(Comparator.comparingInt(ManagedTileAddress::y).thenComparingInt(ManagedTileAddress::x)).toList();
-        Area missing = new Area(coverage.downloaded);
-        Area coarse = new Area();
-        for (ManagedTileAddress address : addresses) {
-            check(token);
-            var identity = input.tileManifest().get(address);
-            if (!input.eligibleAddresses().contains(address)
-                    || !identity.source().equals(input.source()) || !identity.address().equals(address)) {
-                return coverage.refused(CHANGED_IMAGERY);
-            }
-            BufferedImage image = reader.read(identity, token).orElse(null);
-            check(token);
-            if (image == null || image.getWidth() != TILE || image.getHeight() != TILE) {
-                return coverage.refused(CHANGED_IMAGERY);
-            }
-            Rectangle2D bounds = frame.tileBounds(address);
-            Area tileArea = new Area(bounds);
-            if (frame.maximumPitch(address) > PROFILE_METRES / MIN_PROFILE_PIXELS) coarse.add(tileArea);
-            else raster.put(address, image, token);
-            missing.subtract(tileArea);
-        }
-        coverage.excludeCoarse(coarse, halo);
-        coverage.excludeMissing(missing, halo);
-        if (coverage.assessed.isEmpty()) return coverage.result(List.of());
         try {
+            // Validate every prepared original, including tiles outside the sampling footprint.
+            Area missing = new Area(coverage.downloaded);
+            Area coarse = new Area();
+            for (ManagedTileAddress address : addresses) {
+                check(token);
+                TileIdentity identity = input.tileManifest().get(address);
+                if (!input.eligibleAddresses().contains(address)
+                        || !identity.source().equals(input.source()) || !identity.address().equals(address)) {
+                    return coverage.refused(CHANGED_IMAGERY);
+                }
+                Rectangle2D bounds = frame.tileBounds(address);
+                Area tileArea = new Area(bounds);
+                boolean tooCoarse = frame.maximumPitch(address) > PROFILE_METRES / MIN_PROFILE_PIXELS;
+                raster.validate(identity, !tooCoarse);
+                if (tooCoarse) coarse.add(tileArea);
+                missing.subtract(tileArea);
+            }
+            coverage.excludeCoarse(coarse, halo);
+            coverage.excludeMissing(missing, halo);
+            if (coverage.assessed.isEmpty()) return coverage.result(List.of());
+
             RidgeGraph graph = RidgeGraph.extract(raster, addresses, coverage.assessed, token);
             List<List<RidgePoint>> paths = graph.paths(raster, coverage.assessed, token);
             ComparisonWork work = new ComparisonWork(token);
@@ -137,6 +145,9 @@ public final class HighwayGapDetector {
             results = groupAreas(results, frame, coverage.assessed, work);
             check(token);
             return coverage.result(results);
+        } catch (ChangedImagery exception) {
+            check(token);
+            return coverage.refused(CHANGED_IMAGERY);
         } catch (CapacityExceeded exception) {
             check(token);
             return coverage.refused(CAPACITY);
@@ -148,6 +159,7 @@ public final class HighwayGapDetector {
     }
 
     private static final class CapacityExceeded extends RuntimeException { }
+    private static final class ChangedImagery extends RuntimeException { }
 
     private static final class ScanCoverage {
         private final Area downloaded;
@@ -260,20 +272,56 @@ public final class HighwayGapDetector {
 
     private record Pixel(long x, long y) { }
 
-    /** One byte of native semantic scalar intensity per exact, readable source pixel. */
+    /** Scan-local cache of one byte of semantic scalar intensity per native source pixel. */
     private static final class Raster {
         private final Frame frame;
         private final Area available;
         private final String palette;
-        private final Map<Pixel, byte[]> tiles = new HashMap<>();
+        private final PreparedRasterReader reader;
+        private final CancellationToken token;
+        private final int capacity;
+        private final Map<Pixel, TileIdentity> sources = new HashMap<>();
+        private final LinkedHashMap<Pixel, byte[]> tiles = new LinkedHashMap<>(16, .75f, true);
 
-        Raster(Frame frame, Area available, String palette) {
+        Raster(Frame frame, Area available, String palette, PreparedRasterReader reader, CancellationToken token,
+                int capacity) {
             this.frame = frame;
             this.available = available;
             this.palette = palette;
+            this.reader = reader;
+            this.token = token;
+            this.capacity = capacity;
         }
 
-        void put(ManagedTileAddress address, BufferedImage image, CancellationToken token) {
+        void validate(TileIdentity identity, boolean sampleable) {
+            BufferedImage image = read(identity);
+            if (!sampleable) return;
+            Pixel key = new Pixel(identity.address().x(), identity.address().y());
+            sources.put(key, identity);
+            // Prime the first bounded group in scan order without evicting it during validation.
+            if (tiles.size() < capacity) tiles.put(key, scalar(image));
+        }
+
+        private BufferedImage read(TileIdentity identity) {
+            check(token);
+            BufferedImage image = reader.read(identity, token).orElse(null);
+            check(token);
+            if (image == null || image.getWidth() != TILE || image.getHeight() != TILE) throw new ChangedImagery();
+            return image;
+        }
+
+        byte[] tile(Pixel key) {
+            byte[] tile = tiles.get(key);
+            if (tile != null) return tile;
+            TileIdentity identity = sources.get(key);
+            if (identity == null) return null;
+            if (tiles.size() == capacity) tiles.remove(tiles.keySet().iterator().next());
+            tile = scalar(read(identity));
+            tiles.put(key, tile);
+            return tile;
+        }
+
+        private byte[] scalar(BufferedImage image) {
             byte[] tile = new byte[TILE * TILE];
             int[] row = new int[TILE];
             for (int y = 0; y < TILE; y++) {
@@ -287,11 +335,11 @@ public final class HighwayGapDetector {
                     tile[y * TILE + x] = (byte) Math.round(255 * intensity);
                 }
             }
-            tiles.put(new Pixel(address.x(), address.y()), tile);
+            return tile;
         }
 
         double at(long x, long y) {
-            byte[] tile = tiles.get(new Pixel(Math.floorDiv(x, TILE), Math.floorDiv(y, TILE)));
+            byte[] tile = tile(new Pixel(Math.floorDiv(x, TILE), Math.floorDiv(y, TILE)));
             return tile == null ? Double.NaN
                     : (tile[Math.floorMod(y, TILE) * TILE + Math.floorMod(x, TILE)] & 255) / 255.0;
         }
@@ -357,8 +405,11 @@ public final class HighwayGapDetector {
                 CancellationToken token) {
             RidgeGraph graph = new RidgeGraph();
             for (ManagedTileAddress address : addresses) {
-                byte[] tile = raster.tiles.get(new Pixel(address.x(), address.y()));
-                if (tile == null || !assessed.intersects(raster.frame.tileBounds(address))) continue;
+                check(token);
+                if (!assessed.intersects(raster.frame.tileBounds(address))) continue;
+                // Keep the owning tile while sampling its neighbours through the cache.
+                byte[] tile = raster.tile(new Pixel(address.x(), address.y()));
+                if (tile == null) continue;
                 long left = address.x() * (long) TILE, top = address.y() * (long) TILE;
                 for (int y = 0; y < TILE; y++) {
                     check(token);
