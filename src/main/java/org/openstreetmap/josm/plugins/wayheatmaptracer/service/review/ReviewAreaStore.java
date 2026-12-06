@@ -13,7 +13,12 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScan
 /** Atomic local geographic decisions. Construct off the EDT; mutations are serialized. */
 public final class ReviewAreaStore implements AutoCloseable {
     private static final int MAGIC = 0x47523031, VERSION = 1, LIMIT = 1000000, MAX_BYTES = 16 * 1024 * 1024;
+    private static final Set<Path> OWNED = new HashSet<>();
+    @FunctionalInterface interface AtomicMover { void move(Path source, Path target) throws IOException; }
     private final Path file;
+    private final AtomicMover mover;
+    private final CompletableFuture<Void> drained = new CompletableFuture<>();
+    private int pending;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private volatile View current;
     private boolean closed;
@@ -58,8 +63,16 @@ public final class ReviewAreaStore implements AutoCloseable {
     public record ClearResult(ClearDisposition disposition, View view) { }
 
     public ReviewAreaStore(Path file) throws IOException {
-        this.file = Objects.requireNonNull(file).toAbsolutePath();
-        current = Files.exists(this.file) ? read(this.file) : new View(0, List.of());
+        this(file, (source, target) -> Files.move(source, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING));
+    }
+    ReviewAreaStore(Path file, AtomicMover mover) throws IOException {
+        this.file = Objects.requireNonNull(file).toAbsolutePath().normalize();
+        this.mover = Objects.requireNonNull(mover);
+        synchronized (OWNED) {
+            if (!OWNED.add(this.file)) throw new IOException("Review store is already open or draining");
+        }
+        try { current = Files.exists(this.file) ? read(this.file) : new View(0, List.of()); }
+        catch (IOException | RuntimeException e) { synchronized (OWNED) { OWNED.remove(this.file); } worker.shutdown(); throw e; }
     }
     public View view() { return current; }
     public ResetPreview previewClear(Optional<Footprint> footprint) {
@@ -103,12 +116,36 @@ public final class ReviewAreaStore implements AutoCloseable {
     private synchronized <T> CompletableFuture<T> submit(Callable<T> task) {
         if (closed) throw new IllegalStateException("Store is closed");
         CompletableFuture<T> result = new CompletableFuture<>();
-        worker.execute(() -> { try { result.complete(task.call()); } catch (Throwable e) { result.completeExceptionally(e); } });
+        pending++;
+        worker.execute(() -> {
+            T value = null; Throwable failure = null;
+            try { value = task.call(); } catch (Throwable e) { failure = e; }
+            try {
+                if (failure == null) result.complete(value); else result.completeExceptionally(failure);
+            } finally {
+                boolean released;
+                synchronized (this) { pending--; released = releaseIfDrained(); }
+                if (released) drained.complete(null);
+            }
+        });
         return result;
     }
-    /** Stop accepting work; previously accepted operations settle on the worker. */
-    @Override public synchronized void close() {
-        if (!closed) { closed = true; worker.shutdown(); }
+    /** Completes when close has released the path after all accepted writes have finished. */
+    public CompletableFuture<Void> drain() { return drained.copy(); }
+    /** Stop accepting work without waiting on the calling thread. */
+    @Override public void close() {
+        boolean released;
+        synchronized (this) {
+            if (closed) return;
+            closed = true; worker.shutdown(); released = releaseIfDrained();
+        }
+        if (released) drained.complete(null);
+    }
+    /** Called under this store's lock. */
+    private boolean releaseIfDrained() {
+        if (!closed || pending != 0) return false;
+        synchronized (OWNED) { OWNED.remove(file); }
+        return true;
     }
     private void write(View view) throws IOException {
         Path parent = file.getParent(); Files.createDirectories(parent);
@@ -132,7 +169,7 @@ public final class ReviewAreaStore implements AutoCloseable {
                     }
                 }
             }
-            Files.move(temp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            mover.move(temp, file);
         } finally { Files.deleteIfExists(temp); }
     }
     private static View read(Path file) throws IOException {
