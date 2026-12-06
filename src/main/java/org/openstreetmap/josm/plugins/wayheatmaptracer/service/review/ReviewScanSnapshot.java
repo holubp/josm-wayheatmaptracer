@@ -4,6 +4,7 @@ import java.awt.BasicStroke;
 import java.awt.geom.AffineTransform;
 import java.awt.geom.Area;
 import java.awt.geom.Rectangle2D;
+import java.awt.geom.Line2D;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -94,14 +95,24 @@ public final class ReviewScanSnapshot {
         Area unknownOsm = new Area();
         if (provenance != OsmProvenance.COMPLETE_DOWNLOAD || incomplete) unknownOsm.add(downloaded);
         Area assessable = new Area(downloaded); assessable.subtract(missing); assessable.subtract(unknownOsm);
+        Area locatedUnknown = new Area();
+        if (support != null && provenance == OsmProvenance.COMPLETE_DOWNLOAD && !incomplete) {
+            for (var segment : copy.locatedIncomplete()) {
+                check(token);
+                locatedUnknown.add(bufferSegment(segment, support.requiredHaloMetres()));
+            }
+            locatedUnknown.intersect(downloaded);
+            unknownOsm.add(locatedUnknown);
+        }
         Area beforeMargin = new Area(assessable);
         Area unknownSupport = new Area();
         Area margin = new Area();
         if (support == null) {
             unknownSupport.add(assessable); assessable.reset();
         } else {
-            if (!assessable.isEmpty()) assessable = erode(assessable, support.requiredHaloMetres());
-            margin.add(beforeMargin); margin.subtract(assessable);
+            if (!assessable.isEmpty()) assessable = erodeByLatitudeBands(assessable, bounds, support.requiredHaloMetres());
+            assessable.subtract(locatedUnknown);
+            margin.add(beforeMargin); margin.subtract(assessable); margin.subtract(unknownOsm);
         }
         check(token);
         return new ReviewScanInput(source, options, new ReviewScanInput.Footprint(downloaded),
@@ -110,11 +121,12 @@ public final class ReviewScanSnapshot {
                 new ReviewScanInput.Footprint(unknownSupport), java.util.Optional.ofNullable(support), highways,
                 addresses, manifest, revision(layer, bounds, highways, copy.incompleteWitness(), provenance));
     }
-    private record OsmCopy(List<Bounds> bounds, List<ReviewScanInput.HighwaySegment> highways, boolean incomplete, String incompleteWitness) { }
+    private record OsmCopy(List<Bounds> bounds, List<ReviewScanInput.HighwaySegment> highways, List<ReviewScanInput.HighwaySegment> locatedIncomplete, boolean incomplete, String incompleteWitness) { }
     private static OsmCopy copyOsm(OsmDataLayer layer, OsmProvenance provenance, CancellationToken token) {
         DataSet data = layer.getDataSet();
         List<Bounds> bounds;
         List<ReviewScanInput.HighwaySegment> highways = new ArrayList<>();
+        List<ReviewScanInput.HighwaySegment> locatedIncomplete = new ArrayList<>();
         boolean incomplete = false;
         StringBuilder incompleteWitness = new StringBuilder();
         Lock lock = data.getReadLock(); lock.lock();
@@ -136,7 +148,13 @@ public final class ReviewScanSnapshot {
                     check(token);
                     LatLon a = nodes.get(i).getCoor(), b = nodes.get(i + 1).getCoor();
                     if (a == null || b == null || nodes.get(i).isIncomplete() || nodes.get(i + 1).isIncomplete()) {
-                        incomplete = true;
+                        if (a != null && b != null && Double.isFinite(a.lat()) && Double.isFinite(a.lon())
+                                && Double.isFinite(b.lat()) && Double.isFinite(b.lon())
+                                && Math.abs(a.lat()) <= MAX_LAT && Math.abs(b.lat()) <= MAX_LAT
+                                && Math.abs(a.lon()) <= 180 && Math.abs(b.lon()) <= 180
+                                && Math.abs(a.lon() - b.lon()) <= 180) {
+                            locatedIncomplete.add(new ReviewScanInput.HighwaySegment(way.getUniqueId(), i, a.lon(), a.lat(), b.lon(), b.lat()));
+                        } else incomplete = true;
                         incompleteWitness.append("segment:").append(way.getUniqueId()).append(':').append(i)
                                 .append(':').append(nodes.get(i).getUniqueId()).append(':').append(nodes.get(i + 1).getUniqueId())
                                 .append(':').append(a).append(':').append(b).append(';');
@@ -146,7 +164,7 @@ public final class ReviewScanSnapshot {
                 }
             }
         } finally { lock.unlock(); }
-        return new OsmCopy(bounds, highways, incomplete, incompleteWitness.toString());
+        return new OsmCopy(bounds, highways, locatedIncomplete, incomplete, incompleteWitness.toString());
     }
     /** Recomputes the OSM/provenance fingerprint without accessing imagery. */
     public static String revision(OsmDataLayer layer, OsmProvenance provenance) {
@@ -168,6 +186,29 @@ public final class ReviewScanSnapshot {
         double y0 = Math.toDegrees(Math.atan(Math.sinh(Math.PI * (1 - 2 * address.y() / n))));
         double y1 = Math.toDegrees(Math.atan(Math.sinh(Math.PI * (1 - 2 * (address.y() + 1) / n))));
         return new Rectangle2D.Double(x0, y1, x1 - x0, y0 - y1);
+    }
+    private static Area bufferSegment(ReviewScanInput.HighwaySegment segment, double metres) {
+        if (metres > 50_000_000) return new Area(new Rectangle2D.Double(-180, -MAX_LAT, 360, 2 * MAX_LAT));
+        double maxLat = Math.min(MAX_LAT, Math.max(Math.abs(segment.lat1()), Math.abs(segment.lat2())) + metres / 110_000);
+        double sx = 110_000 * Math.cos(Math.toRadians(maxLat)), sy = 110_000;
+        var line = new Line2D.Double(segment.lon1() * sx, segment.lat1() * sy, segment.lon2() * sx, segment.lat2() * sy);
+        Area buffered = new Area(new BasicStroke((float)(2 * metres), BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND).createStrokedShape(line));
+        return buffered.createTransformedArea(AffineTransform.getScaleInstance(1 / sx, 1 / sy));
+    }
+    // Disjoint latitude bands cannot share a boundary; process each with its own conservative scale.
+    private static Area erodeByLatitudeBands(Area area, List<Bounds> bounds, double metres) {
+        var sorted = new ArrayList<>(bounds);
+        sorted.sort(java.util.Comparator.comparingDouble(Bounds::getMinLat));
+        Area result = new Area();
+        int i = 0;
+        while (i < sorted.size()) {
+            double lo = sorted.get(i).getMinLat(), hi = sorted.get(i++).getMaxLat();
+            while (i < sorted.size() && sorted.get(i).getMinLat() <= hi) hi = Math.max(hi, sorted.get(i++).getMaxLat());
+            Area band = new Area(area);
+            band.intersect(new Area(new Rectangle2D.Double(-180, lo, 360, hi - lo)));
+            result.add(erode(band, metres));
+        }
+        return result;
     }
     private static Area erode(Area area, double metres) {
         if (metres > 50_000_000) return new Area();

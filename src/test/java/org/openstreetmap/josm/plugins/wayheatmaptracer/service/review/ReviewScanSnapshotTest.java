@@ -117,6 +117,30 @@ class ReviewScanSnapshotTest {
         var result = capture(data, new BlankReader(), ReviewScanSnapshot.OsmProvenance.COMPLETE_DOWNLOAD);
         assertTrue(result.assessable().area().isEmpty()); assertFalse(result.unknownOsm().area().isEmpty());
     }
+    @Test void locatedIncompleteSegmentOnlyAffectsItsNeighbourhood() {
+        var data = new org.openstreetmap.josm.data.osm.DataSet();
+        addBounds(data, 0, 0, .01, .01); addBounds(data, .1, .1, .11, .11);
+        var node = new org.openstreetmap.josm.data.osm.Node(123);
+        node.setCoor(new org.openstreetmap.josm.data.coor.LatLon(.005, .005));
+        assertTrue(node.isIncomplete());
+        var known = new org.openstreetmap.josm.data.osm.Node(new org.openstreetmap.josm.data.coor.LatLon(.005, .006));
+        data.addPrimitive(node); data.addPrimitive(known);
+        var way = new org.openstreetmap.josm.data.osm.Way(); way.put("highway", "path"); way.setNodes(java.util.List.of(node, known)); data.addPrimitive(way);
+        var result = capture(data, new BlankReader(), ReviewScanSnapshot.OsmProvenance.COMPLETE_DOWNLOAD);
+        assertFalse(result.assessable().area().contains(.0055, .005));
+        assertTrue(result.assessable().area().contains(.105, .105));
+        assertTrue(result.assessable().area().contains(.002, .002));
+        assertTrue(result.assessable().area().contains(.0055, .00545)); // About 50 m away: one 30 m halo, not two.
+        assertTrue(result.unknownOsm().area().contains(.0055, .005));
+        var overlap = result.unknownOsm().area(); overlap.intersect(result.boundaryMargin().area());
+        assertTrue(overlap.isEmpty());
+    }
+    @Test void distantHighLatitudeIslandDoesNotOverErodeLowLatitudeIsland() {
+        var data = new org.openstreetmap.josm.data.osm.DataSet();
+        addBounds(data, 0, 0, .01, .01); addBounds(data, 80, 100, 80.01, 100.01);
+        var result = capture(data, new BlankReader(), ReviewScanSnapshot.OsmProvenance.COMPLETE_DOWNLOAD);
+        assertTrue(result.assessable().area().contains(.0005, .005));
+    }
     @Test void incompleteGeometryChangesTheFrozenRevision() {
         var data = new org.openstreetmap.josm.data.osm.DataSet(); addBounds(data, 0, 0, .01, .01);
         var layer = new org.openstreetmap.josm.gui.layer.OsmDataLayer(data, "test", null);
