@@ -93,6 +93,7 @@ import org.openstreetmap.josm.tools.Shortcut;
 public final class MissingHighwayGuiSmokeMain {
     private static final String HOST_SHA = "d2e2310e24fdf8f4b2d18094997446e443d5894e86f6eeac27a4241bad40338e";
     private static final String DENIED = "Synthetic review permission denied";
+    private static final String SUSPICIOUS_DEVIATIONS = "Suspicious deviations";
     private static final int ZOOM = 16;
     private static final int TILE = 512;
     private static final int GRID = (1 << ZOOM) * TILE;
@@ -101,7 +102,7 @@ public final class MissingHighwayGuiSmokeMain {
     private enum Check {
         PINNED_HOST_RECEIPT, HEADED_DISPLAY, FIRST_JOSM_EXACT_JAR, DENIED_CAPABILITY,
         PREPARATION_IDLE_UNTIL_MANUAL_SCAN, WAITING_FOR_IMAGERY, TWO_REVIEW_CLASSIFICATIONS,
-        OUTSIDE_VIEWPORT_CLICK_AND_HIGHLIGHT, MAP_SHORTCUTS_AND_CONFLICT,
+        OUTSIDE_VIEWPORT_CLICK_AND_HIGHLIGHT, ALREADY_SELECTED_ROW_RECENTRES, MAP_SHORTCUTS_AND_CONFLICT,
         OSM_UNCHANGED_BEFORE_RESTART, RESTARTED_JOSM_EXACT_JAR, GEOGRAPHIC_STATUS_RESTORED,
         DOWNLOADED_AREA_RESET, GLOBAL_RESET, NO_DOWNLOAD_FOOTPRINT,
         OSM_UNCHANGED_AFTER_RESTART, MANAGED_OPACITY, ORDINARY_TRACING_PREVIEW
@@ -296,17 +297,26 @@ public final class MissingHighwayGuiSmokeMain {
         await("initial viewport excludes deviation", () -> visible(map, missing.ridge()) && !visible(map, deviation.ridge()));
         releaseTransport.countDown();
         await("complete scan with two classifications", () -> hasLabel(panel, "Scan: COMPLETE")
-                && matches(rowTexts(panel), "To review", "Missing way", "Deviation"));
+                && matches(rowTexts(panel), "To review", "Missing way", SUSPICIOUS_DEVIATIONS));
         require(calls.get() == 2, "Expected one acquisition per downloaded tile");
         passed(run, Check.TWO_REVIEW_CLASSIFICATIONS);
 
         // A physical row click must pan the real map and register the geographic overlay.
         edt(() -> { map.zoomTo(missing.viewport()); return null; });
         require(edt(() -> !visible(map, deviation.ridge())), "Deviation row was not off-screen");
-        clickRow(robot, panel, text -> text.contains("Deviation"));
+        clickRow(robot, panel, MissingHighwayGuiSmokeMain::deviationRow);
         await("clicked row centred and highlighted", () -> visible(map, deviation.ridge()) && !visible(map, missing.ridge())
                 && map.getTemporaryLayers().stream().anyMatch(HighwayReviewDialog.MapHighlight.class::isInstance));
         passed(run, Check.OUTSIDE_VIEWPORT_CLICK_AND_HIGHLIGHT);
+
+        edt(() -> { map.zoomTo(missing.viewport()); return null; });
+        await("pan kept the same selected row off-screen", () ->
+                selected(panel, SUSPICIOUS_DEVIATIONS) && !visible(map, deviation.ridge()));
+        clickRow(robot, panel, MissingHighwayGuiSmokeMain::deviationRow);
+        await("clicking the still-selected row recentered and highlighted it again", () ->
+                selected(panel, SUSPICIOUS_DEVIATIONS) && visible(map, deviation.ridge()) && !visible(map, missing.ridge())
+                        && map.getTemporaryLayers().stream().anyMatch(HighwayReviewDialog.MapHighlight.class::isInstance));
+        passed(run, Check.ALREADY_SELECTED_ROW_RECENTRES);
 
         focusMap(map);
         require(edt(() -> MainApplication.getRegisteredActionShortcut(reserved.shortcut()) == reserved.action()),
@@ -316,11 +326,11 @@ public final class MissingHighwayGuiSmokeMain {
         press(robot, reviewStroke("previous", KeyEvent.VK_LEFT));
         await("map previous selected missing area", () -> selected(panel, "Missing way") && visible(map, missing.ridge()));
         press(robot, reviewStroke("ignore", KeyEvent.VK_I));
-        await("map Ignore persisted", () -> matches(rowTexts(panel), "To review", "Deviation"));
+        await("map Ignore persisted", () -> matches(rowTexts(panel), "To review", SUSPICIOUS_DEVIATIONS));
         selectAll(panel);
         await("review filter exposes ignored area", () -> rowTexts(panel).stream().anyMatch(s -> status(s, "Ignored")));
-        clickRow(robot, panel, text -> text.contains("Deviation"));
-        await("deviation can be marked from the map", () -> selected(panel, "Deviation")
+        clickRow(robot, panel, MissingHighwayGuiSmokeMain::deviationRow);
+        await("deviation can be marked from the map", () -> selected(panel, SUSPICIOUS_DEVIATIONS)
                 && button(panel, "Done").isEnabled());
         focusMap(map);
         press(robot, reviewStroke("done", KeyEvent.VK_D));
@@ -333,15 +343,16 @@ public final class MissingHighwayGuiSmokeMain {
             Scene missing, AtomicInteger calls) throws Exception {
         selectAll(panel);
         await("restart displays both saved footprints before scanning", () -> hasLabel(panel, "Scan: IDLE")
-                && statuses(rowTexts(panel), "Ignored", "Done"));
+                && statuses(rowTexts(panel), "Ignored", "Done") && button(panel, "Prepare imagery").isEnabled());
         click(panel, "Prepare imagery");
-        await("restarted preparation finishing from cache", () -> hasLabel(panel, "Preparation: READY"));
+        await("restarted preparation finishing from cache", () -> hasLabel(panel, "Preparation: READY")
+                && button(panel, "Scan for missing paths").isEnabled());
         require(edt(() -> hasLabel(panel, "Scan: IDLE")), "Tile arrival alone started a scan");
         click(panel, "Scan for missing paths");
         await("geographic decisions survive a fresh manual scan", () -> hasLabel(panel, "Scan: COMPLETE")
                 && rowTexts(panel).size() == 2
                 && rowTexts(panel).stream().anyMatch(s -> status(s, "Ignored") && s.contains("Missing way"))
-                && rowTexts(panel).stream().anyMatch(s -> status(s, "Done") && s.contains("Deviation")));
+                && rowTexts(panel).stream().anyMatch(s -> status(s, "Done") && deviationRow(s)));
         passed(run, Check.GEOGRAPHIC_STATUS_RESTORED);
 
         edt(() -> {
@@ -351,17 +362,21 @@ public final class MissingHighwayGuiSmokeMain {
         });
         await("area reset enabled in subset layer", () -> button(panel, "Clear statuses in downloaded area").isEnabled());
         confirmReset(panel, "Clear statuses in downloaded area", "active downloaded area", 1);
-        await("area reset was published before the layer changes", () -> statuses(rowTexts(panel), "Done"));
+        await("area reset cleared the inside mark and retained the outside mark",
+                () -> onlyOutsideMarkRemains(rowTexts(panel)));
         edt(() -> { MainApplication.getLayerManager().setActiveLayer(fixture.full()); return null; });
-        await("outside-area decision retained after area reset", () -> statuses(rowTexts(panel), "Done"));
+        await("outside-area decision retained and full-layer scan ready after area reset", () ->
+                onlyOutsideMarkRemains(rowTexts(panel)) && button(panel, "Scan for missing paths").isEnabled());
         click(panel, "Scan for missing paths");
-        await("reset area becomes open again", () -> hasLabel(panel, "Scan: COMPLETE")
-                && statuses(rowTexts(panel), "Done", "To review"));
+        await("reset Missing way reopens while Suspicious deviations stays Done", () -> hasLabel(panel, "Scan: COMPLETE")
+                && rowTexts(panel).size() == 2
+                && rowTexts(panel).stream().anyMatch(row -> status(row, "To review") && row.contains("Missing way"))
+                && rowTexts(panel).stream().anyMatch(row -> status(row, "Done") && deviationRow(row)));
         passed(run, Check.DOWNLOADED_AREA_RESET);
 
         confirmReset(panel, "Clear all statuses", "all saved areas, sources and activities", 1);
         await("global reset reopens both areas without scanning", () ->
-                hasLabel(panel, "Scan: COMPLETE") && matches(rowTexts(panel), "To review", "Missing way", "Deviation"));
+                hasLabel(panel, "Scan: COMPLETE") && matches(rowTexts(panel), "To review", "Missing way", SUSPICIOUS_DEVIATIONS));
         passed(run, Check.GLOBAL_RESET);
 
         edt(() -> { MainApplication.getLayerManager().setActiveLayer(fixture.noFootprint()); return null; });
@@ -410,14 +425,11 @@ public final class MissingHighwayGuiSmokeMain {
             align.doClick(0);
             return null;
         });
-        awaitOffEdt("registered Align produced a real modeless preview", () -> edt(() -> preview().isPresent()), 165);
-        edt(() -> {
-            var preview = preview().orElseThrow();
-            var confirm = button(preview, "Confirm review");
-            if (confirm.isEnabled()) confirm.doClick(0);
-            require(button(preview, "Apply").isEnabled(), "The ordinary preview has no applicable route");
-            return null;
-        });
+        require(PluginPreferences.loadTracingSettings().engine() == TrackerMode.PROBABILISTIC,
+                "Ordinary tracing did not retain the configured Probabilistic B engine");
+        awaitOffEdt("registered Align produced a real modeless Probabilistic B preview",
+                () -> edt(() -> preview().isPresent()), 165);
+        verifyOrdinaryPreview(edt(() -> preview().orElseThrow()));
         require(edt(() -> Math.abs(tracing.getOpacity() - .41) < 1e-6
                 && primitiveStates(fixture.dataSet()).equals(dataBefore) && history().equals(historyBefore)),
                 "Opening the ordinary preview changed managed opacity, OSM, or history");
@@ -428,6 +440,32 @@ public final class MissingHighwayGuiSmokeMain {
         return Arrays.stream(Window.getWindows()).filter(JDialog.class::isInstance).map(JDialog.class::cast)
                 .filter(dialog -> dialog.isShowing() && !dialog.isModal() && dialog.getTitle().endsWith("Alignment Preview"))
                 .findFirst();
+    }
+
+    private static void verifyOrdinaryPreview(JDialog preview) throws Exception {
+        var apply = edt(() -> button(preview, "Apply"));
+        var confirm = edt(() -> button(preview, "Confirm review"));
+        if (edt(() -> confirm.isShowing() && confirm.isEnabled())) {
+            var invocation = new FutureTask<Void>(() -> { confirm.doClick(0); return null; });
+            SwingUtilities.invokeLater(invocation);
+            await("ordinary preview confirmed review or opened its confirmation",
+                    () -> invocation.isDone() || reviewConfirmation(preview).isPresent());
+            edt(() -> {
+                reviewConfirmation(preview).ifPresent(pane -> pane.setValue(JOptionPane.YES_OPTION));
+                return null;
+            });
+            invocation.get(30, TimeUnit.SECONDS);
+        }
+        await("the ordinary preview is visible and has an applicable route",
+                () -> preview.isShowing() && !preview.isModal() && apply.isShowing() && apply.isEnabled());
+    }
+
+    private static Optional<JOptionPane> reviewConfirmation(JDialog preview) {
+        return Arrays.stream(Window.getWindows()).filter(JDialog.class::isInstance).map(JDialog.class::cast)
+                .filter(dialog -> dialog.isShowing() && dialog.isModal() && dialog.getOwner() == preview
+                        && "Confirm reviewed candidate".equals(dialog.getTitle()))
+                .flatMap(dialog -> descendants(dialog, JOptionPane.class).stream())
+                .filter(pane -> pane.getOptionType() == JOptionPane.YES_NO_OPTION).findFirst();
     }
 
     private static Session open(Path candidate, ReviewHostServices services) throws Exception {
@@ -542,7 +580,16 @@ public final class MissingHighwayGuiSmokeMain {
 
     private static boolean selected(HighwayReviewDialog panel, String reason) {
         Object selected = rows(panel).getSelectedValue();
-        return selected != null && selected.toString().contains(reason);
+        return selected != null && normalize(selected.toString()).contains(normalize(reason));
+    }
+
+    private static boolean deviationRow(String row) {
+        return normalize(row).contains(normalize(SUSPICIOUS_DEVIATIONS));
+    }
+
+    private static boolean onlyOutsideMarkRemains(List<String> rows) {
+        return rows.stream().filter(row -> status(row, "Done")).count() == 1
+                && rows.stream().noneMatch(row -> status(row, "Ignored"));
     }
 
     private static JList<?> rows(HighwayReviewDialog panel) { return descendants(panel, JList.class).get(0); }
