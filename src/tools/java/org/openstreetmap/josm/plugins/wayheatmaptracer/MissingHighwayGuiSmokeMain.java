@@ -4,6 +4,7 @@ import java.awt.Component;
 import java.awt.Container;
 import java.awt.GraphicsEnvironment;
 import java.awt.Point;
+import java.awt.Rectangle;
 import java.awt.Robot;
 import java.awt.Window;
 import java.awt.event.ActionEvent;
@@ -237,7 +238,7 @@ public final class MissingHighwayGuiSmokeMain {
             var reader = new ManagedReviewRasterReader(coordinator);
             var fingerprints = edt(fixture::snapshot);
             var existingCalls = new AtomicInteger();
-            var reserved = edt(() -> reserveNext(existingCalls));
+            var reserved = restart ? null : edt(() -> reserveNext(existingCalls));
             if (!restart) {
                 var refusal = Permission.deny(DENIED);
                 var denied = open(candidate, new ReviewHostServices(coordinator,
@@ -275,7 +276,9 @@ public final class MissingHighwayGuiSmokeMain {
                 releaseTransport.countDown();
                 edt(() -> {
                     session.plugin().destroy();
-                    MainApplication.unregisterActionShortcut(reserved.action(), reserved.shortcut());
+                    if (reserved != null) {
+                        MainApplication.unregisterActionShortcut(reserved.action(), reserved.shortcut());
+                    }
                     return null;
                 });
             }
@@ -340,7 +343,7 @@ public final class MissingHighwayGuiSmokeMain {
         await("deviation can be marked from the map", () -> selected(panel, SUSPICIOUS_DEVIATIONS)
                 && button(panel, "Done").isEnabled());
         focusMap(map);
-        press(robot, reviewStroke("done", KeyEvent.VK_D));
+        press(robot, reviewStroke("done", KeyEvent.VK_E));
         await("map Done persisted", () -> statuses(rowTexts(panel), "Ignored", "Done"));
         require(calls.get() == 2, "Review interaction issued a transport request");
         passed(run, Check.MAP_SHORTCUTS_AND_CONFLICT);
@@ -361,6 +364,12 @@ public final class MissingHighwayGuiSmokeMain {
                 && rowTexts(panel).stream().anyMatch(s -> status(s, "Ignored") && s.contains("Missing way"))
                 && rowTexts(panel).stream().anyMatch(s -> status(s, "Done") && deviationRow(s)));
         passed(run, Check.GEOGRAPHIC_STATUS_RESTORED);
+
+        var map = edt(MissingHighwayGuiSmokeMain::map);
+        focusMap(map);
+        press(new Robot(), reviewStroke("next", KeyEvent.VK_RIGHT));
+        await("map Next selected a saved review area in the conflict-free session",
+                () -> rows(panel).getSelectedIndex() >= 0);
 
         edt(() -> {
             MainApplication.getLayerManager().setActiveLayer(fixture.limited());
@@ -496,7 +505,15 @@ public final class MissingHighwayGuiSmokeMain {
     }
 
     private static void confirmReset(HighwayReviewDialog panel, String action, String scope, int count) throws Exception {
-        var control = edt(() -> button(panel, action));
+        var control = edt(() -> {
+            var reset = button(panel, action);
+            int x = reset.getWidth() / 2;
+            int y = reset.getHeight() / 2;
+            reset.scrollRectToVisible(new Rectangle(x, y, 1, 1));
+            require(reset.isShowing() && reset.getVisibleRect().contains(x, y) && reset.isEnabled(),
+                    "Reset action is not reachable in the dock: " + action);
+            return reset;
+        });
         SwingUtilities.invokeLater(() -> control.doClick(0));
         await("visible reset confirmation", () -> Arrays.stream(Window.getWindows())
                 .anyMatch(window -> window instanceof JDialog dialog && dialog.isShowing() && dialog.isModal()

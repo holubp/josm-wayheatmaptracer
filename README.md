@@ -324,6 +324,11 @@ Use **Ignore**, **Done**, and **To review** to record decisions for the
 geographic area. Decisions persist locally across scans and restarts. The
 reset buttons clear decisions within the active downloaded area or across
 all areas. The review workflow leaves OSM data and Undo/Redo history intact.
+Use **Alt+Shift+Right** and **Alt+Shift+Left** to navigate, **Alt+Shift+I**
+to ignore a finding, and **Alt+Shift+E** to mark it done. The shortcuts
+work when the review panel is open and has focus or the map has focus.
+JOSM keeps any existing assignment. You can change the review shortcuts
+in JOSM's shortcut settings.
 
 Live review requires permission for local analysis and retention of review
 decisions. Background preparation additionally requires permission for

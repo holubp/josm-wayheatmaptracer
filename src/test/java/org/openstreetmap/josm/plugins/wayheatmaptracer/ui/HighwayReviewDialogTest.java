@@ -249,19 +249,29 @@ class HighwayReviewDialogTest {
                         Map.of(Coverage.ASSESSED, footprint, Coverage.BOUNDARY_MARGIN, footprint), false,
                         List.of(missing, deviation), List.of(), Optional.of(deviation),
                         new Actions(true, true, false, false, true, true, true)));
-                dialog.setSize(260, 320);
-                layoutTree(dialog);
-                var rows = child(dialog, javax.swing.JList.class, list -> list.getModel().getSize() == 2);
-                for (int index = 0; index < 2; index++) {
-                    var cell = rows.getCellBounds(index, index);
-                    var target = new java.awt.Point(cell.x + Math.min(24, cell.width / 2), cell.y + cell.height / 2);
-                    assertTrue(rows.getVisibleRect().contains(target), "Finding must be clickable in the dock: " + index);
-                }
-                for (String action : List.of("Prepare imagery", "Scan for missing paths", "Previous", "Next", "Ignore", "Done",
-                        "To review", "Clear statuses in downloaded area", "Clear all statuses")) {
-                    var button = child(dialog, javax.swing.JButton.class, value -> action.equals(value.getText()));
-                    assertTrue(button.getVisibleRect().contains(button.getWidth() / 2, button.getHeight() / 2),
-                            "Review action must be reachable in the dock: " + action);
+                for (var size : List.of(new java.awt.Dimension(260, 320), new java.awt.Dimension(321, 229))) {
+                    dialog.setSize(size);
+                    layoutTree(dialog);
+                    var rows = child(dialog, javax.swing.JList.class, list -> list.getModel().getSize() == 2);
+                    for (int index = 0; index < 2; index++) {
+                        var cell = rows.getCellBounds(index, index);
+                        var target = new java.awt.Point(cell.x + Math.min(24, cell.width / 2), cell.y + cell.height / 2);
+                        assertTrue(rows.getVisibleRect().contains(target),
+                                "Finding must be clickable in the dock at " + size + ": " + index);
+                    }
+                    for (String action : List.of("Prepare imagery", "Scan for missing paths", "Previous", "Next", "Ignore", "Done",
+                            "To review")) {
+                        var button = child(dialog, javax.swing.JButton.class, value -> action.equals(value.getText()));
+                        assertTrue(button.getVisibleRect().contains(button.getWidth() / 2, button.getHeight() / 2),
+                                "Review action must be visible in the dock: " + action);
+                    }
+                    for (String action : List.of("Clear statuses in downloaded area", "Clear all statuses")) {
+                        var button = child(dialog, javax.swing.JButton.class, value -> action.equals(value.getText()));
+                        var target = new java.awt.Point(button.getWidth() / 2, button.getHeight() / 2);
+                        button.scrollRectToVisible(new java.awt.Rectangle(target.x, target.y, 1, 1));
+                        assertTrue(button.getVisibleRect().contains(target),
+                                "Review reset must be reachable in the dock: " + action);
+                    }
                 }
             });
         } finally {

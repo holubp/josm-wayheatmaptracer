@@ -295,7 +295,7 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
         installShortcut(ReviewShortcut.NEXT, KeyEvent.VK_RIGHT, tr("Missing highway review: Next"));
         installShortcut(ReviewShortcut.PREVIOUS, KeyEvent.VK_LEFT, tr("Missing highway review: Previous"));
         installShortcut(ReviewShortcut.IGNORE, KeyEvent.VK_I, tr("Missing highway review: Ignore"));
-        installShortcut(ReviewShortcut.DONE, KeyEvent.VK_D, tr("Missing highway review: Done"));
+        installShortcut(ReviewShortcut.DONE, KeyEvent.VK_E, tr("Missing highway review: Done"));
     }
 
     private void installShortcut(ReviewShortcut operation, int key, String label) {

@@ -152,11 +152,13 @@ public final class HighwayReviewDialog extends ToggleDialog {
             for (Coverage reason : Coverage.values()) coverageMode.addItem("Scan: " + coverageLabel(reason));
             controls.add(line(new JLabel("Coverage overlay"), coverageMode));
             controls.add(coverage);
+            controls.add(buttonRow(clearArea));
+            controls.add(buttonRow(clearAll));
             controls.add(new JLabel("Magenta: missing; cyan: deviation; amber: review area; blue: selected coverage"));
             controls.add(new JLabel("Use the configured JOSM review shortcuts"));
             coverageMode.addActionListener(e -> updateCoverage());
             var secondary = new JScrollPane(controls);
-            secondary.setPreferredSize(new Dimension(0, 78));
+            secondary.setPreferredSize(new Dimension(0, 60));
 
             JPanel header = new JPanel();
             header.setLayout(new BoxLayout(header, BoxLayout.Y_AXIS));
@@ -173,8 +175,6 @@ public final class HighwayReviewDialog extends ToggleDialog {
             JButton previous = new JButton("Previous"), next = new JButton("Next");
             actions.add(buttonRow(previous, next));
             actions.add(buttonRow(ignored, done, reopen));
-            actions.add(clearArea);
-            actions.add(clearAll);
             add(actions, BorderLayout.SOUTH);
             prepare.addActionListener(e -> operations.prepare()); cancelPreparation.addActionListener(e -> operations.cancelPreparation());
             scan.addActionListener(e -> operations.scan(ScanMode.FULL)); covered.addActionListener(e -> operations.scan(ScanMode.COVERED_ONLY));
