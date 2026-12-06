@@ -285,7 +285,7 @@ public final class HighwayReviewController implements AutoCloseable {
         refreshPreparation();
         PreparationSnapshot ready = effectivePreparation();
         if (mode == ScanMode.COVERED_ONLY && !allowsPartial(ready)) return;
-        if (mode == ScanMode.FULL && terminalIncomplete(ready)) {
+        if (mode == ScanMode.FULL && stoppedPreparation(ready)) {
             stopScan(ScanState.PREPARATION_INCOMPLETE, Failure.NONE);
             emit();
             return;
@@ -349,6 +349,11 @@ public final class HighwayReviewController implements AutoCloseable {
 
     private static boolean terminalIncomplete(PreparationSnapshot snapshot) {
         return snapshot != null && (snapshot.state() == State.INCOMPLETE || snapshot.state() == State.CANCELLED);
+    }
+
+    private static boolean stoppedPreparation(PreparationSnapshot snapshot) {
+        // A local observation can always be rechecked by another explicit scan without starting acquisition.
+        return terminalIncomplete(snapshot) && snapshot.runId() != 0;
     }
 
     private static boolean allowsPartial(PreparationSnapshot snapshot) {
@@ -605,7 +610,7 @@ public final class HighwayReviewController implements AutoCloseable {
                 && (published == null || sameLayerSource(published.context(), context));
         Actions actions = new Actions(hasFootprint() && capabilities != null && capabilities.localAnalysis().allowed()
                 && capabilities.retention().allowed() && capabilities.backgroundAcquisition().allowed(),
-                scanPermitted() && !terminalIncomplete(prepared), scanPermitted() && allowsPartial(prepared),
+                scanPermitted() && !stoppedPreparation(prepared), scanPermitted() && allowsPartial(prepared),
                 current != null, mark, hasSavedMarks && hasFootprint(), hasSavedMarks);
         List<Row> visible = new ArrayList<>();
         openRows.stream().filter(this::matchesFilter).forEach(visible::add);

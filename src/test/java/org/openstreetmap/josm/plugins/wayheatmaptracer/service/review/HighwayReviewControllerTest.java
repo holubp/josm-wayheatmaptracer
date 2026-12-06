@@ -318,6 +318,24 @@ class HighwayReviewControllerTest {
         assertEquals(ScanState.PARTIAL, controller.view().scanState());
     }
 
+    @Test void explicitLocalRecheckCanRecoverWhenOrdinaryDisplayMadeOriginalsReadable() throws Exception {
+        open(new ReviewSourceCapabilities(ReviewSourceCapabilities.Permission.allow(),
+                ReviewSourceCapabilities.Permission.allow(),
+                ReviewSourceCapabilities.Permission.deny("Background acquisition unavailable.")));
+        identities.clear();
+        controller.requestScan(ScanMode.FULL);
+        runWorker();
+        assertEquals(ScanState.PREPARATION_INCOMPLETE, controller.view().scanState());
+        assertFalse(controller.view().actions().canScanCoveredOnly());
+        assertTrue(controller.view().actions().canScan());
+        identities.putAll(BOTH);
+        controller.requestScan(ScanMode.FULL);
+        runWorker();
+        assertEquals(ScanState.COMPLETE, controller.view().scanState());
+        assertEquals(1, detections);
+        assertEquals(0, preparation.starts);
+    }
+
     @Test void incompletePreparationWithoutReadableOriginalsCannotBeUsedForCoveredOnly() throws Exception {
         open(ALLOWED);
         prepare(State.INCOMPLETE, Map.of());
