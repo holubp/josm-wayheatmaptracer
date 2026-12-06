@@ -28,9 +28,9 @@ reset. The workflow preserves normal tracing, OSM data and JOSM history.
   base before creating worktrees. The primary checkout has unrelated work.
   Tasks 1–6 are integrated, including the manual controller and native
   panel. Candidate `7c877fd3` passed all 19 exact-JAR headed checks locally
-  and in GitHub CI. Task 7 still needs the full public qualification
-  receipt, closure of the inconclusive Legacy tracker timing check, and
-  live source, OSM coverage and mapper evidence. See the ledger for details.
+  and in GitHub CI. The full public qualification succeeded after the
+  unchanged Legacy tracker timing retry. Task 7 still needs live imagery
+  authority, verified OSM coverage and held-out mapper evidence.
 
 ## Completion criteria
 
@@ -39,7 +39,7 @@ reset. The workflow preserves normal tracing, OSM data and JOSM history.
 - [x] The detector implements both metre settings and both review labels.
   The manual scan, panel, navigation, persistence and both resets pass
   their focused and integrated checks.
-- [ ] The exact candidate JAR passes public validation and the headed
+- [x] The exact candidate JAR passes public validation and the headed
   JOSM 19555 workflow, with an independent final review on the same revision.
 - [ ] An authorized, usable imagery source and the held-out mapper review
   establish live readiness. Record unresolved evidence as open in the ledger.
