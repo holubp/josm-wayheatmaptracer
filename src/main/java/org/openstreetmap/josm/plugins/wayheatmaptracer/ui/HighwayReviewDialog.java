@@ -86,6 +86,7 @@ public final class HighwayReviewDialog extends ToggleDialog {
         private final JLabel preparation = new JLabel();
         private final JLabel scanState = new JLabel();
         private final JLabel coverage = new JLabel();
+        private final JLabel scope = new JLabel();
         private final JLabel permission = new JLabel();
         private final JButton prepare = new JButton("Prepare imagery");
         private final JButton cancelPreparation = new JButton("Cancel preparation");
@@ -109,13 +110,13 @@ public final class HighwayReviewDialog extends ToggleDialog {
         Panel(Operations operations, ReviewScanOptions options) {
             super(new BorderLayout());
             this.operations = operations;
-            minimum = new JSpinner(new SpinnerNumberModel(options.minimumOutsideLengthMetres(), .1, 100000., 1.));
-            tolerance = new JSpinner(new SpinnerNumberModel(options.highwayToleranceMetres(), .1, 100000., 1.));
+            minimum = distanceSpinner(options.minimumOutsideLengthMetres());
+            tolerance = distanceSpinner(options.highwayToleranceMetres());
             JPanel controls = new JPanel(); controls.setLayout(new BoxLayout(controls, BoxLayout.Y_AXIS));
             controls.add(line(new JLabel("Minimum outside length (m)"), minimum));
             controls.add(line(new JLabel("Highway tolerance (m)"), tolerance));
             controls.add(line(prepare, cancelPreparation)); controls.add(preparation);
-            controls.add(line(scan, covered, cancelScan)); controls.add(scanState); controls.add(coverage); controls.add(permission);
+            controls.add(line(scan, covered, cancelScan)); controls.add(scanState); controls.add(scope); controls.add(coverage); controls.add(permission);
             JComboBox<String> filter = new JComboBox<>(new String[]{"To review", "All", "Ignored", "Done"});
             controls.add(line(new JLabel("Show"), filter));
             coverageMode.addItem("No coverage overlay");
@@ -166,6 +167,18 @@ public final class HighwayReviewDialog extends ToggleDialog {
             };
             operations.coverage(mask);
         }
+        private static JSpinner distanceSpinner(double value) {
+            SpinnerNumberModel model = new SpinnerNumberModel(value, Double.MIN_VALUE, Double.MAX_VALUE, 1.) {
+                @Override public void setValue(Object next) {
+                    if (!(next instanceof Number number) || !Double.isFinite(number.doubleValue()) || number.doubleValue() <= 0)
+                        throw new IllegalArgumentException("Distance must be positive and finite");
+                    super.setValue(number.doubleValue());
+                }
+            };
+            JSpinner spinner = new JSpinner(model);
+            ((JSpinner.DefaultEditor) spinner.getEditor()).getTextField().setColumns(8);
+            return spinner;
+        }
         private static JPanel line(Component... components) {
             JPanel result = new JPanel(new FlowLayout(FlowLayout.LEADING));
             for (Component component : components) result.add(component);
@@ -210,8 +223,11 @@ public final class HighwayReviewDialog extends ToggleDialog {
                 pendingFocus = false;
                 preparation.setText("Preparation: " + view.preparationState() + " (" + view.preparationReason() + ")");
                 scanState.setText("Scan: " + view.scanState() + " (" + view.failure() + ")" + (view.stale() ? " — results stale" : ""));
-                coverage.setText("Uncovered imagery: " + (view.preparationUncovered().area().isEmpty() ? "none" : "present")
-                        + "; scan coverage: " + view.coverage().keySet());
+                scope.setText(view.downloaded().area().isEmpty() ? "No known downloaded OSM area in the active layer" : "");
+                String prepCoverage = view.preparationState() == org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewTilePreparation.State.CHECKING_LOCAL
+                        ? "checking" : (view.preparationUncovered().area().isEmpty() ? "none" : "present");
+                coverage.setText("Uncovered imagery: " + prepCoverage + "; scan coverage: "
+                        + (view.scanFootprint().area().isEmpty() ? "Unassessed" : view.coverage().keySet()));
                 permission.setText(view.capabilities().map(c -> {
                     StringBuilder text = new StringBuilder("<html>");
                     if (!c.localAnalysis().allowed()) text.append("Analysis: ").append(escape(c.localAnalysis().reason())).append("<br>");

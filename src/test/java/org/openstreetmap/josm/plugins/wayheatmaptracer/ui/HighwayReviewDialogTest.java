@@ -111,6 +111,45 @@ class HighwayReviewDialogTest {
         return null;
     }
 
+    @Test void acceptsAllPositiveFinitePersistedDistances() {
+        var panel = assertDoesNotThrow(() -> new HighwayReviewDialog.Panel(new Recording(),
+            new org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanOptions(.05, 100001)));
+        var spinners = new java.util.ArrayList<javax.swing.JSpinner>();
+        collectSpinners(panel, spinners);
+        assertEquals(.05, ((Number) spinners.get(0).getValue()).doubleValue());
+        assertEquals(100001., ((Number) spinners.get(1).getValue()).doubleValue());
+        assertThrows(IllegalArgumentException.class, () -> spinners.get(0).setValue(0.));
+        assertThrows(IllegalArgumentException.class, () -> spinners.get(0).setValue(Double.POSITIVE_INFINITY));
+        assertDoesNotThrow(() -> spinners.get(0).setValue(Double.MIN_VALUE));
+        assertDoesNotThrow(() -> spinners.get(1).setValue(Double.MAX_VALUE));
+    }
+
+    private static void collectSpinners(java.awt.Container parent, java.util.List<javax.swing.JSpinner> found) {
+        for (var c : parent.getComponents()) {
+            if (c instanceof javax.swing.JSpinner spinner) found.add(spinner);
+            else if (c instanceof java.awt.Container child) collectSpinners(child, found);
+        }
+    }
+
+    @Test void emptyDownloadedAreaAndCheckingPreparationAreExplicit() {
+        var empty = new Footprint(new Area());
+        var value = new View(Optional.empty(), ScanState.IDLE, Failure.NONE, ReviewTilePreparation.State.CHECKING_LOCAL,
+            ReviewTilePreparation.Reason.NONE, empty, empty, empty, empty, empty, Map.of(), false,
+            List.of(), List.of(), Optional.empty(), new Actions(false, false, false, false, false, false, false));
+        var panel = new HighwayReviewDialog.Panel(new Recording(), new org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanOptions(25, 10));
+        panel.update(value);
+        assertTrue(hasLabel(panel, "No known downloaded OSM area in the active layer"));
+        assertTrue(hasLabel(panel, "checking"));
+        assertFalse(hasLabel(panel, "Uncovered imagery: none"));
+    }
+    private static boolean hasLabel(java.awt.Container parent, String text) {
+        for (var c : parent.getComponents()) {
+            if (c instanceof javax.swing.JLabel label && label.getText() != null && label.getText().contains(text)) return true;
+            if (c instanceof java.awt.Container child && hasLabel(child, text)) return true;
+        }
+        return false;
+    }
+
     private static View view(List<Row> rows, Optional<Row> selected) {
         var empty = new Footprint(new Area());
         return new View(Optional.empty(), ScanState.IDLE, Failure.NONE, ReviewTilePreparation.State.IDLE,
