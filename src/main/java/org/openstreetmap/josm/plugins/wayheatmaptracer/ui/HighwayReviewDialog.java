@@ -81,7 +81,28 @@ public final class HighwayReviewDialog extends ToggleDialog {
 
     /** Swing content is separately constructible for headless owner-port tests. */
     static final class Panel extends JPanel {
-        final JList<String> rows = new JList<>(new DefaultListModel<>());
+        final JList<String> rows = new JList<>(new DefaultListModel<>()) {
+            private AreaKey selectedAtPress;
+            @Override protected void processMouseEvent(java.awt.event.MouseEvent event) {
+                int index = locationToIndex(event.getPoint());
+                boolean inside = index >= 0 && getCellBounds(index, index) != null
+                        && getCellBounds(index, index).contains(event.getPoint());
+                if (event.getID() == java.awt.event.MouseEvent.MOUSE_PRESSED) {
+                    selectedAtPress = SwingUtilities.isLeftMouseButton(event) && inside && index == getSelectedIndex()
+                            && index < displayed.size() ? displayed.get(index).key() : null;
+                }
+                super.processMouseEvent(event);
+                if (event.getID() == java.awt.event.MouseEvent.MOUSE_CLICKED) {
+                    AreaKey prior = selectedAtPress;
+                    selectedAtPress = null;
+                    if (prior != null && SwingUtilities.isLeftMouseButton(event) && inside && index < displayed.size()
+                            && prior.equals(displayed.get(index).key()) && currentView != null
+                            && currentView.selectedArea().map(row -> row.key().equals(prior)).orElse(false)) {
+                        operations.focus(currentView.selectedArea().orElseThrow());
+                    }
+                }
+            }
+        };
         private final Operations operations;
         private final JLabel preparation = new JLabel();
         private final JLabel scanState = new JLabel();
@@ -209,7 +230,7 @@ public final class HighwayReviewDialog extends ToggleDialog {
                     Row row = displayed.get(i);
                     String reasons = row.reasons().isEmpty() ? "Saved footprint" :
                         (row.reasons().contains(Reason.MISSING_WAY) ? "Missing way" : "") +
-                        (row.reasons().contains(Reason.SUSPICIOUS_DEVIATION) ? " Deviation" : "");
+                        (row.reasons().contains(Reason.SUSPICIOUS_DEVIATION) ? " Suspicious deviations" : "");
                     model.addElement(row.status() + ": " + reasons);
                     if (view.selectedArea().map(r -> r.key().equals(row.key())).orElse(false)) selected = i;
                 }

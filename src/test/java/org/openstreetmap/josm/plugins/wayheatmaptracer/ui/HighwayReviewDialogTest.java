@@ -29,7 +29,7 @@ class HighwayReviewDialogTest {
         panel.update(view(List.of(row), Optional.of(row)));
         assertSame(row, operations.focused);
         assertTrue(panel.rows.getModel().getElementAt(0).contains("Missing"));
-        assertTrue(panel.rows.getModel().getElementAt(0).contains("Deviation"));
+        assertTrue(panel.rows.getModel().getElementAt(0).contains("Suspicious deviations"));
     }
 
     @Test void refreshRetainsOwnerSelectionWithoutTriggeringNewSelection() {
@@ -150,6 +150,46 @@ class HighwayReviewDialogTest {
         return false;
     }
 
+    @Test void clickingSelectedRowRefocusesAfterViewRefreshButEmptySpaceDoesNot() {
+        var footprint = new Footprint(new Area(new Rectangle2D.Double(14, 49, .01, .01)));
+        var row = new Row(new AreaKey("one"), new FeatureScope("test", "test", "ride"), ReviewStatus.TO_REVIEW,
+                footprint, Set.of(Reason.MISSING_WAY), List.of());
+        var operations = new Recording();
+        var panel = new HighwayReviewDialog.Panel(operations, new org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanOptions(25, 10));
+        panel.rows.setFixedCellWidth(200); panel.rows.setFixedCellHeight(20); panel.rows.setSize(200, 100);
+        panel.update(view(List.of(row), Optional.of(row)));
+        for (var listener : panel.rows.getMouseListeners()) panel.rows.removeMouseListener(listener);
+        click(panel.rows, 10, 10);
+        assertSame(row, operations.focused);
+        operations.focused = null;
+        click(panel.rows, 10, 70);
+        assertNull(operations.focused);
+    }
+    @Test void clickingDifferentRowFocusesOnceThroughOwnerSelection() {
+        var footprint = new Footprint(new Area(new Rectangle2D.Double(14, 49, .01, .01)));
+        var scope = new FeatureScope("test", "test", "ride");
+        var first = new Row(new AreaKey("one"), scope, ReviewStatus.TO_REVIEW, footprint, Set.of(), List.of());
+        var second = new Row(new AreaKey("two"), scope, ReviewStatus.TO_REVIEW, footprint, Set.of(), List.of());
+        var operations = new Recording();
+        var panel = new HighwayReviewDialog.Panel(operations, new org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanOptions(25, 10));
+        panel.rows.setFixedCellWidth(200); panel.rows.setFixedCellHeight(20); panel.rows.setSize(200, 100);
+        panel.update(view(List.of(first, second), Optional.of(first)));
+        for (var listener : panel.rows.getMouseListeners()) panel.rows.removeMouseListener(listener);
+        long now = System.currentTimeMillis();
+        panel.rows.dispatchEvent(new java.awt.event.MouseEvent(panel.rows, java.awt.event.MouseEvent.MOUSE_PRESSED, now, 0, 10, 30, 1, false, java.awt.event.MouseEvent.BUTTON1));
+        panel.rows.setSelectedIndex(1);
+        panel.update(view(List.of(first, second), Optional.of(second)));
+        panel.rows.dispatchEvent(new java.awt.event.MouseEvent(panel.rows, java.awt.event.MouseEvent.MOUSE_CLICKED, now + 1, 0, 10, 30, 1, false, java.awt.event.MouseEvent.BUTTON1));
+        assertSame(second, operations.focused);
+        assertEquals(1, operations.focusCount);
+    }
+    private static void click(javax.swing.JList<?> list, int x, int y) {
+        long now = System.currentTimeMillis();
+        list.dispatchEvent(new java.awt.event.MouseEvent(list, java.awt.event.MouseEvent.MOUSE_PRESSED, now, 0, x, y, 1, false, java.awt.event.MouseEvent.BUTTON1));
+        list.dispatchEvent(new java.awt.event.MouseEvent(list, java.awt.event.MouseEvent.MOUSE_RELEASED, now + 1, 0, x, y, 1, false, java.awt.event.MouseEvent.BUTTON1));
+        list.dispatchEvent(new java.awt.event.MouseEvent(list, java.awt.event.MouseEvent.MOUSE_CLICKED, now + 2, 0, x, y, 1, false, java.awt.event.MouseEvent.BUTTON1));
+    }
+
     private static View view(List<Row> rows, Optional<Row> selected) {
         var empty = new Footprint(new Area());
         return new View(Optional.empty(), ScanState.IDLE, Failure.NONE, ReviewTilePreparation.State.IDLE,
@@ -158,10 +198,10 @@ class HighwayReviewDialogTest {
     }
 
     private static final class Recording implements HighwayReviewDialog.Operations {
-        AreaKey selected; Row focused; Row refreshed; Footprint mask;
+        AreaKey selected; Row focused; Row refreshed; Footprint mask; int focusCount;
         public void coverage(Footprint value) { mask = value; }
         public void refreshHighlight(Row value) { refreshed = value; }
         public void select(AreaKey value) { selected = value; }
-        public void focus(Row value) { focused = value; }
+        public void focus(Row value) { focused = value; focusCount++; }
     }
 }
