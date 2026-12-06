@@ -53,7 +53,7 @@ public final class HighwayGapDetector {
     private static final double ROAD_DIRECTION = Math.cos(Math.toRadians(32));
     private static final double CONNECTION_DIRECTION = Math.cos(Math.toRadians(52));
     private static final double MAX_GAP_METRES = 2;
-    private static final double MIN_ROAD_OVERLAP_METRES = 6;
+    private static final double MIN_COMPARISON_OVERLAP_METRES = 6;
     private static final double MIN_GROUP_OVERLAP_METRES = 8;
     private static final double GROUP_DIRECTION = Math.cos(Math.toRadians(18));
 
@@ -509,8 +509,9 @@ public final class HighwayGapDetector {
         RoadHit hit(double x, double y, double tx, double ty, double direction) {
             if (Math.abs((tx * dx + ty * dy) / length) < direction) return null;
             double position = ((x - ax) * dx + (y - ay) * dy) / (length * length);
-            double fraction = Math.max(0, Math.min(1, position));
-            double px = ax + fraction * dx, py = ay + fraction * dy;
+            // A projected station only witnesses road geometry within the segment's extent.
+            if (position < 0 || position > 1) return null;
+            double px = ax + position * dx, py = ay + position * dy;
             return new RoadHit(px, py, dx / length, dy / length, Math.hypot(x - px, y - py));
         }
     }
@@ -602,7 +603,7 @@ public final class HighwayGapDetector {
             RoadNode first, RoadNode second) { }
 
     private enum Evidence { EXPLAINED, MISSING, DEVIATION, UNKNOWN }
-    private enum OnRoad { INDEPENDENT, NO_INDEPENDENT, UNAVAILABLE }
+    private enum OnRoad { RESOLVED_CENTRE, NO_RESOLVED_CENTRE, UNAVAILABLE }
 
     private record RidgeEdge(RidgePoint a, RidgePoint b, double x, double y, double dx, double dy,
             double pixels, double pitch, boolean direct, RoadHit road) {
@@ -649,24 +650,53 @@ public final class HighwayGapDetector {
             }
             boolean explained = first.road.distance * first.pitch <= options.highwayToleranceMetres();
             int end = i + 1;
-            double overlap = first.supportedLength();
+            double overlap = 0;
             while (end < edges.size() && coherentRoad(edges.get(end - 1), edges.get(end), options, explained)) {
-                overlap += edges.get(end++).supportedLength();
-                if ((end & 255) == 0) check(token);
+                overlap += supportedRoadAdvance(edges.get(end - 1), edges.get(end));
+                if ((++end & 255) == 0) check(token);
             }
-            for (int index = i; index < end; index++) {
-                check(token);
-                if (overlap < MIN_ROAD_OVERLAP_METRES) labels[index] = Evidence.MISSING;
-                else if (explained) labels[index] = Evidence.EXPLAINED;
-                else labels[index] = switch (onRoad(edges.get(index), raster, options)) {
-                    case INDEPENDENT -> Evidence.MISSING;
-                    case NO_INDEPENDENT -> Evidence.DEVIATION;
-                    case UNAVAILABLE -> Evidence.UNKNOWN;
-                };
+            if (overlap < MIN_COMPARISON_OVERLAP_METRES) {
+                Arrays.fill(labels, i, end, Evidence.MISSING);
+            } else if (explained) {
+                Arrays.fill(labels, i, end, Evidence.EXPLAINED);
+            } else {
+                classifyAlongRoad(edges, labels, i, end, raster, options, token);
             }
             i = end;
         }
         return labels;
+    }
+
+    private static void classifyAlongRoad(List<RidgeEdge> edges, Evidence[] labels, int start, int end,
+            Raster raster, ReviewScanOptions options, CancellationToken token) {
+        int independentStart = start;
+        double overlap = 0;
+        for (int i = start; i < end; i++) {
+            check(token);
+            OnRoad onRoad = onRoad(edges.get(i), raster, options);
+            if (onRoad == OnRoad.RESOLVED_CENTRE) {
+                labels[i] = Evidence.MISSING;
+                if (i > independentStart) overlap += supportedRoadAdvance(edges.get(i - 1), edges.get(i));
+            } else {
+                rejectShortOnRoadRun(labels, independentStart, i, overlap);
+                labels[i] = onRoad == OnRoad.UNAVAILABLE ? Evidence.UNKNOWN : Evidence.DEVIATION;
+                independentStart = i + 1;
+                overlap = 0;
+            }
+        }
+        rejectShortOnRoadRun(labels, independentStart, end, overlap);
+    }
+
+    private static void rejectShortOnRoadRun(Evidence[] labels, int start, int end, double overlap) {
+        if (overlap < MIN_COMPARISON_OVERLAP_METRES) Arrays.fill(labels, start, end, Evidence.DEVIATION);
+    }
+
+    private static double supportedRoadAdvance(RidgeEdge previous, RidgeEdge next) {
+        double dx = next.road.x - previous.road.x, dy = next.road.y - previous.road.y;
+        double tangentAdvance = (dx * (previous.dx + next.dx) + dy * (previous.dy + next.dy)) / 2;
+        double groundAdvance = tangentAdvance * (previous.pitch + next.pitch) / 2;
+        double directLength = (previous.supportedLength() + next.supportedLength()) / 2;
+        return Math.max(-directLength, Math.min(directLength, groundAdvance));
     }
 
     private static boolean coherentRoad(RidgeEdge previous, RidgeEdge next, ReviewScanOptions options, boolean explained) {
@@ -715,9 +745,9 @@ public final class HighwayGapDetector {
                 dip = Math.min(dip, value);
             }
             double weakerPeak = Math.min(peak, Math.min(edge.a.strength, edge.b.strength));
-            if (weakerPeak - dip >= Math.max(MIN_DIP, weakerPeak * .24)) return OnRoad.INDEPENDENT;
+            if (weakerPeak - dip >= Math.max(MIN_DIP, weakerPeak * .24)) return OnRoad.RESOLVED_CENTRE;
         }
-        return OnRoad.NO_INDEPENDENT;
+        return OnRoad.NO_RESOLVED_CENTRE;
     }
 
     private static int appendAreas(List<ReviewArea> areas, List<RidgeEdge> edges, Evidence[] labels,

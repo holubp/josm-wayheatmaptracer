@@ -68,6 +68,38 @@ class HighwayGapDetectorTest {
         assertEquals(1, areas.areas().size());
     }
 
+    @Test void isolatedOnRoadMarkDoesNotInterruptASustainedDeviation() {
+        Scene scene = displaced(30, 9);
+        assertPortion(scene.scan(), Reason.SUSPICIOUS_DEVIATION, 24, 35);
+
+        scene.ridge(-1, -3, 1, -3, .90, 1.2);
+        assertPortion(scene.scan(), Reason.SUSPICIOUS_DEVIATION, 24, 35);
+    }
+
+    @Test void shortRoadCannotExplainRidgeLengthByRepeatingItsEndpoints() {
+        Scene scene = displaced(30, 9);
+        scene.roads.clear();
+        assertPortion(scene.scan(), Reason.MISSING_WAY, 24, 35);
+
+        scene.road(2, -.5, -3, .5, -3);
+        assertPortion(scene.scan(), Reason.MISSING_WAY, 24, 35);
+
+        Scene insideTolerance = displaced(30, 4);
+        insideTolerance.roads.clear();
+        insideTolerance.road(2, -.5, -3, .5, -3);
+        assertPortion(insideTolerance.scan(), Reason.MISSING_WAY, 24, 35);
+    }
+
+    @Test void onRoadCoverageHoleKeepsTheCorrespondingCandidateUnassessed() {
+        Scene scene = displaced(30, 9);
+        scene.hole = scene.box(-4, -4, 4, -2);
+
+        ReviewScanResult result = scene.scan();
+        assertTrue(result.areas().isEmpty());
+        assertTrue(scene.contains(result, Coverage.UNKNOWN_IMAGERY, 0, 6));
+        assertFalse(scene.contains(result, Coverage.ASSESSED, 0, 6));
+    }
+
     @Test void matchingUsesPhysicalStretchesAcrossTileAndWaySplits() {
         for (Scene scene : List.of(new Scene(0, 0), new Scene(50, .35), new Scene(0, .5))) {
             scene.ridge(-16, 9, 16, 9, 1, 1.15);
