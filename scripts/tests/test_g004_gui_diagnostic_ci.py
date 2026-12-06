@@ -107,7 +107,7 @@ def test_diagnostic_job_does_not_change_public_release_gates_or_permissions() ->
     assert workflow["permissions"] == {"contents": "read"}
     jobs = workflow["jobs"]
     assert set(jobs) == {
-        "public-validation", "public-gui-smoke", "g004-gui-diagnostic",
+        "public-validation", "public-gui-smoke", "missing-highway-gui-smoke", "g004-gui-diagnostic",
         "legacy-normal-performance", "legacy-tracker-performance", "g004-focused-tests",
         "qualification-route", "rc-package", "rc-junit", "rc-qualified",
     }
@@ -125,4 +125,9 @@ def test_diagnostic_job_does_not_change_public_release_gates_or_permissions() ->
     assert public_matrix[-1] == {"engine": "LEGACY_V02", "report": "public-gui-smoke-move-to-precise",
                                  "mode": "MOVE_EXISTING_NODES", "order": "MOVE_TO_PRECISE"}
     assert jobs["public-validation"]["timeout-minutes"] == "300"
-    assert jobs["public-validation"]["steps"][-1]["with"]["name"] == "public-validated-wayheatmaptracer"
+    candidate_uploads = [
+        step for step in jobs["public-validation"]["steps"]
+        if step.get("uses") == "actions/upload-artifact@v4"
+        and step["with"]["name"] == "public-validated-wayheatmaptracer"
+    ]
+    assert len(candidate_uploads) == 1
