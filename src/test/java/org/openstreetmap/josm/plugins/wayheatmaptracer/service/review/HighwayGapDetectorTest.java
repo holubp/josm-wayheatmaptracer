@@ -76,6 +76,19 @@ class HighwayGapDetectorTest {
         assertPortion(scene.scan(), Reason.SUSPICIOUS_DEVIATION, 24, 35);
     }
 
+    @Test void alternatingOnRoadCentresDoNotFormAnIndependentLine() {
+        Scene alternating = displaced(30, 9);
+        for (int x = -16; x < 16; x += 2) {
+            double y = ((x + 16) / 2) % 2 == 0 ? -5 : -1;
+            alternating.ridge(x, y, x + 2, y, .90, 1.1);
+        }
+        assertPortion(alternating.scan(), Reason.SUSPICIOUS_DEVIATION, 24, 35);
+
+        Scene shifted = displaced(30, 9);
+        shifted.ridge(-16, -4.5, 16, -4.5, .52, 1.1);
+        assertPortion(shifted.scan(), Reason.MISSING_WAY, 24, 35);
+    }
+
     @Test void shortRoadCannotExplainRidgeLengthByRepeatingItsEndpoints() {
         Scene scene = displaced(30, 9);
         scene.roads.clear();
@@ -98,6 +111,24 @@ class HighwayGapDetectorTest {
         assertTrue(result.areas().isEmpty());
         assertTrue(scene.contains(result, Coverage.UNKNOWN_IMAGERY, 0, 6));
         assertFalse(scene.contains(result, Coverage.ASSESSED, 0, 6));
+    }
+
+    @Test void longCoveredWingsSurviveAnUnassessedComparisonInterval() {
+        Scene scene = new Scene(0, 0);
+        scene.ridge(-35, 6, 35, 6, .95, 1.1);
+        scene.road(1, -40, -3, 40, -3);
+        scene.hole = scene.box(-4, -4, 4, -2);
+
+        ReviewScanResult result = scene.scan();
+        List<SupportedPortion> wings = portions(result);
+        assertEquals(2, result.areas().size());
+        assertEquals(2, wings.size());
+        assertTrue(wings.stream().allMatch(wing -> wing.reason() == Reason.SUSPICIOUS_DEVIATION
+                && wing.supportedLengthMetres() > 24 && wing.supportedLengthMetres() < 34), wings.toString());
+        assertTrue(scene.contains(result, Coverage.UNKNOWN_IMAGERY, 0, 6));
+        assertFalse(scene.contains(result, Coverage.ASSESSED, 0, 6));
+        assertTrue(scene.contains(result, Coverage.ASSESSED, -20, 6));
+        assertTrue(scene.contains(result, Coverage.ASSESSED, 20, 6));
     }
 
     @Test void matchingUsesPhysicalStretchesAcrossTileAndWaySplits() {
