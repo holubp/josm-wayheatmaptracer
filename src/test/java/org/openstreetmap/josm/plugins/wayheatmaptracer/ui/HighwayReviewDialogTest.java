@@ -13,6 +13,7 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.HighwayRev
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewArea.Reason;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanInput.FeatureScope;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanInput.Footprint;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanResult.Coverage;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewStatus;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewTilePreparation;
 
@@ -142,6 +143,40 @@ class HighwayReviewDialogTest {
         assertTrue(hasLabel(panel, "checking"));
         assertFalse(hasLabel(panel, "Uncovered imagery: none"));
     }
+
+    @Test void distinguishesAnAssessedBlankFromUnknownOsmAndShowsOnlyActualExclusions() {
+        var area = new Footprint(new Area(new Rectangle2D.Double(14, 49, .01, .01)));
+        var empty = new Footprint(new Area());
+        var panel = new HighwayReviewDialog.Panel(new Recording(),
+                new org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanOptions(25, 7));
+        panel.update(scanCoverageView(area, Map.of(Coverage.ASSESSED, area,
+                Coverage.UNKNOWN_OSM, empty, Coverage.BOUNDARY_MARGIN, empty)));
+        assertTrue(hasLabel(panel, "Area assessed"));
+        assertFalse(hasLabel(panel, "OSM coverage unknown"));
+        assertFalse(hasLabel(panel, "Boundary margin"));
+
+        panel.update(scanCoverageView(area, Map.of(Coverage.ASSESSED, empty,
+                Coverage.UNKNOWN_OSM, area, Coverage.BOUNDARY_MARGIN, empty)));
+        assertTrue(hasLabel(panel, "No area assessed"));
+        assertTrue(hasLabel(panel, "OSM coverage unknown"));
+        assertFalse(hasLabel(panel, "Boundary margin"));
+
+        var assessed = new Footprint(new Area(new Rectangle2D.Double(14, 49, .005, .01)));
+        var margin = new Footprint(new Area(new Rectangle2D.Double(14.005, 49, .005, .01)));
+        panel.update(scanCoverageView(area, Map.of(Coverage.ASSESSED, assessed,
+                Coverage.UNKNOWN_OSM, empty, Coverage.BOUNDARY_MARGIN, margin)));
+        assertTrue(hasLabel(panel, "Area assessed"));
+        assertTrue(hasLabel(panel, "Boundary margin"));
+        assertFalse(hasLabel(panel, "OSM coverage unknown"));
+    }
+
+    private static View scanCoverageView(Footprint area, Map<Coverage, Footprint> masks) {
+        var empty = new Footprint(new Area());
+        return new View(Optional.empty(), ScanState.COMPLETE, Failure.NONE, ReviewTilePreparation.State.READY,
+                ReviewTilePreparation.Reason.NONE, area, area, empty, area, empty, masks, false,
+                List.of(), List.of(), Optional.empty(), new Actions(false, false, false, false, false, false, false));
+    }
+
     private static boolean hasLabel(java.awt.Container parent, String text) {
         for (var c : parent.getComponents()) {
             if (c instanceof javax.swing.JLabel label && label.getText() != null && label.getText().contains(text)) return true;
@@ -188,6 +223,19 @@ class HighwayReviewDialogTest {
         list.dispatchEvent(new java.awt.event.MouseEvent(list, java.awt.event.MouseEvent.MOUSE_PRESSED, now, 0, x, y, 1, false, java.awt.event.MouseEvent.BUTTON1));
         list.dispatchEvent(new java.awt.event.MouseEvent(list, java.awt.event.MouseEvent.MOUSE_RELEASED, now + 1, 0, x, y, 1, false, java.awt.event.MouseEvent.BUTTON1));
         list.dispatchEvent(new java.awt.event.MouseEvent(list, java.awt.event.MouseEvent.MOUSE_CLICKED, now + 2, 0, x, y, 1, false, java.awt.event.MouseEvent.BUTTON1));
+    }
+
+    @Test void nativeDialogTitleIconResolvesFromPluginResources() {
+        var preferences = org.openstreetmap.josm.spi.preferences.Config.getPref();
+        org.openstreetmap.josm.spi.preferences.Config.setPreferencesInstance(new org.openstreetmap.josm.spi.preferences.MemoryPreferences());
+        try {
+            assertEquals("wayheatmaptracer-missinghighway", HighwayReviewDialog.DIALOG_ICON);
+            assertNotNull(HighwayReviewDialog.class.getResource("/images/dialogs/" + HighwayReviewDialog.DIALOG_ICON + ".svg"));
+            assertNotNull(org.openstreetmap.josm.tools.ImageProvider.get("dialogs", HighwayReviewDialog.DIALOG_ICON,
+                    org.openstreetmap.josm.tools.ImageProvider.ImageSizes.SMALLICON));
+        } finally {
+            if (preferences != null) org.openstreetmap.josm.spi.preferences.Config.setPreferencesInstance(preferences);
+        }
     }
 
     private static View view(List<Row> rows, Optional<Row> selected) {

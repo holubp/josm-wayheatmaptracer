@@ -16,6 +16,9 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewStat
 
 /** Modeless review panel. The controller remains the sole owner of review state. */
 public final class HighwayReviewDialog extends ToggleDialog {
+    // JOSM also uses this argument as the dock preference identity.
+    static final String DIALOG_ICON = "wayheatmaptracer-missinghighway";
+
     /** Host bridge: methods execute on the controller's owner thread. */
     public interface Operations {
         default void prepare() { }
@@ -41,7 +44,7 @@ public final class HighwayReviewDialog extends ToggleDialog {
     private boolean disposed;
 
     public HighwayReviewDialog(Operations operations, ReviewScanOptions options, Component map) {
-        super("Missing highway review", "missinghighwayreview", "Review possible missing paths", null, 360);
+        super("Missing highway review", DIALOG_ICON, "Review possible missing paths", null, 360);
         this.operations = operations;
         this.map = map;
         panel = new Panel(operations, options);
@@ -143,7 +146,7 @@ public final class HighwayReviewDialog extends ToggleDialog {
             coverageMode.addItem("No coverage overlay");
             coverageMode.addItem("Preparation uncovered");
             coverageMode.addItem("Scan uncovered");
-            for (Coverage reason : Coverage.values()) coverageMode.addItem("Scan: " + reason);
+            for (Coverage reason : Coverage.values()) coverageMode.addItem("Scan: " + coverageLabel(reason));
             controls.add(line(new JLabel("Coverage overlay"), coverageMode));
             coverageMode.addActionListener(e -> updateCoverage());
             add(controls, BorderLayout.NORTH); add(new JScrollPane(rows), BorderLayout.CENTER);
@@ -218,6 +221,34 @@ public final class HighwayReviewDialog extends ToggleDialog {
         private static String escape(String value) {
             return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
         }
+
+        private static String coverageText(View view, String preparationCoverage) {
+            StringBuilder text = new StringBuilder("<html>Uncovered imagery: ")
+                    .append(preparationCoverage).append("<br>");
+            if (view.scanFootprint().area().isEmpty()) return text.append("Unassessed</html>").toString();
+            Footprint assessed = view.coverage().get(Coverage.ASSESSED);
+            text.append(assessed == null || assessed.area().isEmpty() ? "No area assessed" : coverageLabel(Coverage.ASSESSED));
+            for (Coverage reason : Coverage.values()) {
+                if (reason == Coverage.ASSESSED) continue;
+                Footprint footprint = view.coverage().get(reason);
+                if (footprint == null || footprint.area().isEmpty()) continue;
+                text.append("<br>").append(coverageLabel(reason));
+            }
+            return text.append("</html>").toString();
+        }
+
+        private static String coverageLabel(Coverage coverage) {
+            return switch (coverage) {
+                case ASSESSED -> "Area assessed";
+                case CHANGED_IMAGERY -> "Imagery changed";
+                case UNKNOWN_IMAGERY -> "Imagery unavailable";
+                case UNKNOWN_OSM -> "OSM coverage unknown";
+                case UNKNOWN_COMPARISON_SUPPORT -> "Comparison context unavailable";
+                case BOUNDARY_MARGIN -> "Boundary margin";
+                case CAPACITY -> "Scan capacity exceeded";
+            };
+        }
+
         void update(View view) {
             updating = true;
             try {
@@ -247,8 +278,7 @@ public final class HighwayReviewDialog extends ToggleDialog {
                 scope.setText(view.downloaded().area().isEmpty() ? "No known downloaded OSM area in the active layer" : "");
                 String prepCoverage = view.preparationState() == org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewTilePreparation.State.CHECKING_LOCAL
                         ? "checking" : (view.preparationUncovered().area().isEmpty() ? "none" : "present");
-                coverage.setText("Uncovered imagery: " + prepCoverage + "; scan coverage: "
-                        + (view.scanFootprint().area().isEmpty() ? "Unassessed" : view.coverage().keySet()));
+                coverage.setText(coverageText(view, prepCoverage));
                 permission.setText(view.capabilities().map(c -> {
                     StringBuilder text = new StringBuilder("<html>");
                     if (!c.localAnalysis().allowed()) text.append("Analysis: ").append(escape(c.localAnalysis().reason())).append("<br>");
