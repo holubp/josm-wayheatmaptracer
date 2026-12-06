@@ -7,7 +7,7 @@
 - **Plan:** [reviewed implementation plan](2026-12-06-missing-highway-review-implementation.md)
   with SHA-256 `37510314abc167786682cefc18322ca4791e856236b994c082db2d828d002ec1`
 - **Planning baseline:** RC23 `96497d2a8a3f7a96cfffe4edc56a77fc6d154a8c`
-- **Integration revision / worktrees:** `codex/g011-integration` at `bd963466` contains the shared tiles, corrected snapshot and status store. Tile source `8b4cda17` is on `codex/g011-tiles`, snapshot source `5e2b7280` is on `codex/g011-snapshot`, and status source `4572cf2c` is on `codex/g011-status`. Detector `ca0ed311` is on `codex/g011-detector`. Preparation uses integration `42c1ef0d`. All are under `build/worktrees/`.
+- **Integration revision / worktrees:** `codex/g011-integration` at `11ab6b38` contains shared tiles, snapshot, detector and status store. Worker tips are `8b4cda17` on `codex/g011-tiles`, `5e2b7280` on `codex/g011-snapshot`, `4572cf2c` on `codex/g011-status`, and `c46092b8` on `codex/g011-detector`. Preparation uses integration `42c1ef0d`. All are under `build/worktrees/`.
 - **Evidence:** Astra xhigh reviewed the plan against RC23. The corrections
   are in the linked plan. The isolated Gradle 9.4.1 wrapper runs offline on Termux with Java 21.
   Task 2 RED reproduced the absent scan contract at compileTestJava.
@@ -17,13 +17,13 @@
 | --- | --- | --- | --- |
 | 1. Shared tiles and local-only reads | Reviewed, tested and integrated at `f2a5b9d4` | Confirmed base | Recheck with the preparation worker and combined integration. Headed host qualification is Task 7. |
 | 2. Coverage and immutable snapshot | Reviewed, tested and integrated at `42c1ef0d` | Confirmed base | Corrected known-coordinate uncertainty and separate latitude bands. Combined Gradle passed. Verify host provenance and missing coverage in Task 6. |
-| 3. Detector and area grouping | Candidate `ca0ed311` tested, two review repairs in progress | Task 2 contract landed | Exact Gradle passed 49 tests. Independent review reproduced a 1 m highway manufacturing sustained overlap and a 2 m on-road heat mark erasing an otherwise qualifying deviation. |
+| 3. Detector and area grouping | Reviewed, tested and integrated at `11ab6b38` | Task 2 contract landed | Exact direct JUnit passed 54 tests. Repeat in the combined Gradle run. |
 | 4. Geographic status and resets | Reviewed, tested and integrated at `bd963466` | Task 2 contract landed | Task 6 must use asynchronous drain before reopening, qualify a full finding before status subtraction, and bind area reset to the current layer and footprint. |
 | 5. Preparation and provider pauses | In progress, Sol high, `codex/g011-preparation` | Tasks 1–2 integrated | Bounded missing-tile scheduling and preserved provider retry deadlines. |
-| 6. Manual scan and JOSM panel | Pending | Tasks 1–5 | Controlled scan lifecycle, status composition and real panel controls. |
+| 6. Manual scan and JOSM panel | Source adapter started independently, live wiring pending | Landed Tasks 1–2 for adapter, Tasks 1–5 for wiring | Verify exact digest and capability refusals in `codex/g011-review-source`, then prove controlled scan lifecycle, status composition and real panel controls. |
 | 7. Integrated qualification | Pending | Task 6 | Exact JAR public and headed evidence, independent review and local held-out results. |
 
-**Next action:** Close independent detector review and qualification while preparation proceeds. After both integrate, wire the panel and manual scan lifecycle. Serialize heavy Gradle runs on the tablet.
+**Next action:** Finish and review preparation, then run the combined focused Gradle suites. Once the preparation interface lands, implement the manual scan controller, JOSM panel and real pinned-host qualification. Serialize heavy Gradle runs on the tablet.
 
 **Task 6 host evidence:** JOSM 19555 exposes dataset and data-source change listeners. Use both for stale scan ownership. Its ordinary download task adds a `DataSource` with a bound and the text origin `OpenStreetMap server` for multiple reader paths. The pinned Overpass adapter strips download bounds for custom queries it considers partial. The OSM file reader accepts an arbitrary bounds origin. Use the host's verified full-coverage path and test native ordinary, filtered and opened-file cases. A parser postprocessor receives only dataset and progress monitor and cannot certify a download type on its own. Resolve production OSM provenance separately from imagery capability and headless fixture provenance.
 
@@ -41,7 +41,11 @@
 
 **Detector review:** Exact worker `ca0ed311` passed 9 detector, 18 snapshot and 22 production ridge tests. Independent probes used the existing native synthetic scene with 20 m minimum and 6 m tolerance. A 30 m ridge 9 m from a road changed from one deviation to no findings when an isolated 2 m on-road signal was added. The same ridge with no road yielded one missing way, but a 1 m parallel mapped segment erased it by repeatedly matching one projected endpoint. Repair longitudinal support on both imagery and road sides and retain the mixed-label and reverse/split controls.
 
+**Detector review rounds:** `922aa7a0` repaired the first two failures and passed 52 exact Gradle tests. Re-review confirmed the short-highway fix on one split and reversed road. It reproduced alternating disconnected on-road marks manufacturing continuity, and a central comparison hole suppressing both independently qualifying covered sides. Worker `c46092b8` reproduced both before the fix and passed 54 direct JUnit tests afterwards. Independent scoped re-review accepted the repair and the three commits landed at `11ab6b38`. Dense-phase cancellation is still verified by code inspection only. Held-out thresholds and capacity remain Task 7.
+
 **Provenance review:** An independent inspection found no supported API that proves download type after the layer already exists. Bounds and origin are useful host metadata and can also be present on parsed files. Keep fixture provenance explicit and separate from live source permission. A plugin-owned OSM download would provide stronger provenance but expands scope and must not be added silently. Task 6 needs a way to handle uncertainty visibly while retaining the manual scan and clearable prior statuses.
+
+**Sequencing decision:** The Task 6 local reader and capability resolution depend only on the already-landed tile and snapshot APIs. The bounded adapter packet started in `codex/g011-review-source` from `11ab6b38` with Terra medium while Task 5 finishes. It changes no preparation, controller, panel or plugin lifecycle files. Live wiring still waits for Task 5.
 
 **Provider evidence:** [Strava's current terms, section 19](https://www.strava.com/legal/terms) expressly prohibit automated access or collection under the general terms. The [OSM permission record](https://wiki.openstreetmap.org/wiki/Permissions/Strava) records permission to trace. No separate authorization for G011 background acquisition or area-wide analysis and retention was identified. Verify scheduler and the panel against synthetic or otherwise authorized sources. Live Strava capability needs separate evidence.
 
