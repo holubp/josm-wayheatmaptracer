@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github" / "workflows" / "build.yml"
 PUBLIC_OUTPUT = "$RUNNER_TEMP/josm-public-validation"
 ARTIFACT_OUTPUT = "${{ runner.temp }}/josm-public-validation"
+HOST_OUTPUT = "${{ runner.temp }}/josm19555-host"
 
 
 def _workflow() -> dict[str, object]:
@@ -184,8 +185,9 @@ def test_public_artifact_upload_is_exactly_allowlisted_and_gated() -> None:
     )
 
     uploads = [step for step in steps if step.get("uses") == "actions/upload-artifact@v4"]
-    assert len(uploads) == 2
-    report_upload, jar_upload = uploads
+    assert len(uploads) == 3
+    report_upload, jar_upload, host_upload = uploads
+    assert report_upload["with"]["name"] == "public-validation-evidence"
     assert report_upload["if"] == "always()"
     assert report_upload["with"]["path"].splitlines() == [
         f"{ARTIFACT_OUTPUT}/reports/java/junit-xml/",
@@ -196,9 +198,48 @@ def test_public_artifact_upload_is_exactly_allowlisted_and_gated() -> None:
     ]
     assert report_upload["with"]["if-no-files-found"] == "ignore"
 
+    assert jar_upload["with"]["name"] == "public-validated-wayheatmaptracer"
     assert jar_upload["if"] == "steps.public-validation.outcome == 'success'"
     assert jar_upload["with"]["path"] == f"{ARTIFACT_OUTPUT}/artifacts/wayheatmaptracer.jar"
     assert jar_upload["with"]["if-no-files-found"] == "error"
+
+    assert host_upload["if"] == (
+        "steps.public-validation.outcome == 'success' && "
+        "(github.event_name == 'pull_request' || github.ref_type == 'branch')"
+    )
+    host_paths = host_upload["with"]["path"].splitlines()
+    assert host_paths == [f"{HOST_OUTPUT}/JOSM-Linux-java11-19555.jar", f"{HOST_OUTPUT}/host-runtime.json"]
+    assert host_upload["with"]["name"] == "public-validation-josm19555-host"
+    assert host_upload["with"]["if-no-files-found"] == "error"
+    assert host_upload["with"]["retention-days"] == "5"
+
+
+def test_missing_highway_smoke_consumes_same_run_candidate_and_host() -> None:
+    smoke = _workflow()["jobs"]["missing-highway-gui-smoke"]
+    assert smoke["needs"] == ["qualification-route", "public-validation"]
+    assert smoke["if"] == (
+        "needs.qualification-route.outputs.mode == 'ordinary' && "
+        "(github.event_name == 'pull_request' || github.ref_type == 'branch')"
+    )
+    assert smoke.get("continue-on-error") in (None, "false")
+    steps = smoke["steps"]
+    assert all(step.get("continue-on-error") in (None, "false") for step in steps)
+    downloads = [step["with"] for step in steps if step.get("uses") == "actions/download-artifact@v4"]
+    assert downloads == [
+        {"name": "public-validated-wayheatmaptracer", "path": "${{ runner.temp }}/missing-highway-candidate"},
+        {"name": "public-validation-josm19555-host", "path": HOST_OUTPUT},
+    ]
+    host_verify = next(step for step in steps if step.get("name") == "Reverify the original pinned host and receipt")
+    assert host_verify["run"] == (
+        'python3 scripts/prepare-ci-josm19555.py --output-dir "$RUNNER_TEMP/josm19555-host"'
+    )
+    run = next(step for step in steps if "missingHighwayGuiSmoke" in step.get("run", ""))
+    assert run["env"] == {"ORG_GRADLE_PROJECT_josm19555HostJar": f"{HOST_OUTPUT}/JOSM-Linux-java11-19555.jar"}
+    assert run["run"].splitlines() == [
+        "xvfb-run -a -s '-screen 0 1920x1080x24' sh gradlew missingHighwayGuiSmoke \\",
+        '  -PpublicCandidateJar="$RUNNER_TEMP/missing-highway-candidate/wayheatmaptracer.jar"',
+    ]
+    assert steps.index(host_verify) < steps.index(run)
 
 
 def test_public_gui_smoke_is_xvfb_gated_and_failure_remains_a_job_failure() -> None:
