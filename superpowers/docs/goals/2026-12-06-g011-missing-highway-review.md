@@ -26,9 +26,9 @@ reset. The workflow preserves normal tracing, OSM data and JOSM history.
   is the checkpoint for task status, revisions, evidence and next actions.
 - RC23 `96497d2a` was the planning baseline. Confirm the current integration
   base before creating worktrees. The primary checkout has unrelated work.
-  Shared tiles, the detached snapshot and the status store are integrated.
-  Detector review and bounded preparation are in progress. See the ledger
-  for the exact revisions and next actions.
+  Tasks 1–5 and the local source adapter are integrated. The manual
+  controller and panel are in progress. See the ledger for revisions,
+  verification and open host and source evidence.
 
 ## Completion criteria
 
