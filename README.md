@@ -310,6 +310,27 @@ The shortcut keys below are requested defaults. JOSM may reassign a conflict or 
 - `Diagnostics -> Export Last Alignment Diagnostics`: `Alt+Ctrl+Shift+D`
 - `Diagnostics -> Export Heatmap Calibration Tiles`: `Alt+Ctrl+Shift+P`
 
+### Missing Highway Review
+
+Open **More tools → Missing Highway Review** with an editable OSM layer.
+The panel uses the layer's recorded downloaded areas, including areas
+outside the viewport. With authorized imagery, choose **Prepare imagery**,
+then **Scan for missing paths**. A manual scan can wait for preparation.
+Findings show possible **Missing way** and **Suspicious deviations**. Select
+a row to centre the map and see the evidence. Adjust **Minimum outside
+length (m)** and **Highway tolerance (m)** for the area you are reviewing.
+
+Use **Ignore**, **Done**, and **To review** to record decisions for the
+geographic area. Decisions persist locally across scans and restarts. The
+reset buttons clear decisions within the active downloaded area or across
+all areas. The review workflow leaves OSM data and Undo/Redo history intact.
+
+Live review requires permission for local analysis and retention of review
+decisions. Background preparation additionally requires permission for
+automated acquisition. The managed Strava tracing permission does not
+establish these review permissions, so the panel blocks that use while
+the permissions remain unverified.
+
 ## Debugging And Reporting Bad Slides
 
 When a slide is wrong:

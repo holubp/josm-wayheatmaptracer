@@ -271,6 +271,56 @@ jobs:
           path: ${{ runner.temp }}/josm-public-validation/artifacts/wayheatmaptracer.jar
           if-no-files-found: error
           retention-days: 5
+      - name: Upload the exact pinned host and receipt used by public validation
+        uses: actions/upload-artifact@v4
+        if: steps.public-validation.outcome == 'success' && (github.event_name == 'pull_request' || github.ref_type == 'branch')
+        with:
+          name: public-validation-josm19555-host
+          path: |
+            ${{ runner.temp }}/josm19555-host/JOSM-Linux-java11-19555.jar
+            ${{ runner.temp }}/josm19555-host/host-runtime.json
+          if-no-files-found: error
+          retention-days: 5
+
+  missing-highway-gui-smoke:
+    needs: [qualification-route, public-validation]
+    if: needs.qualification-route.outputs.mode == 'ordinary' && (github.event_name == 'pull_request' || github.ref_type == 'branch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: actions/download-artifact@v4
+        with:
+          name: public-validated-wayheatmaptracer
+          path: ${{ runner.temp }}/missing-highway-candidate
+      - uses: actions/download-artifact@v4
+        with:
+          name: public-validation-josm19555-host
+          path: ${{ runner.temp }}/josm19555-host
+      - name: Reverify the original pinned host and receipt
+        run: python3 scripts/prepare-ci-josm19555.py --output-dir "$RUNNER_TEMP/josm19555-host"
+      - name: Run Missing Highway Review in headed JOSM on the validated JAR
+        env:
+          ORG_GRADLE_PROJECT_josm19555HostJar: ${{ runner.temp }}/josm19555-host/JOSM-Linux-java11-19555.jar
+        run: |
+          xvfb-run -a -s '-screen 0 1920x1080x24' sh gradlew missingHighwayGuiSmoke \
+            -PpublicCandidateJar="$RUNNER_TEMP/missing-highway-candidate/wayheatmaptracer.jar"
+      - name: Upload exact-JAR Missing Highway Review receipt
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: missing-highway-gui-smoke-evidence
+          path: |
+            build/reports/missing-highway-gui-smoke/summary.json
+            ${{ runner.temp }}/josm19555-host/host-runtime.json
+          if-no-files-found: error
+          retention-days: 5
 
   g004-focused-tests:
     if: github.event_name == 'push' && (github.ref == 'refs/heads/codex/g004-stepwise-20261119' || github.ref == 'refs/heads/codex/g004-smoothing-adapter-20261121' || github.ref == 'refs/heads/codex/g009-rc17-20261127' || github.ref == 'refs/heads/codex/g010-rc18-20261127')

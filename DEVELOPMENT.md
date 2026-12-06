@@ -127,6 +127,33 @@ python3 scripts/validate-sampling-scale.py --pretty
 
 The validator covers zooms 10-16, 256/512-pixel tiles, representative latitudes, projected capture scales, raster scales 1/6/24, and 1/6/28-metre round trips.
 
+### Missing Highway Review host qualification
+
+Ordinary branch and pull-request CI runs `missingHighwayGuiSmoke` after
+public validation. The smoke compiles its tools entry point against the
+original validated plugin JAR and runs against that JAR and the same pinned
+JOSM 19555 host. It verifies the loaded code sources, reports the SHA-256
+digests of both JARs and the host receipt, and requires a headed display.
+Two isolated JOSM launches share only the synthetic fixture's persisted
+decisions and cache. The smoke receipt is
+`build/reports/missing-highway-gui-smoke/summary.json`.
+
+To reproduce using an existing public validation artifact and the host
+prepared by `scripts/prepare-ci-josm19555.py`, run under a headed display
+or Xvfb. The host receipt must be beside the host JAR.
+
+```sh
+xvfb-run -a sh gradlew missingHighwayGuiSmoke \
+  -Pjosm19555HostJar=/path/to/JOSM-Linux-java11-19555.jar \
+  -PpublicCandidateJar=/path/to/public-validation/artifacts/wayheatmaptracer.jar
+```
+
+Synthetic qualification exercises denial, manual wait and scan, native
+review UI and shortcuts, persistence, both resets, OSM and history
+invariants, managed opacity and ordinary tracing. Live readiness also
+requires documented authority and a usable imagery source, plus a held-out
+mapper evaluation. Keep private example inputs outside the repository.
+
 ## Coordinate And Scale Contract
 
 | Space | Owning type or field | Permitted use |

@@ -228,6 +228,45 @@ tasks.register<JavaExec>("v022PublicGuiSmoke") {
     args(root.get().file("summary.json").asFile.absolutePath, smokeJar.absolutePath)
 }
 
+// This verifier is compiled and run against the supplied candidate, even when the
+// checkout's main classes or a stale locally built plugin happen to exist.
+val missingHighwayCandidate = providers.gradleProperty("publicCandidateJar")
+val missingHighwayCandidateFiles = files(missingHighwayCandidate.map { file(it) })
+val missingHighwaySmokeClasses = layout.buildDirectory.dir("classes/java/missingHighwayGuiSmoke")
+val compileMissingHighwayGuiSmoke by tasks.registering(JavaCompile::class) {
+    source(file("src/tools/java/org/openstreetmap/josm/plugins/wayheatmaptracer/MissingHighwayGuiSmokeMain.java"))
+    classpath = missingHighwayCandidateFiles + configurations["toolsRuntimeClasspath"] + configurations["runtimeClasspath"]
+    destinationDirectory.set(missingHighwaySmokeClasses)
+    options.release.set(17)
+    doFirst {
+        require(missingHighwayCandidate.orNull?.let { file(it).isFile } == true) {
+            "publicCandidateJar must name the existing public-validated plugin JAR"
+        }
+        require(josm19555HostFiles != null) { "josm19555HostJar must name the pinned JOSM 19555 host JAR" }
+    }
+}
+
+tasks.register<JavaExec>("missingHighwayGuiSmoke") {
+    group = "verification"
+    description = "Qualifies Missing Highway Review on the exact public-validated JAR in headed JOSM 19555"
+    dependsOn(compileMissingHighwayGuiSmoke)
+    classpath = files(missingHighwaySmokeClasses) + compileMissingHighwayGuiSmoke.get().classpath
+    mainClass.set("org.openstreetmap.josm.plugins.wayheatmaptracer.MissingHighwayGuiSmokeMain")
+    jvmArgs(
+        "--add-exports=java.base/sun.security.action=ALL-UNNAMED",
+        "--add-exports=java.desktop/com.sun.imageio.plugins.jpeg=ALL-UNNAMED",
+        "--add-exports=java.desktop/com.sun.imageio.spi=ALL-UNNAMED",
+    )
+    val receipt = layout.buildDirectory.file("reports/missing-highway-gui-smoke/summary.json")
+    doFirst {
+        val candidate = file(missingHighwayCandidate.get())
+        val host = josm19555HostFiles!!.singleFile
+        val hostReceipt = host.resolveSibling("host-runtime.json")
+        require(hostReceipt.isFile) { "Pinned host-runtime.json must be beside the supplied JOSM host JAR" }
+        args(receipt.get().asFile.absolutePath, candidate.absolutePath, host.absolutePath, hostReceipt.absolutePath)
+    }
+}
+
 tasks.jar {
     archiveBaseName.set("wayheatmaptracer")
     archiveVersion.set("")
