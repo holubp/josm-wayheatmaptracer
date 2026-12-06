@@ -3,7 +3,6 @@ package org.openstreetmap.josm.plugins.wayheatmaptracer.ui;
 import java.awt.BorderLayout;
 import java.awt.Component;
 import java.awt.FlowLayout;
-import java.awt.event.KeyEvent;
 import java.util.Optional;
 import javax.swing.*;
 import javax.swing.text.JTextComponent;
@@ -55,11 +54,19 @@ public final class HighwayReviewDialog extends ToggleDialog {
     /** Host registers these through JOSM's normal conflict-aware shortcut mechanism. */
     public enum ReviewShortcut { NEXT, PREVIOUS, IGNORE, DONE }
 
-    /** Called by the host's registered shortcut action; never intercepts keyboard events. */
-    public boolean runMapShortcut(ReviewShortcut shortcut, Component focus) {
-        if (disposed || !isDialogShowing() || focus == null || focus instanceof JTextComponent || map == null
-                || !(focus == map || map instanceof java.awt.Container && SwingUtilities.isDescendingFrom(focus, (java.awt.Container) map))) return false;
-        panel.runShortcut(shortcut);
+    /** Called only by host-registered JOSM shortcut actions. */
+    public boolean runShortcut(ReviewShortcut shortcut, Component focus) {
+        return dispatchShortcut(shortcut, focus, this, map, !disposed && isDialogShowing(), panel::runShortcut);
+    }
+
+    static boolean dispatchShortcut(ReviewShortcut shortcut, Component focus, java.awt.Container reviewPanel,
+                                    Component map, boolean active, java.util.function.Consumer<ReviewShortcut> action) {
+        if (!active || focus == null || focus instanceof JTextComponent) return false;
+        boolean panelFocused = focus == reviewPanel || SwingUtilities.isDescendingFrom(focus, reviewPanel);
+        boolean mapFocused = map != null && (focus == map || map instanceof java.awt.Container
+                && SwingUtilities.isDescendingFrom(focus, (java.awt.Container) map));
+        if (!panelFocused && !mapFocused) return false;
+        action.accept(shortcut);
         return true;
     }
 
@@ -122,9 +129,8 @@ public final class HighwayReviewDialog extends ToggleDialog {
             JButton previous = new JButton("Previous"), next = new JButton("Next");
             actions.add(line(previous, next, ignored, done, reopen)); actions.add(line(clearArea, clearAll));
             actions.add(new JLabel("Magenta: missing; cyan: deviation; amber: review area; blue: selected coverage"));
-            actions.add(new JLabel("Alt+Shift+Left/Right: navigate; Alt+Shift+I/D: Ignore/Done"));
+            actions.add(new JLabel("Use the configured JOSM review shortcuts"));
             add(actions, BorderLayout.SOUTH);
-            bindControls(this);
             prepare.addActionListener(e -> operations.prepare()); cancelPreparation.addActionListener(e -> operations.cancelPreparation());
             scan.addActionListener(e -> operations.scan(ScanMode.FULL)); covered.addActionListener(e -> operations.scan(ScanMode.COVERED_ONLY));
             cancelScan.addActionListener(e -> operations.cancelScan());
@@ -141,24 +147,6 @@ public final class HighwayReviewDialog extends ToggleDialog {
             ignored.addActionListener(e -> operations.mark(ReviewStatus.IGNORED)); done.addActionListener(e -> operations.mark(ReviewStatus.DONE));
             reopen.addActionListener(e -> operations.mark(ReviewStatus.TO_REVIEW));
             clearArea.addActionListener(e -> reset(ResetScope.DOWNLOADED_AREA)); clearAll.addActionListener(e -> reset(ResetScope.ALL));
-        }
-        private void bindControls(Component component) {
-            if (component instanceof JComponent target && !(component instanceof JTextComponent)) {
-                bind(target, KeyEvent.VK_RIGHT, ReviewShortcut.NEXT); bind(target, KeyEvent.VK_LEFT, ReviewShortcut.PREVIOUS);
-                bind(target, KeyEvent.VK_I, ReviewShortcut.IGNORE); bind(target, KeyEvent.VK_D, ReviewShortcut.DONE);
-            }
-            if (component instanceof java.awt.Container container) {
-                for (Component child : container.getComponents()) bindControls(child);
-            }
-        }
-        private void bind(JComponent target, int key, ReviewShortcut shortcut) {
-            String name = "review." + shortcut;
-            KeyStroke stroke = KeyStroke.getKeyStroke(key, KeyEvent.ALT_DOWN_MASK | KeyEvent.SHIFT_DOWN_MASK);
-            if (target.getInputMap(WHEN_FOCUSED).get(stroke) != null) return;
-            target.getInputMap(WHEN_FOCUSED).put(stroke, name);
-            target.getActionMap().put(name, new AbstractAction() {
-                @Override public void actionPerformed(java.awt.event.ActionEvent event) { runShortcut(shortcut); }
-            });
         }
         void runShortcut(ReviewShortcut shortcut) {
             switch (shortcut) {

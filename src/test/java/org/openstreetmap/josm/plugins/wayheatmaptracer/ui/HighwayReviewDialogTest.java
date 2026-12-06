@@ -77,15 +77,29 @@ class HighwayReviewDialogTest {
         panel.coverageMode.setSelectedIndex(0); assertNull(operations.mask);
     }
 
-    @Test void shortcutsBindReviewControlsButNotTextEditors() {
+    @Test void panelDoesNotShadowRegisteredShortcuts() {
         var panel = new HighwayReviewDialog.Panel(new Recording(), new org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanOptions(25, 10));
         var stroke = javax.swing.KeyStroke.getKeyStroke(java.awt.event.KeyEvent.VK_I,
                 java.awt.event.KeyEvent.ALT_DOWN_MASK | java.awt.event.KeyEvent.SHIFT_DOWN_MASK);
-        assertNotNull(panel.rows.getInputMap(javax.swing.JComponent.WHEN_FOCUSED).get(stroke));
+        assertNull(panel.rows.getInputMap(javax.swing.JComponent.WHEN_FOCUSED).get(stroke));
         var editor = findText(panel);
         assertNotNull(editor);
         assertNull(editor.getInputMap(javax.swing.JComponent.WHEN_FOCUSED).get(stroke));
         assertNull(panel.getInputMap(javax.swing.JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT).get(stroke));
+    }
+    @Test void shortcutRoutingAcceptsOnlyActiveReviewPanelOrMapFocus() {
+        var panel = new javax.swing.JPanel(); var panelButton = new javax.swing.JButton(); panel.add(panelButton);
+        var map = new javax.swing.JPanel(); var mapChild = new javax.swing.JButton(); map.add(mapChild);
+        var text = new javax.swing.JTextField(); panel.add(text);
+        var foreign = new javax.swing.JButton();
+        java.util.List<HighwayReviewDialog.ReviewShortcut> invoked = new java.util.ArrayList<>();
+        var next = HighwayReviewDialog.ReviewShortcut.NEXT;
+        assertTrue(HighwayReviewDialog.dispatchShortcut(next, panelButton, panel, map, true, invoked::add));
+        assertTrue(HighwayReviewDialog.dispatchShortcut(next, mapChild, panel, map, true, invoked::add));
+        assertFalse(HighwayReviewDialog.dispatchShortcut(next, text, panel, map, true, invoked::add));
+        assertFalse(HighwayReviewDialog.dispatchShortcut(next, foreign, panel, map, true, invoked::add));
+        assertFalse(HighwayReviewDialog.dispatchShortcut(next, panelButton, panel, map, false, invoked::add));
+        assertEquals(List.of(next, next), invoked);
     }
     private static javax.swing.text.JTextComponent findText(java.awt.Container parent) {
         for (var component : parent.getComponents()) {
