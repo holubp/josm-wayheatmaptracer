@@ -5,8 +5,11 @@ import static org.junit.jupiter.api.Assertions.*;
 import java.awt.geom.Area;
 import java.awt.geom.Rectangle2D;
 import java.awt.image.BufferedImage;
+import java.io.ByteArrayOutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.List;
 import java.util.Map;
@@ -15,10 +18,14 @@ import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import javax.imageio.ImageIO;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.HighwayReviewController.Context;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.HighwayReviewController.Failure;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.HighwayReviewController.ResetScope;
@@ -35,8 +42,18 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewTile
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewTilePreparation.PreparationSnapshot;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewTilePreparation.State;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.CancellationToken;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.CredentialSnapshot;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileCache;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileAddress;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileGeneration;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.TileCachePolicy;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.TileDecoderClassifier;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.TileFetchCoordinator;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.TileFetchStatus;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.TilePurpose;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.TileReliabilityPolicy;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.TileRequest;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.TransportResponse;
 
 class HighwayReviewControllerTest {
     private static final ScanSource SOURCE = new ScanSource(new FeatureScope("fixture", "heatmap", "ride"),
@@ -416,6 +433,124 @@ class HighwayReviewControllerTest {
         assertEquals(1, controller.view().rows().size());
     }
 
+    private enum CacheEvent { REPLACE, REMOVE, SAME_DIGEST, UNRELATED, GENERATION_ROUND_TRIP, COORDINATOR_CLOSE, CANCEL, CONTROLLER_CLOSE }
+
+    @ParameterizedTest
+    @EnumSource(CacheEvent.class)
+    void consumedOriginalStaysBoundUntilDetachedRowsArePublished(CacheEvent event) throws Exception {
+        byte[] original = png(9);
+        byte[] changed = png(11);
+        var classifier = new TileDecoderClassifier();
+        var cache = new ManagedTileCache(directory.resolve("tiles"), classifier);
+        var transports = new AtomicInteger();
+        try (var coordinator = new TileFetchCoordinator((request, credentials) -> {
+            transports.incrementAndGet();
+            return new TransportResponse(TileFetchStatus.SUCCESS_NETWORK, 200, "image/png",
+                    event == CacheEvent.SAME_DIGEST ? original : changed, null, Duration.ZERO, "");
+        }, cache, classifier, TileReliabilityPolicy.defaults())) {
+            coordinator.updateActiveGeneration(SOURCE.generation());
+            cache.write(cacheRequest(LEFT, TileCachePolicy.USE_CACHE), original);
+            cache.write(cacheRequest(RIGHT, TileCachePolicy.USE_CACHE), original);
+            open(ALLOWED, new ManagedReviewRasterReader(coordinator), true);
+            controller.requestScan(ScanMode.FULL);
+            runWorker();
+            assertEquals(ScanState.COMPLETE, controller.view().scanState());
+            var previous = controller.view().rows();
+            assertFalse(previous.isEmpty());
+            finding = null; // Distinguish a new empty result from the prior published finding.
+            controller.requestScan(ScanMode.FULL);
+            workers.removeFirst().run();
+            pump();
+            assertEquals(ScanState.SCANNING, controller.view().scanState());
+            while (!presentation.isEmpty()) presentation.removeFirst().run();
+            assertEquals(previous, controller.view().rows());
+
+            switch (event) {
+                case REPLACE, SAME_DIGEST, UNRELATED -> {
+                    ManagedTileAddress address = event == CacheEvent.UNRELATED
+                            ? new ManagedTileAddress("ride", "hot", 16, LEFT.x() - 1, LEFT.y()) : LEFT;
+                    assertTrue(coordinator.fetch(cacheRequest(address, TileCachePolicy.BYPASS_READ_ALLOW_WRITE),
+                            CredentialSnapshot.fromConfig(null)).toCompletableFuture()
+                            .get(5, TimeUnit.SECONDS).usable());
+                    assertEquals(1, transports.get());
+                }
+                case REMOVE -> {
+                    Path path = cache.path(SOURCE.generation(), LEFT);
+                    Files.write(path, new byte[] {1, 2, 3});
+                    assertTrue(cache.read(cacheRequest(LEFT, TileCachePolicy.USE_CACHE)).isEmpty());
+                    assertFalse(Files.exists(path));
+                }
+                case GENERATION_ROUND_TRIP -> {
+                    coordinator.updateActiveGeneration(new ManagedTileGeneration(SOURCE.generation().value() + 1));
+                    coordinator.updateActiveGeneration(SOURCE.generation());
+                }
+                case COORDINATOR_CLOSE -> coordinator.close();
+                case CANCEL -> controller.cancelScan();
+                case CONTROLLER_CLOSE -> controller.close();
+            }
+
+            settlePresentation();
+            switch (event) {
+                case REPLACE, REMOVE, GENERATION_ROUND_TRIP, COORDINATOR_CLOSE -> {
+                    assertEquals(ScanState.FAILED, controller.view().scanState());
+                    assertEquals(Failure.CHANGED_IMAGERY, controller.view().failure());
+                    assertTrue(controller.view().stale());
+                    assertEquals(previous, controller.view().rows());
+                }
+                case SAME_DIGEST, UNRELATED -> {
+                    assertEquals(ScanState.COMPLETE, controller.view().scanState());
+                    assertTrue(controller.view().rows().isEmpty());
+                }
+                case CANCEL -> {
+                    assertEquals(ScanState.CANCELLED, controller.view().scanState());
+                    assertEquals(previous, controller.view().rows());
+                }
+                case CONTROLLER_CLOSE -> assertEquals(previous, controller.view().rows());
+            }
+            assertEquals(2, detections);
+            assertEquals(switch (event) { case REPLACE, SAME_DIGEST, UNRELATED -> 1; default -> 0; },
+                    transports.get());
+        }
+    }
+
+    @Test void coveredOnlyDoesNotBindAnExcludedReadableOriginal() throws Exception {
+        byte[] original = png(9);
+        var classifier = new TileDecoderClassifier();
+        var cache = new ManagedTileCache(directory.resolve("tiles"), classifier);
+        try (var coordinator = new TileFetchCoordinator((request, credentials) -> {
+            throw new AssertionError("Covered-only review must stay local");
+        }, cache, classifier, TileReliabilityPolicy.defaults())) {
+            coordinator.updateActiveGeneration(SOURCE.generation());
+            cache.write(cacheRequest(LEFT, TileCachePolicy.USE_CACHE), original);
+            cache.write(cacheRequest(RIGHT, TileCachePolicy.USE_CACHE), original);
+            var reader = new ManagedReviewRasterReader(coordinator);
+            var left = reader.identify(SOURCE, LEFT, new CancellationToken()).orElseThrow();
+            open(ALLOWED, reader, true);
+            prepare(State.INCOMPLETE, Map.of(LEFT, left));
+            controller.requestScan(ScanMode.COVERED_ONLY);
+            workers.removeFirst().run();
+            pump();
+            while (!presentation.isEmpty()) presentation.removeFirst().run();
+            cache.write(cacheRequest(RIGHT, TileCachePolicy.USE_CACHE), png(11));
+            settlePresentation();
+            assertEquals(ScanState.PARTIAL, controller.view().scanState());
+            assertMask(RIGHT_AREA, controller.view().scanUncovered());
+        }
+    }
+
+    private static TileRequest cacheRequest(ManagedTileAddress address, TileCachePolicy policy) {
+        return new TileRequest(address, SOURCE.generation(), TilePurpose.MANAGED_DISPLAY,
+                policy, Instant.now().plusSeconds(20), new CancellationToken());
+    }
+
+    private static byte[] png(int x) throws Exception {
+        var image = new BufferedImage(512, 512, BufferedImage.TYPE_INT_ARGB);
+        for (int y = 0; y < image.getHeight(); y++) image.setRGB(x, y, 0xffff7800);
+        var out = new ByteArrayOutputStream();
+        assertTrue(ImageIO.write(image, "png", out));
+        return out.toByteArray();
+    }
+
     @Test void staleDetachedRowsCannotPublishAfterTheStatusRevisionChanges() throws Exception {
         open(ALLOWED);
         store.mark(SOURCE.scope(), finding.footprint(), ReviewStatus.IGNORED).join();
@@ -517,8 +652,6 @@ class HighwayReviewControllerTest {
     }
 
     private void open(ReviewSourceCapabilities capabilities) throws Exception {
-        boolean existing = store != null;
-        if (!existing) store = new ReviewAreaStore(directory.resolve("review"));
         identities.putAll(BOTH);
         PreparedRasterReader reader = new PreparedRasterReader() {
             @Override public Optional<TileIdentity> identify(ScanSource source, ManagedTileAddress address,
@@ -529,6 +662,12 @@ class HighwayReviewControllerTest {
                 throw new AssertionError("The fake detector owns no raster");
             }
         };
+        open(capabilities, reader, false);
+    }
+
+    private void open(ReviewSourceCapabilities capabilities, PreparedRasterReader reader, boolean readOriginals) throws Exception {
+        boolean existing = store != null;
+        if (!existing) store = new ReviewAreaStore(directory.resolve("review"));
         resolvedCapabilities = capabilities;
         controller = new HighwayReviewController(preparation, source -> resolvedCapabilities, reader,
                 (context, selectedReader, token) -> {
@@ -548,6 +687,9 @@ class HighwayReviewControllerTest {
                             context.requiredAddresses(), manifest, "detached-revision");
                 }, (input, selectedReader, token) -> {
                     detections++;
+                    if (readOriginals) for (var identity : input.tileManifest().values()) {
+                        assertTrue(selectedReader.read(identity, token).isPresent());
+                    }
                     if (fixedResult != null) return fixedResult;
                     var coverage = new java.util.EnumMap<ReviewScanResult.Coverage, Footprint>(ReviewScanResult.Coverage.class);
                     coverage.put(ReviewScanResult.Coverage.ASSESSED, exclusion == null ? input.assessable() : empty());

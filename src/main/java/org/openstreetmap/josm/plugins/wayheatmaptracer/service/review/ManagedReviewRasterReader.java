@@ -23,12 +23,41 @@ public final class ManagedReviewRasterReader implements PreparedRasterReader {
     }
 
     @Override
+    public ScanLease openScan(ReviewScanInput.ScanSource source) {
+        var lease = coordinator.openPreparedScan(source.generation());
+        return new ScanLease() {
+            @Override public Optional<ReviewScanInput.TileIdentity> identify(ReviewScanInput.ScanSource captured,
+                    ManagedTileAddress address, CancellationToken token) {
+                if (!source.equals(captured) || !matches(source, address)) return Optional.empty();
+                return identity(lease.flatMap(scan -> scan.readAndBind(address, token)), source, address);
+            }
+
+            @Override public Optional<BufferedImage> read(ReviewScanInput.TileIdentity identity, CancellationToken token) {
+                if (lease.isEmpty() || !source.equals(identity.source())) return Optional.empty();
+                return ManagedReviewRasterReader.this.read(identity, token);
+            }
+
+            @Override public boolean publishIfCurrent(Runnable commit) {
+                return lease.isPresent() && lease.get().publishIfCurrent(commit);
+            }
+
+            @Override public void close() {
+                lease.ifPresent(TileFetchCoordinator.PreparedScan::close);
+            }
+        };
+    }
+
+    @Override
     public Optional<ReviewScanInput.TileIdentity> identify(ReviewScanInput.ScanSource source,
             ManagedTileAddress address, CancellationToken token) {
         Objects.requireNonNull(source); Objects.requireNonNull(address); Objects.requireNonNull(token);
         if (!matches(source, address)) return Optional.empty();
-        return coordinator.readPrepared(source.generation(), address, token)
-            .filter(tile -> valid(tile, source, address))
+        return identity(coordinator.readPrepared(source.generation(), address, token), source, address);
+    }
+
+    private static Optional<ReviewScanInput.TileIdentity> identity(Optional<PreparedTile> prepared,
+            ReviewScanInput.ScanSource source, ManagedTileAddress address) {
+        return prepared.filter(tile -> valid(tile, source, address))
             .map(tile -> new ReviewScanInput.TileIdentity(source, address, tile.contentSha256()));
     }
 

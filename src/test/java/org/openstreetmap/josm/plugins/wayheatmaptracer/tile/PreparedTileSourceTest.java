@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
 
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
@@ -123,6 +124,48 @@ class PreparedTileSourceTest {
             assertEquals(0, coordinator.stats().singleFlightJoins());
             assertEquals(1, transports.get());
         }
+    }
+
+    @Test
+    void replacementBetweenLocalReadAndDigestBindingInvalidatesTheScan() throws Exception {
+        var cache = new ManagedTileCache(root, classifier);
+        var address = address(1);
+        var request = request(address, TilePurpose.MANAGED_DISPLAY, TileCachePolicy.USE_CACHE);
+        byte[] original = linePng(9, false);
+        cache.write(request, original);
+        try (var lease = cache.leaseContents(GENERATION)) {
+            var observation = lease.observe(address);
+            var loaded = cache.readPrepared(GENERATION, address);
+            cache.write(request, linePng(11, false));
+            cache.write(request, original); // A restoration cannot erase the intervening different version.
+            assertArrayEquals(original, observation.bind(loaded).orElseThrow().pngBytes());
+            assertFalse(lease.publishIfCurrent(() -> fail("Published after the observed version changed")));
+        }
+    }
+
+    @Test
+    void bindingIgnoresIdenticalRefreshAndReleasesMissingAndClosedObservations() throws Exception {
+        var cache = new ManagedTileCache(root, classifier);
+        var boundAddress = address(1);
+        var missingAddress = address(2);
+        var boundRequest = request(boundAddress, TilePurpose.MANAGED_DISPLAY, TileCachePolicy.USE_CACHE);
+        var missingRequest = request(missingAddress, TilePurpose.MANAGED_DISPLAY, TileCachePolicy.USE_CACHE);
+        byte[] original = linePng(9, false);
+        cache.write(boundRequest, original);
+        var publications = new AtomicInteger();
+        var lease = cache.leaseContents(GENERATION);
+        try (lease) {
+            var found = lease.observe(boundAddress);
+            var loaded = cache.readPrepared(GENERATION, boundAddress);
+            cache.write(boundRequest, original);
+            assertTrue(found.bind(loaded).isPresent());
+            var missing = lease.observe(missingAddress);
+            assertTrue(missing.bind(cache.readPrepared(GENERATION, missingAddress)).isEmpty());
+            cache.write(missingRequest, original);
+            assertTrue(lease.publishIfCurrent(publications::incrementAndGet));
+        }
+        assertFalse(lease.publishIfCurrent(publications::incrementAndGet));
+        assertEquals(1, publications.get());
     }
 
     @Test

@@ -318,7 +318,8 @@ public final class HighwayReviewController implements AutoCloseable {
         }
         stopScan(ScanState.IDLE, Failure.NONE);
         long run = ready == null ? 0 : ready.runId();
-        current = new Attempt(context, mode, run, new CancellationToken());
+        current = new Attempt(context, mode, run, new CancellationToken(),
+                reader.openScan(context.source().orElseThrow()));
         if (mode == ScanMode.FULL && ready != null && ready.state().active()) {
             scanState = ScanState.WAITING_FOR_IMAGERY;
             emit();
@@ -391,9 +392,14 @@ public final class HighwayReviewController implements AutoCloseable {
         emit();
         try {
             worker.execute(() -> {
-                if (attempt.token().isCancelled()) return;
-                Outcome outcome = runScan(attempt, expected);
-                post(() -> finishScan(attempt, outcome));
+                boolean queued = false;
+                try {
+                    if (attempt.token().isCancelled()) return;
+                    Outcome outcome = runScan(attempt, expected);
+                    queued = post(() -> finishScan(attempt, outcome));
+                } finally {
+                    if (!queued) attempt.lease().close();
+                }
             });
         } catch (RejectedExecutionException exception) {
             finishScan(attempt, Outcome.failed(Failure.WORKER_UNAVAILABLE));
@@ -403,7 +409,8 @@ public final class HighwayReviewController implements AutoCloseable {
     private Outcome runScan(Attempt attempt, Map<ManagedTileAddress, TileIdentity> expected) {
         Context frozen = attempt.context();
         ScanSource source = frozen.source().orElseThrow();
-        PreparedRasterReader inputReader = expected == null ? reader : restrictAddresses(expected.keySet());
+        PreparedRasterReader inputReader = attempt.lease();
+        if (expected != null) inputReader = restrictAddresses(inputReader, expected.keySet());
         ReviewScanInput input;
         try {
             input = snapshotter.capture(frozen, inputReader, attempt.token());
@@ -440,7 +447,7 @@ public final class HighwayReviewController implements AutoCloseable {
         }
     }
 
-    private PreparedRasterReader restrictAddresses(Set<ManagedTileAddress> addresses) {
+    private static PreparedRasterReader restrictAddresses(PreparedRasterReader reader, Set<ManagedTileAddress> addresses) {
         return new PreparedRasterReader() {
             @Override public Optional<TileIdentity> identify(ScanSource source, ManagedTileAddress address,
                     CancellationToken token) {
@@ -453,18 +460,19 @@ public final class HighwayReviewController implements AutoCloseable {
     }
 
     private void finishScan(Attempt attempt, Outcome outcome) {
-        if (closed || current != attempt || attempt.token().isCancelled()) return;
+        if (closed || current != attempt || attempt.token().isCancelled()) {
+            attempt.lease().close();
+            return;
+        }
+        if (outcome.state() == ScanState.PREPARATION_INCOMPLETE && !attempt.lease().publishIfCurrent(() -> { }))
+            outcome = Outcome.failed(Failure.CHANGED_IMAGERY);
         if (outcome.result() == null) {
+            attempt.lease().close();
             current = null;
             scanState = outcome.state();
             failure = outcome.failure();
         }
-        if (failure == Failure.CHANGED_IMAGERY) {
-            if (published != null) stale = true;
-            if (preparationView != null) minimumPreparationRun = preparationView.runId() + 1;
-            preparationView = null;
-            localPreparation = null;
-        }
+        if (failure == Failure.CHANGED_IMAGERY) forgetChangedImagery();
         if (outcome.input() != null && (preparationView == null || outcome.state() == ScanState.PREPARATION_INCOMPLETE)) {
             var input = outcome.input();
             var missing = new java.util.HashSet<>(input.eligibleAddresses());
@@ -480,8 +488,18 @@ public final class HighwayReviewController implements AutoCloseable {
         emit();
     }
 
+    private void forgetChangedImagery() {
+        if (published != null) stale = true;
+        if (preparationView != null) minimumPreparationRun = preparationView.runId() + 1;
+        preparationView = null;
+        localPreparation = null;
+    }
+
     private void stopScan(ScanState next, Failure reason) {
-        if (current != null) current.token().cancel();
+        if (current != null) {
+            current.lease().close();
+            current.token().cancel();
+        }
         current = null;
         pendingPublication = null;
         scanState = next;
@@ -696,12 +714,15 @@ public final class HighwayReviewController implements AutoCloseable {
         AreaKey previousKey = selection;
         try {
             presentationWorker.execute(() -> {
+                boolean queued = false;
                 try {
                     Rows composed = composeRows(input);
                     AreaKey suggested = previous.map(prior -> survivingSelection(prior, composed)).orElse(null);
-                    post(() -> finishRows(input, composed, previousKey, suggested, Failure.NONE));
+                    queued = post(() -> finishRows(input, composed, previousKey, suggested, Failure.NONE));
                 } catch (RuntimeException exception) {
-                    post(() -> finishRows(input, null, previousKey, null, Failure.DETECTION_FAILED));
+                    queued = post(() -> finishRows(input, null, previousKey, null, Failure.DETECTION_FAILED));
+                } finally {
+                    if (!queued && input.evidence() != null) input.evidence().attempt().lease().close();
                 }
             });
         } catch (RejectedExecutionException exception) {
@@ -728,17 +749,32 @@ public final class HighwayReviewController implements AutoCloseable {
     }
 
     private void installRows(RowsInput input, Rows composed, AreaKey previous, AreaKey suggested) {
+        var pending = pendingPublication;
+        if (pending == null || pending.evidence() != input.evidence()) {
+            setRows(input, composed, previous, suggested);
+            return;
+        }
+        var lease = pending.evidence().attempt().lease();
+        boolean installed = lease.publishIfCurrent(() -> {
+            setRows(input, composed, previous, suggested);
+            published = pending.evidence();
+            scanState = pending.state();
+            current = null;
+            pendingPublication = null;
+            stale = false;
+        });
+        if (installed) lease.close();
+        else {
+            stopScan(ScanState.FAILED, Failure.CHANGED_IMAGERY);
+            forgetChangedImagery();
+        }
+    }
+
+    private void setRows(RowsInput input, Rows composed, AreaKey previous, AreaKey suggested) {
         rows = composed;
         renderedRows = input;
         failedRows = null;
         if (Objects.equals(selection, previous)) selection = suggested;
-        if (pendingPublication != null && pendingPublication.evidence() == input.evidence()) {
-            published = pendingPublication.evidence();
-            scanState = pendingPublication.state();
-            current = null;
-            pendingPublication = null;
-            stale = false;
-        }
     }
 
     private static Rows composeRows(RowsInput input) {
@@ -979,7 +1015,8 @@ public final class HighwayReviewController implements AutoCloseable {
         }
     }
 
-    private record Attempt(Context context, ScanMode mode, long preparationRun, CancellationToken token) { }
+    private record Attempt(Context context, ScanMode mode, long preparationRun, CancellationToken token,
+                           PreparedRasterReader.ScanLease lease) { }
     private record Published(Attempt attempt, ReviewScanResult result) {
         Context context() { return attempt.context(); }
     }

@@ -9,4 +9,40 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileAddress;
 public interface PreparedRasterReader {
     Optional<ReviewScanInput.TileIdentity> identify(ReviewScanInput.ScanSource source, ManagedTileAddress address, CancellationToken token);
     Optional<BufferedImage> read(ReviewScanInput.TileIdentity identity, CancellationToken token);
+
+    /**
+     * Opens the reader held from scan capture until owner-thread publication or abandonment.
+     * The default serves readers backed by immutable imagery.
+     */
+    default ScanLease openScan(ReviewScanInput.ScanSource source) {
+        return new ScanLease() {
+            @Override public Optional<ReviewScanInput.TileIdentity> identify(ReviewScanInput.ScanSource scanSource,
+                    ManagedTileAddress address, CancellationToken token) {
+                return PreparedRasterReader.this.identify(scanSource, address, token);
+            }
+
+            @Override public Optional<BufferedImage> read(ReviewScanInput.TileIdentity identity, CancellationToken token) {
+                return PreparedRasterReader.this.read(identity, token);
+            }
+
+            @Override public boolean publishIfCurrent(Runnable commit) {
+                commit.run();
+                return true;
+            }
+
+            @Override public void close() { }
+        };
+    }
+
+    /** An attempt-owned reader which releases its observations when closed by either thread. */
+    interface ScanLease extends PreparedRasterReader, AutoCloseable {
+        /**
+         * Commits detached state if the captured originals are current.
+         * The action must be free of I/O and UI callbacks.
+         */
+        boolean publishIfCurrent(Runnable commit);
+
+        /** Releases this lease. Safe to call more than once. */
+        @Override void close();
+    }
 }

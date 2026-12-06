@@ -40,6 +40,7 @@ public final class TileFetchCoordinator implements AutoCloseable {
     // Final rename is deliberately serialized with last detach, generation change and close.
     private final Object publicationFence = new Object();
     private final Runnable beforePublication;
+    private final Set<PreparedScan> preparedScans = new HashSet<>(); // Guarded by publicationFence.
     private final ConcurrentHashMap<CacheKey, NegativeState> negatives = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, TileFetchStatus> authBlocked = new ConcurrentHashMap<>();
     // One coordinator owns one fixed transport origin. Provider limits span its credentials, layers,
@@ -178,6 +179,64 @@ public final class TileFetchCoordinator implements AutoCloseable {
         return !cancellation.isCancelled() && isCurrent(stamp) ? prepared : Optional.empty();
     }
 
+    /**
+     * Opens a local-only scan lease for one continuous generation lifetime. Closing the coordinator
+     * or changing its generation releases the held address observations.
+     *
+     * @param generation captured managed source
+     * @return an attempt-owned lease for the active source, or empty after a source change or close
+     */
+    public Optional<PreparedScan> openPreparedScan(ManagedTileGeneration generation) {
+        synchronized (publicationFence) {
+            if (!isActiveGeneration(generation)) return Optional.empty();
+            var stamp = new GenerationStamp(this, activeGeneration, generationRevision);
+            var scan = new PreparedScan(stamp, generation, diskCache.leaseContents(generation));
+            preparedScans.add(scan);
+            return Optional.of(scan);
+        }
+    }
+
+    /** A local scan's version observations. Callers close it when the attempt ends. */
+    public final class PreparedScan implements AutoCloseable {
+        private final GenerationStamp stamp;
+        private final ManagedTileGeneration generation;
+        private final ManagedTileCache.ContentLease lease;
+
+        private PreparedScan(GenerationStamp stamp, ManagedTileGeneration generation, ManagedTileCache.ContentLease lease) {
+            this.stamp = stamp;
+            this.generation = generation;
+            this.lease = lease;
+        }
+
+        /** Reads and binds one valid original. A missing entry holds no watch. Call from a worker thread. */
+        public Optional<PreparedTile> readAndBind(ManagedTileAddress address, CancellationToken cancellation) {
+            if (cancellation.isCancelled() || !isCurrent(stamp)) return Optional.empty();
+            var observation = lease.observe(address);
+            if (observation == null) return Optional.empty();
+            var loaded = diskCache.readPrepared(generation, address);
+            return !cancellation.isCancelled() && isCurrent(stamp) ? observation.bind(loaded) : Optional.empty();
+        }
+
+        /** Installs detached results under the source and cache guards. The action may only update local state. */
+        public boolean publishIfCurrent(Runnable publish) {
+            synchronized (publicationFence) {
+                return isCurrent(stamp) && lease.publishIfCurrent(publish);
+            }
+        }
+
+        @Override public void close() {
+            synchronized (publicationFence) {
+                if (preparedScans.remove(this)) lease.close();
+            }
+        }
+    }
+
+    /** Called with the generation fence held, before dropping the old continuous source lifetime. */
+    private void releasePreparedScans() {
+        for (var scan : preparedScans) scan.lease.close();
+        preparedScans.clear();
+    }
+
     private void start(Flight flight, CredentialSnapshot credentials) {
         TileFetchResult refused;
         synchronized (publicationFence) {
@@ -268,6 +327,7 @@ public final class TileFetchCoordinator implements AutoCloseable {
             if (closed.get() || activeGeneration == next) return;
             activeGeneration = next;
             generationRevision = Math.incrementExact(generationRevision);
+            releasePreparedScans();
             negatives.keySet().removeIf(key -> key.generation().value() != next);
             authBlocked.keySet().removeIf(value -> value != next);
         }
@@ -494,6 +554,7 @@ public final class TileFetchCoordinator implements AutoCloseable {
         synchronized (publicationFence) {
             if (!closed.compareAndSet(false, true)) return;
             generationRevision = Math.incrementExact(generationRevision);
+            releasePreparedScans();
             abandoned = java.util.List.copyOf(flights.values());
             abandoned.forEach(flight -> flight.accepting = false);
         }
@@ -657,7 +718,7 @@ public final class TileFetchCoordinator implements AutoCloseable {
                     elapsed, attempts, null, decoded.quality(), decoded.safeReasonCode(), decoded.safeMessage());
                 if (result.usable()) {
                     try (ManagedTileCache.PreparedWrite prepared = request.cachePolicy().writes()
-                            ? diskCache.prepareWrite(request, body) : null) {
+                            ? diskCache.prepareWrite(request, body, decoded.quality().sha256()) : null) {
                         beforePublication.run();
                         synchronized (publicationFence) {
                             TileFetchResult invalid = unavailable(flight);
