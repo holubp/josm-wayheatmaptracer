@@ -1,6 +1,6 @@
 # G011 — Missing-highway review in JOSM
 
-- **Implementation status:** NOT IMPLEMENTED
+- **Implementation status:** PARTIALLY IMPLEMENTED
 - **Execution state:** ACTIVE
 - **Created / updated:** 2026-12-06
 - **Selected for execution:** Yes
@@ -42,14 +42,14 @@ reset. The workflow preserves normal tracing, OSM data and JOSM history.
 
 ## Resume
 
-1. On instruction to implement, read the design, plan and ledger. Recheck
-   Git, the active runtime goal, the base revision, worktree ownership and
-   local evidence. Carry the design and plan into the isolated integration
-   tree if absent.
-2. Start Task 1, shared tile supply, and Task 2, detached OSM coverage,
-   in separate worktrees. Give Task 2 a fake local reader. Integrate both
-   before wiring them live. Use the dependency schedule in the plan for
-   subsequent tasks.
+1. Read the design, plan and latest ledger from `codex/g011-integration`
+   in `build/worktrees/g011-integration`. Recheck the branch tip, worktree
+   ownership, current worker state and test evidence. If the runtime goal
+   needs to be restored, use “Implement G011 — Missing-highway review in JOSM
+   using $superpowers:subagent-driven-development.”
+2. Continue from the ledger's next action. Recover outstanding reviews and
+   worker commits from the recorded branches before launching replacement
+   work. Follow the plan's dependency schedule for subsequent tasks.
 3. Update the ledger after each coherent merge and verification batch,
    and before pausing or switching goals. Update this record and the index
    when the implementation or execution status changes.
