@@ -616,8 +616,11 @@ public final class MissingHighwayGuiSmokeMain {
     }
 
     private static boolean hasLabel(Container parent, String fragment) {
+        String expected = normalize(fragment);
         return descendants(parent, JLabel.class).stream()
-                .anyMatch(label -> normalize(label.getText()).contains(normalize(fragment)));
+                .map(JLabel::getText)
+                .filter(text -> text != null)
+                .anyMatch(text -> normalize(text).contains(expected));
     }
 
     private static String normalize(String text) {
