@@ -6,6 +6,7 @@ import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.Objects;
 import java.util.Optional;
 
 /** Generation-scoped positive disk cache with validated reads and atomic writes. */
@@ -13,6 +14,8 @@ public final class ManagedTileCache {
     private final Path root;
     private final TileDecoderClassifier classifier;
     private final int maximumBodyBytes;
+    private final Runnable beforeInvalidRemoval;
+    private long writeRevision;
 
     /**
      * Creates a cache rooted at the plugin managed-source tile directory.
@@ -32,9 +35,14 @@ public final class ManagedTileCache {
      * @param maximumBodyBytes maximum encoded cache entry size
      */
     public ManagedTileCache(Path root, TileDecoderClassifier classifier, int maximumBodyBytes) {
+        this(root, classifier, maximumBodyBytes, () -> { });
+    }
+
+    ManagedTileCache(Path root, TileDecoderClassifier classifier, int maximumBodyBytes, Runnable beforeInvalidRemoval) {
         this.root = root;
         this.classifier = classifier;
         this.maximumBodyBytes = maximumBodyBytes;
+        this.beforeInvalidRemoval = Objects.requireNonNull(beforeInvalidRemoval);
     }
 
     /**
@@ -57,6 +65,7 @@ public final class ManagedTileCache {
 
     private Optional<CachedPng> readValidated(ManagedTileGeneration generation, ManagedTileAddress address,
         boolean removeInvalid) {
+        long observedRevision = removeInvalid ? captureWriteRevision() : 0L;
         Path file = path(generation, address);
         if (!Files.isRegularFile(file)) {
             return Optional.empty();
@@ -78,13 +87,24 @@ public final class ManagedTileCache {
             // Unreadable entries are unavailable.
         }
         if (removeInvalid) {
-            try {
-                Files.deleteIfExists(file);
-            } catch (IOException ignored) {
-                // A later request can retry validation; never expose path details.
-            }
+            beforeInvalidRemoval.run();
+            removeInvalid(file, observedRevision);
         }
         return Optional.empty();
+    }
+
+    private synchronized long captureWriteRevision() {
+        return writeRevision;
+    }
+
+    private synchronized void removeInvalid(Path file, long observedRevision) {
+        // A force-refresh may have replaced the old invalid bytes during validation.
+        if (observedRevision != writeRevision) return;
+        try {
+            Files.deleteIfExists(file);
+        } catch (IOException ignored) {
+            // Later requests can retry validation.
+        }
     }
 
     private record CachedPng(byte[] bytes, DecodedTile decoded) { }
@@ -117,16 +137,19 @@ public final class ManagedTileCache {
     }
 
     /** Temp cleanup is outside the coordinator fence, including refusal and move failure. */
-    static final class PreparedWrite implements AutoCloseable {
+    final class PreparedWrite implements AutoCloseable {
         private final Path temporary, target;
         PreparedWrite(Path temporary, Path target) { this.temporary = temporary; this.target = target; }
         void commit() {
-            try {
-                try { Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING); }
-                catch (AtomicMoveNotSupportedException unsupported) {
-                    Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING);
-                }
-            } catch (IOException ignored) { /* Cache failure does not invalidate an owned network tile. */ }
+            synchronized (ManagedTileCache.this) {
+                try {
+                    try { Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING); }
+                    catch (AtomicMoveNotSupportedException unsupported) {
+                        Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING);
+                    }
+                    writeRevision++;
+                } catch (IOException ignored) { /* Cache failure does not invalidate an owned network tile. */ }
+            }
         }
         @Override public void close() {
             try { Files.deleteIfExists(temporary); } catch (IOException ignored) { }

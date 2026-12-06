@@ -91,12 +91,15 @@ public final class TileDecoderClassifier {
         double opaqueRatio = nonTransparent / (double) samples;
         double heatCoverage = heatPixels / (double) samples;
         boolean possiblePlaceholder = opaqueRatio > 0.92 && heatCoverage < 0.003 && sampledColors.size() <= 24;
+        boolean placeholder = false;
         if (heatPixels == 0 || possiblePlaceholder) {
-            // The sampled grid can miss a ridge completely. Check all pixels before assigning absence.
-            heatPixels = countHeatPixels(image, address.color());
+            // The sampled grid can miss a ridge between columns. An isolated hot pixel is insufficient
+            // to disprove a low-colour opaque placeholder, so look for adjoining pixels as well.
+            NativeHeat heat = inspectNativeHeat(image, address.color());
+            heatPixels = heat.count();
             heatCoverage = heatPixels / (double) (image.getWidth() * image.getHeight());
+            placeholder = possiblePlaceholder && !heat.adjoining();
         }
-        boolean placeholder = possiblePlaceholder && heatPixels == 0;
         String label = placeholder ? "placeholder-suspected" : heatPixels == 0 ? "empty-valid" : "valid";
         TileQuality quality = new TileQuality(label, image.getWidth(), image.getHeight(), opaqueRatio,
             heatCoverage, sampledColors.size(), sha256(body));
@@ -107,16 +110,29 @@ public final class TileDecoderClassifier {
         return new DecodedTile(TileFetchStatus.SUCCESS_NETWORK, image, quality, "", "");
     }
 
-    private static int countHeatPixels(BufferedImage image, String color) {
+    private record NativeHeat(int count, boolean adjoining) { }
+
+    private static NativeHeat inspectNativeHeat(BufferedImage image, String color) {
         int count = 0;
+        boolean adjoining = false;
         int[] row = new int[image.getWidth()];
+        boolean[] previousHeat = new boolean[row.length + 2];
+        boolean[] currentHeat = new boolean[row.length + 2];
         for (int y = 0; y < image.getHeight(); y++) {
             image.getRGB(0, y, row.length, 1, row, 0, row.length);
-            for (int argb : row) {
-                if (hasVisibleHeat(argb, color)) count++;
+            for (int x = 0; x < row.length; x++) {
+                boolean heat = hasVisibleHeat(row[x], color);
+                currentHeat[x + 1] = heat;
+                if (heat) {
+                    count++;
+                    adjoining |= currentHeat[x] || previousHeat[x] || previousHeat[x + 1] || previousHeat[x + 2];
+                }
             }
+            boolean[] swap = previousHeat;
+            previousHeat = currentHeat;
+            currentHeat = swap;
         }
-        return count;
+        return new NativeHeat(count, adjoining);
     }
 
     private static boolean hasVisibleHeat(int argb, String color) {

@@ -183,6 +183,79 @@ class PreparedTileSourceTest {
     }
 
     @Test
+    void displayFloodLeavesAdmissionForAlignmentAndSelectedHealth() throws Exception {
+        byte[] original = linePng(9, false);
+        var defaults = TileReliabilityPolicy.defaults();
+        var singleWorker = new TileReliabilityPolicy(1, 3, defaults.connectTimeoutMillis(),
+            defaults.readTimeoutMillis(), defaults.maximumBodyBytes(), defaults.memoryCacheBytes(),
+            defaults.negativeCacheEntries(), defaults.noTileTtl(), defaults.contentFailureTtl(),
+            defaults.transientFailureTtl(), defaults.rateLimitFallback(), defaults.rateLimitMaximum());
+        var started = new LinkedBlockingQueue<Integer>();
+        var release = new CountDownLatch(1);
+        try (var coordinator = new TileFetchCoordinator((request, credentials) -> {
+            int x = request.address().x();
+            started.add(x);
+            if (x == 0) await(release);
+            return success(original);
+        }, new ManagedTileCache(root, classifier), classifier, singleWorker)) {
+            coordinator.updateActiveGeneration(GENERATION);
+            coordinator.fetch(request(address(0), TilePurpose.MANAGED_DISPLAY, TileCachePolicy.USE_CACHE), CREDENTIALS);
+            try {
+                assertEquals(0, started.poll(5, TimeUnit.SECONDS));
+                for (int x = 1; x <= 8; x++) {
+                    coordinator.fetch(request(address(x), TilePurpose.MANAGED_DISPLAY, TileCachePolicy.USE_CACHE),
+                        CREDENTIALS);
+                }
+                var alignment = coordinator.fetch(
+                    request(address(9), TilePurpose.ALIGNMENT_REQUIRED, TileCachePolicy.USE_CACHE), CREDENTIALS)
+                    .toCompletableFuture();
+                var health = coordinator.fetch(
+                    request(address(10), TilePurpose.ACCESS_PROBE, TileCachePolicy.BYPASS_READ_ALLOW_WRITE), CREDENTIALS)
+                    .toCompletableFuture();
+                release.countDown();
+                assertEquals(10, started.poll(5, TimeUnit.SECONDS));
+                assertEquals(9, started.poll(5, TimeUnit.SECONDS));
+                assertTrue(alignment.get(5, TimeUnit.SECONDS).usable());
+                assertTrue(health.get(5, TimeUnit.SECONDS).usable());
+            } finally {
+                release.countDown();
+            }
+        }
+    }
+
+    @Test
+    void invalidOldDiskReadCannotDeleteAForcedReplacement() throws Exception {
+        var validationFinished = new CountDownLatch(1);
+        var releaseRemoval = new CountDownLatch(1);
+        Runnable beforeRemoval = () -> {
+            validationFinished.countDown();
+            await(releaseRemoval);
+        };
+        var cache = new ManagedTileCache(root, classifier, TileReliabilityPolicy.defaults().maximumBodyBytes(),
+            beforeRemoval);
+        ManagedTileAddress address = address(1);
+        Path target = cache.path(GENERATION, address);
+        Files.createDirectories(target.getParent());
+        Files.write(target, new byte[] {1, 2, 3});
+        byte[] original = linePng(9, false);
+        var oldRead = java.util.concurrent.CompletableFuture.supplyAsync(() ->
+            cache.read(request(address, TilePurpose.MANAGED_DISPLAY, TileCachePolicy.USE_CACHE)));
+        try (var coordinator = new TileFetchCoordinator((request, credentials) -> success(original), cache,
+            classifier, TileReliabilityPolicy.defaults())) {
+            coordinator.updateActiveGeneration(GENERATION);
+            assertTrue(validationFinished.await(5, TimeUnit.SECONDS));
+            var fresh = coordinator.fetch(request(address, TilePurpose.ACCESS_PROBE, TileCachePolicy.BYPASS_READ_ALLOW_WRITE),
+                CREDENTIALS).toCompletableFuture().get(5, TimeUnit.SECONDS);
+            assertTrue(fresh.usable());
+            releaseRemoval.countDown();
+            assertTrue(oldRead.get(5, TimeUnit.SECONDS).isEmpty());
+            assertArrayEquals(original, readPrepared(coordinator, address, new CancellationToken()).orElseThrow().pngBytes());
+        } finally {
+            releaseRemoval.countDown();
+        }
+    }
+
+    @Test
     void narrowRidgeBlankAndDisplayPlaceholderRemainDistinct() throws Exception {
         DecodedTile narrow = classifier.decodeAndClassify(address(1), "image/png", linePng(9, true));
         assertTrue(narrow.usable());
@@ -194,6 +267,12 @@ class PreparedTileSourceTest {
         DecodedTile placeholder = classifier.decodeAndClassify(address(1), "image/png", linePng(-1, true));
         assertFalse(placeholder.usable());
         assertEquals(TileFetchStatus.PLACEHOLDER_SUSPECTED, placeholder.status());
+        var image = ImageIO.read(new java.io.ByteArrayInputStream(linePng(-1, true)));
+        image.setRGB(9, 9, 0xffff7800);
+        var encoded = new ByteArrayOutputStream();
+        assertTrue(ImageIO.write(image, "png", encoded));
+        assertEquals(TileFetchStatus.PLACEHOLDER_SUSPECTED,
+            classifier.decodeAndClassify(address(1), "image/png", encoded.toByteArray()).status());
     }
 
     private TileFetchCoordinator coordinator(Path directory, ManagedTileTransport transport) {

@@ -1,19 +1,23 @@
 package org.openstreetmap.josm.plugins.wayheatmaptracer.imagery;
 
+import static org.openstreetmap.josm.tools.I18n.tr;
+
 import java.awt.image.BufferedImage;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ThreadPoolExecutor;
 
 import javax.swing.SwingUtilities;
 
 import org.openstreetmap.gui.jmapviewer.Tile;
 import org.openstreetmap.gui.jmapviewer.interfaces.TileJob;
-import org.openstreetmap.gui.jmapviewer.interfaces.TileLoader;
+import org.openstreetmap.gui.jmapviewer.interfaces.TileSource;
 import org.openstreetmap.gui.jmapviewer.interfaces.TileLoaderListener;
 import org.openstreetmap.josm.data.imagery.ImageryInfo;
+import org.openstreetmap.josm.data.imagery.TMSCachedTileLoader;
 import org.openstreetmap.josm.data.imagery.TileLoaderFactory;
 import org.openstreetmap.josm.gui.layer.TMSLayer;
 import org.openstreetmap.josm.gui.layer.imagery.TileSourceDisplaySettings;
@@ -92,9 +96,16 @@ public final class ManagedHeatmapLayer extends TMSLayer {
         mutateVisibleSource(() -> super.displaySettingsChanged(event));
     }
 
+    /**
+     * Clears the layer's rendered tile cache and cancels unfinished submissions owned by this layer.
+     * Shared original source bytes remain available to tracing and review. A forced tile reload can refresh them.
+     */
     @Override
     public void clearTileCache() {
-        mutateVisibleSource(super::clearTileCache);
+        mutateVisibleSource(() -> {
+            List.copyOf(pending.values()).forEach(submission -> submission.cancellation().cancel());
+            super.clearTileCache();
+        });
     }
 
     @Override
@@ -133,11 +144,13 @@ public final class ManagedHeatmapLayer extends TMSLayer {
 
     private record Submission(Tile tile, CoordinatedLoader loader, CancellationToken cancellation) { }
 
-    private final class CoordinatedLoader implements TileLoader {
-        private final TileLoaderListener listener;
+    // JOSM 19555 uses the TMS loader type in private zoom and precache callbacks.
+    // All overridden work goes through the shared coordinator. The supertype's required cache is never accessed.
+    private final class CoordinatedLoader extends TMSCachedTileLoader {
+        private boolean stopped;
 
         private CoordinatedLoader(TileLoaderListener listener) {
-            this.listener = listener;
+            super(listener, TMSLayer.getCache(), null);
         }
 
         @Override
@@ -152,7 +165,7 @@ public final class ManagedHeatmapLayer extends TMSLayer {
         private void submit(Tile tile, boolean force) {
             Submission submission = new Submission(tile, this, new CancellationToken());
             synchronized (sourceEpoch) {
-                if (destroyed || pending.containsKey(tile)) return;
+                if (destroyed || stopped || pending.containsKey(tile)) return;
                 sourceEpoch.beginLoad();
                 pending.put(tile, submission);
                 tile.initLoading();
@@ -181,11 +194,47 @@ public final class ManagedHeatmapLayer extends TMSLayer {
 
         @Override
         public void cancelOutstandingTasks() {
-            List<Submission> abandoned;
+            // Native zoom changes only remove queued jobs. Active transport and shared consumers can finish.
+            if (source == null) return;
             synchronized (sourceEpoch) {
-                abandoned = pending.values().stream().filter(submission -> submission.loader() == this).toList();
+                source.coordinator().cancelQueuedDisplayRequests(ownedSubmissions().stream()
+                    .map(Submission::cancellation).toList());
             }
-            abandoned.forEach(submission -> submission.cancellation().cancel());
+        }
+
+        @Override
+        public void clearCache(TileSource tileSource) {
+            synchronized (sourceEpoch) {
+                ownedSubmissions().forEach(submission -> submission.cancellation().cancel());
+            }
+        }
+
+        @Override
+        public void setDownloadExecutor(ThreadPoolExecutor executor) {
+            // The host creates a precache-only executor. The coordinator owns the real worker pool.
+            executor.shutdown();
+        }
+
+        @Override
+        public void shutdown() {
+            synchronized (sourceEpoch) {
+                if (stopped) return;
+                stopped = true;
+                ownedSubmissions().forEach(submission -> submission.cancellation().cancel());
+            }
+        }
+
+        @Override
+        public String getStats() {
+            return source == null ? "" : source.coordinator().stats().toString();
+        }
+
+        private void notifyFinished(Tile tile, boolean success) {
+            listener.tileLoadingFinished(tile, success);
+        }
+
+        private List<Submission> ownedSubmissions() {
+            return pending.values().stream().filter(submission -> submission.loader() == this).toList();
         }
     }
 
@@ -211,7 +260,7 @@ public final class ManagedHeatmapLayer extends TMSLayer {
                         tile.loadingCanceled();
                     }
                 }
-                submission.loader().listener.tileLoadingFinished(tile, success);
+                submission.loader().notifyFinished(tile, success);
             } finally {
                 pending.remove(tile);
                 sourceEpoch.finishLoad();
@@ -237,7 +286,13 @@ public final class ManagedHeatmapLayer extends TMSLayer {
 
     private static void finishTile(Tile tile, TileFetchResult result, BufferedImage image) {
         if (image == null) {
-            tile.setError(result == null ? "Managed heatmap tile unavailable" : result.safeMessage());
+            if (result == null) {
+                tile.setError(tr("Managed heatmap tile unavailable"));
+            } else if (result.status() == TileFetchStatus.NO_TILE) {
+                tile.setError(tr("Managed tile absence could not be confirmed."));
+            } else {
+                tile.setError(result.safeMessage());
+            }
         } else {
             tile.setImage(image);
         }

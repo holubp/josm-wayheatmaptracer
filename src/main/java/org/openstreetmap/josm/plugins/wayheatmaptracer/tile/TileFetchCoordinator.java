@@ -4,10 +4,15 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
@@ -175,9 +180,7 @@ public final class TileFetchCoordinator implements AutoCloseable {
         synchronized (publicationFence) {
             refused = unavailable(flight);
             if (refused == null) {
-                int maximumAdmitted = policy.maximumQueueSize() + policy.workerConcurrency();
-                if (admitted.incrementAndGet() > maximumAdmitted) {
-                    admitted.decrementAndGet();
+                if (!tryAdmit(flight.priority)) {
                     refused = failure(flight.request, TileFetchStatus.OFFLINE, "queue-full",
                         "Tile acquisition queue is full.", clock.instant().plus(policy.transientFailureTtl()));
                 } else {
@@ -352,11 +355,7 @@ public final class TileFetchCoordinator implements AutoCloseable {
     public boolean dispatch(TilePurpose purpose, Runnable callback) {
         Objects.requireNonNull(purpose, "purpose");
         Objects.requireNonNull(callback, "callback");
-        int maximumAdmitted = policy.maximumQueueSize() + policy.workerConcurrency();
-        if (closed.get() || admitted.incrementAndGet() > maximumAdmitted) {
-            admitted.decrementAndGet();
-            return false;
-        }
+        if (closed.get() || !tryAdmit(purpose.priority())) return false;
         try {
             workers.execute(new PrioritizedTask(purpose.priority(), sequence.getAndIncrement(), () -> {
                 try {
@@ -370,6 +369,51 @@ public final class TileFetchCoordinator implements AutoCloseable {
             admitted.decrementAndGet();
             return false;
         }
+    }
+
+    private boolean tryAdmit(int priority) {
+        int maximum = policy.maximumQueueSize() + policy.workerConcurrency();
+        // Reserve admission for selected-source probes and required alignment. Leave a background slot even
+        // with the smallest queue policy.
+        int reserve = Math.min(Math.max(2, policy.workerConcurrency()), maximum - 1);
+        int limit = priority <= TilePurpose.ALIGNMENT_REQUIRED.priority() ? maximum : maximum - reserve;
+        int current;
+        do {
+            current = admitted.get();
+            if (current >= limit) return false;
+        } while (!admitted.compareAndSet(current, current + 1));
+        return true;
+    }
+
+    /**
+     * Cancels a JOSM viewport's queued display subscribers without interrupting active workers or other subscribers.
+     * @param tokens display submissions owned by the old viewport
+     */
+    public void cancelQueuedDisplayRequests(Collection<CancellationToken> tokens) {
+        if (tokens.isEmpty()) return;
+        Set<CancellationToken> requested = new HashSet<>(tokens);
+        List<CancellationToken> cancelled = new ArrayList<>();
+        List<Flight> retired = new ArrayList<>();
+        synchronized (publicationFence) {
+            for (Flight flight : flights.values()) {
+                PrioritizedTask queued = flight.queuedTask;
+                if (queued == null || flight.terminal) continue;
+                boolean removed = flight.subscribers.values().removeIf(request -> {
+                    if (request.purpose() != TilePurpose.MANAGED_DISPLAY || !requested.contains(request.cancellation())) {
+                        return false;
+                    }
+                    cancelled.add(request.cancellation());
+                    return true;
+                });
+                if (removed && flight.subscribers.isEmpty()) {
+                    flight.accepting = false;
+                    if (workers.getQueue().remove(queued) && retire(flight)) retired.add(flight);
+                }
+            }
+        }
+        cancelled.forEach(CancellationToken::cancel);
+        retired.forEach(flight -> flight.result.complete(failure(flight.request, TileFetchStatus.CANCELLED, "cancelled",
+            "Tile acquisition was cancelled.", null)));
     }
 
     /**
