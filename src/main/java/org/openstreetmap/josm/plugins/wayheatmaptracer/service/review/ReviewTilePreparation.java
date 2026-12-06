@@ -4,6 +4,7 @@ import java.awt.geom.Area;
 import java.awt.geom.Path2D;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayDeque;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -168,13 +169,15 @@ public final class ReviewTilePreparation implements AutoCloseable {
     }
 
     private static final Duration MAX_WAKE_DELAY = Duration.ofMinutes(1);
+    private static final Duration PAUSED_LOCAL_INTERVAL = Duration.ofSeconds(1);
+    private static final int PAUSED_LOCAL_BATCH_SIZE = 32;
     private static final Comparator<ManagedTileAddress> ADDRESS_ORDER = Comparator
         .comparingInt(ManagedTileAddress::x).thenComparingInt(ManagedTileAddress::y);
 
     private final PreparedRasterReader reader;
     private final TileAccess tiles;
     private final Scheduler scheduler;
-    private final CopyOnWriteArrayList<Consumer<PreparationSnapshot>> listeners = new CopyOnWriteArrayList<>();
+    private final CopyOnWriteArrayList<Subscription> listeners = new CopyOnWriteArrayList<>();
     private Run run;
     private long sequence;
     private long revision;
@@ -277,8 +280,9 @@ public final class ReviewTilePreparation implements AutoCloseable {
     public synchronized AutoCloseable subscribe(Consumer<PreparationSnapshot> listener) {
         Objects.requireNonNull(listener);
         if (closed) throw new IllegalStateException("Preparation is closed");
-        listeners.add(listener);
-        return () -> listeners.remove(listener);
+        Subscription subscription = new Subscription(listener);
+        listeners.add(subscription);
+        return subscription;
     }
 
     @Override public synchronized void close() {
@@ -317,7 +321,10 @@ public final class ReviewTilePreparation implements AutoCloseable {
             if (current != null) step(current);
         } catch (RuntimeException problem) {
             synchronized (this) {
-                if (active(current)) transition(current, State.INCOMPLETE, Reason.STORAGE_UNAVAILABLE, null);
+                if (active(current)) {
+                    current.readable.clear();
+                    transition(current, State.INCOMPLETE, Reason.STORAGE_UNAVAILABLE, null);
+                }
             }
         } finally {
             notifyListeners();
@@ -338,23 +345,75 @@ public final class ReviewTilePreparation implements AutoCloseable {
             current.completion = null;
         }
         if (completion != null) processResult(current, completion);
+        if (finishIfComplete(current) || probeDuringProviderPause(current)) return;
         Dispatch dispatch;
-        boolean finished;
         synchronized (this) {
-            if (!active(current) || current.inFlight != null) return;
-            finished = current.pending.isEmpty();
-            dispatch = finished ? null : nextDispatch(current);
+            if (!checkOwnership(current) || current.inFlight != null) return;
+            dispatch = nextDispatch(current);
         }
-        if (finished) finish(current);
-        else if (dispatch != null) dispatch(current, dispatch);
+        if (dispatch != null) dispatch(current, dispatch);
     }
 
     private synchronized boolean checkOwnership(Run current) {
         if (!active(current)) return false;
         if (current.owned.getAsBoolean()) return true;
+        current.readable.clear();
         transition(current, State.INCOMPLETE, Reason.STALE_SOURCE, null);
         current.cancellation.cancel();
         return false;
+    }
+
+    private boolean finishIfComplete(Run current) {
+        synchronized (this) {
+            if (!checkOwnership(current) || current.inFlight != null) return true;
+            if (current.terminal == null && !current.pending.isEmpty()) return false;
+        }
+        finish(current);
+        return true;
+    }
+
+    private boolean probeDuringProviderPause(Run current) {
+        Set<ManagedTileAddress> batch;
+        synchronized (this) {
+            if (!checkOwnership(current) || current.inFlight != null) return true;
+            Instant now = scheduler.wallTime();
+            Instant pause = providerPause(current, now);
+            if (pause == null) return false;
+            transition(current, State.WAITING_RETRY, Reason.PROVIDER_PAUSE, pause);
+            long remaining = current.nextPausedProbe - scheduler.nanoTime();
+            if (remaining > 0) {
+                schedule(minimum(Duration.ofNanos(remaining), Duration.between(now, pause)));
+                return true;
+            }
+            batch = nextProbeBatch(current);
+            current.nextPausedProbe = scheduler.nanoTime() + PAUSED_LOCAL_INTERVAL.toNanos();
+        }
+        Map<ManagedTileAddress, TileIdentity> ready = localIdentities(current, batch);
+        synchronized (this) {
+            if (!checkOwnership(current)) return true;
+            ready.values().forEach(identity -> markReadable(current, identity));
+            Instant now = scheduler.wallTime();
+            Instant pause = providerPause(current, now);
+            if (!current.pending.isEmpty() && pause != null) {
+                schedule(minimum(PAUSED_LOCAL_INTERVAL, Duration.between(now, pause)));
+                return true;
+            }
+        }
+        return finishIfComplete(current);
+    }
+
+    private static Set<ManagedTileAddress> nextProbeBatch(Run current) {
+        if (current.pausedQueue == null) current.pausedQueue = new ArrayDeque<>(current.pending);
+        Set<ManagedTileAddress> batch = new LinkedHashSet<>();
+        int checked = Math.min(current.pausedQueue.size(), PAUSED_LOCAL_BATCH_SIZE);
+        for (int index = 0; index < checked; index++) {
+            ManagedTileAddress address = current.pausedQueue.removeFirst();
+            if (current.pending.contains(address)) {
+                batch.add(address);
+                current.pausedQueue.addLast(address);
+            }
+        }
+        return batch;
     }
 
     private void checkLocalEntries(Run current) {
@@ -365,10 +424,10 @@ public final class ReviewTilePreparation implements AutoCloseable {
             current.pending.removeAll(readable.keySet());
             revision++;
             if (current.input.eligibleAddresses().isEmpty())
-                transition(current, State.INCOMPLETE, Reason.IMAGERY_UNAVAILABLE, null);
-            else if (current.pending.isEmpty() || current.input.permission() == AcquisitionPermission.ALLOWED)
-                transition(current, State.PREPARING, Reason.NONE, null);
-            else transition(current, State.INCOMPLETE, Reason.ACQUISITION_DENIED, null);
+                current.terminal = new Terminal(State.INCOMPLETE, Reason.IMAGERY_UNAVAILABLE, null);
+            else if (!current.pending.isEmpty() && current.input.permission() != AcquisitionPermission.ALLOWED)
+                current.terminal = new Terminal(State.INCOMPLETE, Reason.ACQUISITION_DENIED, null);
+            transition(current, State.PREPARING, Reason.NONE, null);
         }
     }
 
@@ -390,7 +449,10 @@ public final class ReviewTilePreparation implements AutoCloseable {
             current.readable.clear();
             current.readable.putAll(confirmed);
             revision++;
-            if (disappeared) transition(current, State.INCOMPLETE, Reason.STORAGE_UNAVAILABLE, null);
+            if (current.terminal != null) {
+                Terminal terminal = current.terminal;
+                transition(current, terminal.state(), terminal.reason(), terminal.retryNotBefore());
+            } else if (disappeared) transition(current, State.INCOMPLETE, Reason.STORAGE_UNAVAILABLE, null);
             else finishCoverage(current);
         }
     }
@@ -416,12 +478,15 @@ public final class ReviewTilePreparation implements AutoCloseable {
             identity -> identity.source().equals(current.input.source()) && identity.address().equals(address));
     }
 
+    private Instant providerPause(Run current, Instant now) {
+        Instant pause = later(current.serverPause, tiles.retryNotBefore().orElse(null));
+        return pause != null && pause.isAfter(now) ? pause : null;
+    }
+
     private Dispatch nextDispatch(Run current) {
         Instant now = scheduler.wallTime();
-        Instant providerPause = later(current.serverPause, tiles.retryNotBefore().orElse(null));
-        if (providerPause != null && providerPause.isAfter(now)) {
-            transition(current, State.WAITING_RETRY, Reason.PROVIDER_PAUSE, providerPause);
-            schedule(minimum(MAX_WAKE_DELAY, Duration.between(now, providerPause)));
+        if (providerPause(current, now) != null) {
+            schedule(Duration.ZERO);
             return null;
         }
         long time = scheduler.nanoTime();
@@ -502,12 +567,15 @@ public final class ReviewTilePreparation implements AutoCloseable {
             }
             switch (status) {
                 case SUCCESS_NETWORK, SUCCESS_DISK_CACHE, SUCCESS_MEMORY_CACHE ->
-                    transition(current, State.INCOMPLETE, Reason.STORAGE_UNAVAILABLE, null);
-                case AUTH_FAILURE -> transition(current, State.INCOMPLETE, Reason.AUTHENTICATION, null);
+                    current.terminal = new Terminal(State.INCOMPLETE, Reason.STORAGE_UNAVAILABLE, null);
+                case AUTH_FAILURE -> current.terminal = new Terminal(State.INCOMPLETE, Reason.AUTHENTICATION, null);
                 case HTTP_CLIENT_ERROR, UNSAFE_REDIRECT ->
-                    transition(current, State.INCOMPLETE, Reason.ACCESS_REFUSED, null);
-                case STALE_GENERATION -> transition(current, State.INCOMPLETE, Reason.STALE_SOURCE, null);
-                case CANCELLED -> transition(current, State.CANCELLED, Reason.CANCELLED, null);
+                    current.terminal = new Terminal(State.INCOMPLETE, Reason.ACCESS_REFUSED, null);
+                case STALE_GENERATION -> {
+                    current.readable.clear();
+                    transition(current, State.INCOMPLETE, Reason.STALE_SOURCE, null);
+                }
+                case CANCELLED -> current.terminal = new Terminal(State.CANCELLED, Reason.CANCELLED, null);
                 case NO_TILE -> removePending(current, address);
                 case CONTENT_TYPE_ERROR, BODY_TOO_LARGE, DECODE_ERROR, BAD_DIMENSIONS, PLACEHOLDER_SUSPECTED -> {
                     removePending(current, address);
@@ -525,7 +593,8 @@ public final class ReviewTilePreparation implements AutoCloseable {
             || result.httpStatus() == 503 && retry != null);
         if (provider) current.serverPause = later(current.serverPause, retry);
         if ((!provider || result.attemptCount() > 0) && ++current.failures >= current.input.limits().failureAllowance()) {
-            transition(current, State.INCOMPLETE, Reason.FAILURE_LIMIT, provider ? current.serverPause : null);
+            current.terminal = new Terminal(State.INCOMPLETE, Reason.FAILURE_LIMIT,
+                provider ? current.serverPause : null);
         } else if (!provider || retry == null || !retry.isAfter(now)) {
             Duration backoff = current.input.limits().transientBackoff();
             if (retry != null && retry.isAfter(now))
@@ -564,15 +633,31 @@ public final class ReviewTilePreparation implements AutoCloseable {
             notification = snapshot();
             notificationRevision = revision;
         }
-        for (Consumer<PreparationSnapshot> listener : listeners) {
-            synchronized (this) {
-                if (closed || notificationRevision != revision) return;
+        for (Subscription listener : listeners) listener.deliver(notification);
+    }
+
+    private final class Subscription implements AutoCloseable {
+        private final Consumer<PreparationSnapshot> listener;
+        private volatile boolean subscribed = true;
+
+        Subscription(Consumer<PreparationSnapshot> listener) {
+            this.listener = listener;
+        }
+
+        void deliver(PreparationSnapshot notification) {
+            synchronized (ReviewTilePreparation.this) {
+                if (!subscribed || closed || notificationRevision != revision) return;
             }
             try {
                 listener.accept(notification);
             } catch (RuntimeException ignored) {
                 // A view subscriber cannot interrupt preparation or other subscriptions.
             }
+        }
+
+        @Override public void close() {
+            subscribed = false;
+            listeners.remove(this);
         }
     }
 
@@ -587,6 +672,8 @@ public final class ReviewTilePreparation implements AutoCloseable {
     private static Duration maximum(Duration first, Duration second) {
         return first.compareTo(second) >= 0 ? first : second;
     }
+
+    private record Terminal(State state, Reason reason, Instant retryNotBefore) { }
 
     private record Dispatch(ManagedTileAddress address, long viewportVersion) { }
 
@@ -608,6 +695,9 @@ public final class ReviewTilePreparation implements AutoCloseable {
         long prioritizedVersion;
         NavigableSet<ManagedTileAddress> near;
         long transientUntil;
+        long nextPausedProbe;
+        ArrayDeque<ManagedTileAddress> pausedQueue;
+        Terminal terminal;
         int failures;
         int dispatchCount;
         Instant serverPause;
@@ -623,6 +713,7 @@ public final class ReviewTilePreparation implements AutoCloseable {
             viewport = input.viewport();
             viewportSettles = startedAt;
             transientUntil = startedAt;
+            nextPausedProbe = startedAt;
             if (input.eligibleAddresses().size() <= input.limits().maximumAddresses())
                 input.eligibleAddresses().stream().sorted(ADDRESS_ORDER).forEach(pending::add);
         }

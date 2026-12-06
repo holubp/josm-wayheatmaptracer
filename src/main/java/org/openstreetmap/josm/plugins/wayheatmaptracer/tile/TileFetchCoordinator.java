@@ -697,6 +697,8 @@ public final class TileFetchCoordinator implements AutoCloseable {
             }
             TileFetchResult blocked = blockedResult(flight.request, flight.key.key());
             if (blocked != null) return blocked;
+            if (flight.firstResponse != null && !hasRequiredSubscriber(flight, clock.instant()))
+                return firstRequiredAttempt(flight);
             transportExecutions.incrementAndGet();
             return null;
         }
@@ -712,8 +714,7 @@ public final class TileFetchCoordinator implements AutoCloseable {
         Instant eligibleAt = clock.instant().plus(delay);
         if (!flight.request.deadline().isAfter(eligibleAt)
             || blockedResult(flight.request, flight.key.key()) != null
-            || flight.subscribers.values().stream().noneMatch(request -> request.purpose() == TilePurpose.ALIGNMENT_REQUIRED
-                && request.deadline().isAfter(eligibleAt) && !request.cancellation().isCancelled())) return false;
+            || !hasRequiredSubscriber(flight, eligibleAt)) return false;
         flight.firstResponse = response;
         try {
             flight.scheduledRetry = scheduler.schedule(() -> queueRequiredRetry(flight, credentials),
@@ -724,12 +725,29 @@ public final class TileFetchCoordinator implements AutoCloseable {
         }
     }
 
+    private static boolean hasRequiredSubscriber(Flight flight, Instant eligibility) {
+        return flight.subscribers.values().stream().anyMatch(request -> request.purpose() == TilePurpose.ALIGNMENT_REQUIRED
+            && request.deadline().isAfter(eligibility) && !request.cancellation().isCancelled());
+    }
+
+    private TileFetchResult firstRequiredAttempt(Flight flight) {
+        TileRequest request = flight.request;
+        TransportResponse response = flight.firstResponse;
+        var result = new TileFetchResult(request.address(), request.generation(), request.purpose(), response.status(),
+            null, null, response.httpStatus(), response.contentType(), response.elapsed(), 1, response.retryNotBefore(),
+            TileQuality.unavailable(response.reasonCode()), response.reasonCode(), safeMessage(response.status()));
+        rememberFailure(flight.key.key(), result);
+        return result;
+    }
+
     private void queueRequiredRetry(Flight flight, CredentialSnapshot credentials) {
         TileFetchResult refused;
         synchronized (publicationFence) {
             if (flight.terminal) return;
             flight.scheduledRetry = null;
             refused = unavailable(flight);
+            if (refused == null && !hasRequiredSubscriber(flight, clock.instant()))
+                refused = firstRequiredAttempt(flight);
             if (refused == null) {
                 var retry = new PrioritizedTask(flight.priority, sequence.getAndIncrement(),
                     () -> runFlight(flight, credentials));

@@ -253,6 +253,84 @@ class ReviewTilePreparationTest {
         }
     }
 
+    @Test
+    void localCoverageCanFinishDuringALongProviderPause() {
+        var scheduler = new FakeScheduler();
+        var tiles = new FakeTiles();
+        try (var prep = new ReviewTilePreparation(tiles, tiles, scheduler)) {
+            prep.start(input(AcquisitionPermission.ALLOWED, Set.of(WEST, MID)));
+            scheduler.advance(10);
+            tiles.pause = START.plusSeconds(7200);
+            tiles.respond(WEST, TileFetchStatus.RATE_LIMITED, tiles.pause);
+            scheduler.advance(0);
+            assertEquals(Reason.PROVIDER_PAUSE, prep.snapshot().reason());
+            tiles.readable.addAll(Set.of(WEST, MID));
+            scheduler.advance(2000);
+            assertEquals(State.READY, prep.snapshot().state());
+            assertEquals(Set.of(WEST, MID), prep.snapshot().readable().keySet());
+            assertEquals(List.of(WEST), tiles.requested);
+        }
+    }
+
+    @Test
+    void terminalAuthRefusalDropsAnEarlierOriginalThatHasDisappeared() {
+        var scheduler = new FakeScheduler();
+        var tiles = new FakeTiles();
+        tiles.readable.add(MID);
+        try (var prep = new ReviewTilePreparation(tiles, tiles, scheduler)) {
+            prep.start(input(AcquisitionPermission.ALLOWED, Set.of(WEST, MID)));
+            scheduler.advance(10);
+            tiles.readable.remove(MID);
+            tiles.respond(WEST, TileFetchStatus.AUTH_FAILURE, null);
+            scheduler.advance(0);
+            assertEquals(Reason.AUTHENTICATION, prep.snapshot().reason());
+            assertTrue(prep.snapshot().readable().isEmpty());
+            assertEquals(Set.of(WEST, MID), prep.snapshot().uncoveredAddresses());
+        }
+    }
+
+    @Test
+    void terminalCapabilityDenialDropsAnEarlierOriginalThatHasDisappeared() {
+        var scheduler = new FakeScheduler();
+        var tiles = new FakeTiles() {
+            @Override public Optional<TileIdentity> identify(ScanSource source, ManagedTileAddress address,
+                    CancellationToken cancellation) {
+                if (address.equals(MID)) readable.remove(WEST);
+                return super.identify(source, address, cancellation);
+            }
+        };
+        tiles.readable.add(WEST);
+        try (var prep = new ReviewTilePreparation(tiles, tiles, scheduler)) {
+            prep.start(input(AcquisitionPermission.DENIED, Set.of(WEST, MID)));
+            scheduler.advance(0);
+            assertEquals(Reason.ACQUISITION_DENIED, prep.snapshot().reason());
+            assertTrue(prep.snapshot().readable().isEmpty());
+            assertEquals(Set.of(WEST, MID), prep.snapshot().uncoveredAddresses());
+        }
+    }
+
+    @Test
+    void closingALaterSubscriptionDuringDeliverySuppressesItsCallback() throws Exception {
+        var scheduler = new FakeScheduler();
+        var tiles = new FakeTiles();
+        try (var prep = new ReviewTilePreparation(tiles, tiles, scheduler)) {
+            int[] observed = {0};
+            var later = new java.util.concurrent.atomic.AtomicReference<AutoCloseable>();
+            try (var earlier = prep.subscribe(snapshot -> {
+                try {
+                    later.get().close();
+                } catch (Exception unexpected) {
+                    throw new AssertionError(unexpected);
+                }
+            }); var subscription = prep.subscribe(snapshot -> observed[0]++)) {
+                later.set(subscription);
+                prep.start(input(AcquisitionPermission.DENIED, Set.of(WEST)));
+                scheduler.advance(0);
+                assertEquals(0, observed[0]);
+            }
+        }
+    }
+
     private static PreparationInput input(AcquisitionPermission permission, Set<ManagedTileAddress> addresses) {
         var area = new Area();
         addresses.forEach(address -> area.add(new Area(new Rectangle2D.Double(-179 + address.x() * 11.25, -10, 10, 10))));

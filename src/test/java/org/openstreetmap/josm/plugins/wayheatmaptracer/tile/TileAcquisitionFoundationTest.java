@@ -450,6 +450,22 @@ class TileAcquisitionFoundationTest {
     }
 
     @Test
+    void retryAfterAcceptsBothObsoleteHttpDatesAndUsesReceiptTimeForTheReducedYear() {
+        TileReliabilityPolicy policy = TileReliabilityPolicy.defaults();
+        Instant now = Instant.parse("2026-08-31T00:00:00Z");
+        assertEquals(now.plusSeconds(7200), HttpUrlConnectionTileTransport.parseRetryAfter(
+            "Monday, 31-Aug-26 02:00:00 GMT", now, policy));
+        assertEquals(now.plusSeconds(7200), HttpUrlConnectionTileTransport.parseRetryAfter(
+            "Mon Aug 31 02:00:00 2026", now, policy));
+        assertEquals(Instant.parse("2026-09-07T02:00:00Z"), HttpUrlConnectionTileTransport.parseRetryAfter(
+            "Mon Sep  7 02:00:00 2026", now, policy));
+        assertEquals(now, HttpUrlConnectionTileTransport.parseRetryAfter(
+            "Tuesday, 31-Aug-76 02:00:00 GMT", now, policy));
+        assertEquals(now.plusSeconds(60), HttpUrlConnectionTileTransport.parseRetryAfter("-30", now, policy));
+        assertEquals(now.plusSeconds(60), HttpUrlConnectionTileTransport.parseRetryAfter("+30", now, policy));
+    }
+
+    @Test
     void transportPreservesLong429And503HeadersAndOptional503Backoff() throws Exception {
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/identified/globalheat/all/hot/15/", exchange -> {
@@ -567,6 +583,48 @@ class TileAcquisitionFoundationTest {
                 credentials()).toCompletableFuture().get(2, TimeUnit.SECONDS).retryNotBefore());
             assertEquals(pause, required.get(5, TimeUnit.SECONDS).retryNotBefore());
             assertEquals(1, requiredExecutions.get());
+        }
+    }
+
+    @Test
+    void deferredDisplayOriginRetryStopsWhenLastRequiredSubscriberCancels() throws Exception {
+        CountDownLatch transportEntered = new CountDownLatch(1);
+        CountDownLatch releaseResponse = new CountDownLatch(1);
+        CountDownLatch workerReleased = new CountDownLatch(1);
+        byte[] valid = png(tile(new Color(255, 120, 0, 255)));
+        AtomicInteger executions = new AtomicInteger();
+        ManagedTileTransport transport = (tileRequest, credential) -> {
+            if (executions.incrementAndGet() == 1) {
+                transportEntered.countDown();
+                await(releaseResponse);
+                return new TransportResponse(TileFetchStatus.HTTP_SERVER_ERROR, 503, "", null, null,
+                    Duration.ZERO, "http-server");
+            }
+            return success(valid);
+        };
+        TileReliabilityPolicy defaults = TileReliabilityPolicy.defaults();
+        TileReliabilityPolicy policy = new TileReliabilityPolicy(1, defaults.maximumQueueSize(),
+            defaults.connectTimeoutMillis(), defaults.readTimeoutMillis(), defaults.maximumBodyBytes(),
+            defaults.memoryCacheBytes(), defaults.negativeCacheEntries(), defaults.noTileTtl(),
+            defaults.contentFailureTtl(), Duration.ofSeconds(2), defaults.rateLimitFallback());
+        TileDecoderClassifier decoder = new TileDecoderClassifier();
+        try (var coordinator = new TileFetchCoordinator(transport, new ManagedTileCache(temporary, decoder),
+                decoder, policy)) {
+            coordinator.updateActiveGeneration(new ManagedTileGeneration(76));
+            var displayed = coordinator.fetch(request(address("hot", 1), 76, TilePurpose.MANAGED_DISPLAY),
+                credentials()).toCompletableFuture();
+            assertTrue(transportEntered.await(2, TimeUnit.SECONDS));
+            var requiredRequest = request(address("hot", 1), 76, TilePurpose.ALIGNMENT_REQUIRED);
+            var required = coordinator.fetch(requiredRequest, credentials()).toCompletableFuture();
+            assertTrue(coordinator.dispatch(TilePurpose.ACCESS_PROBE, workerReleased::countDown));
+            releaseResponse.countDown();
+            assertTrue(workerReleased.await(2, TimeUnit.SECONDS));
+            requiredRequest.cancellation().cancel();
+            assertEquals(TileFetchStatus.CANCELLED, required.get(2, TimeUnit.SECONDS).status());
+            assertEquals(TileFetchStatus.HTTP_SERVER_ERROR, displayed.get(5, TimeUnit.SECONDS).status());
+            assertEquals(1, executions.get());
+        } finally {
+            releaseResponse.countDown();
         }
     }
 

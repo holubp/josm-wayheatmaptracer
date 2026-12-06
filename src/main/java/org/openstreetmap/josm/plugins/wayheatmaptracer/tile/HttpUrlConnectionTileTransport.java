@@ -9,12 +9,21 @@ import java.net.URI;
 import java.time.DateTimeException;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeFormatterBuilder;
 import java.time.format.DateTimeParseException;
+import java.time.format.ResolverStyle;
+import java.time.format.TextStyle;
+import java.time.temporal.ChronoField;
+import java.util.Locale;
 
 /** Privacy-auditable bounded {@link HttpURLConnection} transport for managed tiles. */
 public final class HttpUrlConnectionTileTransport implements ManagedTileTransport {
+    private static final DateTimeFormatter ASCTIME_DATE = DateTimeFormatter.ofPattern(
+        "EEE MMM d HH:mm:ss uuuu", Locale.ENGLISH).withResolverStyle(ResolverStyle.STRICT);
     private final ManagedTileUrlBuilder urlBuilder;
     private final TileReliabilityPolicy policy;
 
@@ -124,11 +133,32 @@ public final class HttpUrlConnectionTileTransport implements ManagedTileTranspor
                 return Instant.MAX;
             }
         }
+        Instant parsed = parseHttpDate(header, now);
+        return parsed != null && parsed.isBefore(now) ? now : parsed;
+    }
+
+    /** HTTP recipients accept IMF-fixdate, the older RFC 850 date, and the asctime form. */
+    private static Instant parseHttpDate(String header, Instant now) {
         try {
-            Instant parsed = ZonedDateTime.parse(header, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant();
-            return parsed.isBefore(now) ? now : parsed;
-        } catch (DateTimeParseException invalid) {
-            return null;
+            return ZonedDateTime.parse(header, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant();
+        } catch (DateTimeParseException notImfDate) {
+            try {
+                int comma = header.indexOf(',');
+                if (comma < 0) return LocalDateTime.parse(header.replace("  ", " "), ASCTIME_DATE)
+                    .toInstant(ZoneOffset.UTC);
+                if (!header.startsWith(", ", comma)) return null;
+                LocalDateTime cutoff = LocalDateTime.ofInstant(now, ZoneOffset.UTC).plusYears(50);
+                DateTimeFormatter obsolete = new DateTimeFormatterBuilder()
+                    .appendPattern("dd-MMM-").appendValueReduced(ChronoField.YEAR, 2, 2, cutoff.getYear() - 99)
+                    .appendPattern(" HH:mm:ss 'GMT'").toFormatter(Locale.ENGLISH)
+                    .withResolverStyle(ResolverStyle.STRICT);
+                LocalDateTime date = LocalDateTime.parse(header.substring(comma + 2), obsolete);
+                if (date.isAfter(cutoff)) date = date.minusYears(100);
+                String weekday = date.getDayOfWeek().getDisplayName(TextStyle.FULL, Locale.ENGLISH);
+                return weekday.equals(header.substring(0, comma)) ? date.toInstant(ZoneOffset.UTC) : null;
+            } catch (DateTimeException invalid) {
+                return null;
+            }
         }
     }
 
