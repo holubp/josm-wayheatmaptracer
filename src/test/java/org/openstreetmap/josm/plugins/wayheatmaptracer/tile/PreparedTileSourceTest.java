@@ -12,7 +12,9 @@ import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
@@ -199,19 +201,23 @@ class PreparedTileSourceTest {
             return success(original);
         }, new ManagedTileCache(root, classifier), classifier, singleWorker)) {
             coordinator.updateActiveGeneration(GENERATION);
-            coordinator.fetch(request(address(0), TilePurpose.MANAGED_DISPLAY, TileCachePolicy.USE_CACHE), CREDENTIALS);
+            var submitted = new ArrayList<CompletableFuture<TileFetchResult>>();
+            submitted.add(coordinator.fetch(request(address(0), TilePurpose.MANAGED_DISPLAY, TileCachePolicy.USE_CACHE),
+                CREDENTIALS).toCompletableFuture());
             try {
                 assertEquals(0, started.poll(5, TimeUnit.SECONDS));
                 for (int x = 1; x <= 8; x++) {
-                    coordinator.fetch(request(address(x), TilePurpose.MANAGED_DISPLAY, TileCachePolicy.USE_CACHE),
-                        CREDENTIALS);
+                    submitted.add(coordinator.fetch(request(address(x), TilePurpose.MANAGED_DISPLAY, TileCachePolicy.USE_CACHE),
+                        CREDENTIALS).toCompletableFuture());
                 }
                 var alignment = coordinator.fetch(
                     request(address(9), TilePurpose.ALIGNMENT_REQUIRED, TileCachePolicy.USE_CACHE), CREDENTIALS)
                     .toCompletableFuture();
+                submitted.add(alignment);
                 var health = coordinator.fetch(
                     request(address(10), TilePurpose.ACCESS_PROBE, TileCachePolicy.BYPASS_READ_ALLOW_WRITE), CREDENTIALS)
                     .toCompletableFuture();
+                submitted.add(health);
                 release.countDown();
                 assertEquals(10, started.poll(5, TimeUnit.SECONDS));
                 assertEquals(9, started.poll(5, TimeUnit.SECONDS));
@@ -219,6 +225,8 @@ class PreparedTileSourceTest {
                 assertTrue(health.get(5, TimeUnit.SECONDS).usable());
             } finally {
                 release.countDown();
+                // Finish cache staging before @TempDir cleanup. Coordinator shutdown cancels without joining workers.
+                CompletableFuture.allOf(submitted.toArray(CompletableFuture<?>[]::new)).get(5, TimeUnit.SECONDS);
             }
         }
     }
