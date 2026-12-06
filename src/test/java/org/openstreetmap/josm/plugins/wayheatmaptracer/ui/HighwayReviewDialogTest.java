@@ -43,6 +43,60 @@ class HighwayReviewDialogTest {
         assertNull(operations.selected);
     }
 
+    @Test void sameKeyRefreshUpdatesEvidenceWithoutRecentering() {
+        var footprint = new Footprint(new Area(new Rectangle2D.Double(14, 49, .01, .01)));
+        var old = new Row(new AreaKey("same"), new FeatureScope("test", "test", "ride"), ReviewStatus.TO_REVIEW,
+                footprint, Set.of(Reason.MISSING_WAY), List.of());
+        var changed = new Row(old.key(), old.scope(), old.status(), footprint, Set.of(Reason.SUSPICIOUS_DEVIATION), List.of());
+        var operations = new Recording();
+        var panel = new HighwayReviewDialog.Panel(operations, new org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanOptions(25, 10));
+        panel.update(view(List.of(old), Optional.empty()));
+        panel.rows.setSelectedIndex(0);
+        panel.update(view(List.of(old), Optional.of(old)));
+        panel.update(view(List.of(changed), Optional.of(changed)));
+        assertSame(changed, operations.refreshed);
+        assertSame(old, operations.focused);
+    }
+
+    @Test void coverageSelectorPassesExactMaskForEachSource() {
+        var prep = new Footprint(new Area(new Rectangle2D.Double(14, 49, .01, .01)));
+        var scan = new Footprint(new Area(new Rectangle2D.Double(15, 49, .01, .01)));
+        var reason = new Footprint(new Area(new Rectangle2D.Double(16, 49, .01, .01)));
+        var empty = new Footprint(new Area());
+        var value = new View(Optional.empty(), ScanState.IDLE, Failure.NONE, ReviewTilePreparation.State.IDLE,
+                ReviewTilePreparation.Reason.NONE, empty, empty, prep, empty, scan,
+                Map.of(org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanResult.Coverage.UNKNOWN_OSM, reason),
+                false, List.of(), List.of(), Optional.empty(), new Actions(false, false, false, false, false, false, false));
+        var operations = new Recording();
+        var panel = new HighwayReviewDialog.Panel(operations, new org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanOptions(25, 10));
+        panel.update(value);
+        panel.coverageMode.setSelectedIndex(1); assertSame(prep, operations.mask);
+        panel.coverageMode.setSelectedIndex(2); assertSame(scan, operations.mask);
+        panel.coverageMode.setSelectedIndex(3 + org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanResult.Coverage.UNKNOWN_OSM.ordinal());
+        assertSame(reason, operations.mask);
+        panel.coverageMode.setSelectedIndex(0); assertNull(operations.mask);
+    }
+
+    @Test void shortcutsBindReviewControlsButNotTextEditors() {
+        var panel = new HighwayReviewDialog.Panel(new Recording(), new org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanOptions(25, 10));
+        var stroke = javax.swing.KeyStroke.getKeyStroke(java.awt.event.KeyEvent.VK_I,
+                java.awt.event.KeyEvent.ALT_DOWN_MASK | java.awt.event.KeyEvent.SHIFT_DOWN_MASK);
+        assertNotNull(panel.rows.getInputMap(javax.swing.JComponent.WHEN_FOCUSED).get(stroke));
+        var editor = findText(panel);
+        assertNotNull(editor);
+        assertNull(editor.getInputMap(javax.swing.JComponent.WHEN_FOCUSED).get(stroke));
+        assertNull(panel.getInputMap(javax.swing.JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT).get(stroke));
+    }
+    private static javax.swing.text.JTextComponent findText(java.awt.Container parent) {
+        for (var component : parent.getComponents()) {
+            if (component instanceof javax.swing.text.JTextComponent text) return text;
+            if (component instanceof java.awt.Container nested) {
+                var found = findText(nested); if (found != null) return found;
+            }
+        }
+        return null;
+    }
+
     private static View view(List<Row> rows, Optional<Row> selected) {
         var empty = new Footprint(new Area());
         return new View(Optional.empty(), ScanState.IDLE, Failure.NONE, ReviewTilePreparation.State.IDLE,
@@ -51,7 +105,9 @@ class HighwayReviewDialogTest {
     }
 
     private static final class Recording implements HighwayReviewDialog.Operations {
-        AreaKey selected; Row focused;
+        AreaKey selected; Row focused; Row refreshed; Footprint mask;
+        public void coverage(Footprint value) { mask = value; }
+        public void refreshHighlight(Row value) { refreshed = value; }
         public void select(AreaKey value) { selected = value; }
         public void focus(Row value) { focused = value; }
     }
