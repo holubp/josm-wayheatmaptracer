@@ -1,7 +1,7 @@
 # G011 — Missing-highway review in JOSM
 
 - **Implementation status:** PARTIALLY IMPLEMENTED
-- **Execution state:** ACTIVE
+- **Execution state:** BLOCKED
 - **Created / updated:** 2026-12-06
 - **Selected for execution:** Yes
 - **Coordinator:** Sol 6.2 medium
@@ -30,7 +30,8 @@ reset. The workflow preserves normal tracing, OSM data and JOSM history.
   panel. Candidate `7c877fd3` passed all 19 exact-JAR headed checks locally
   and in GitHub CI. The full public qualification succeeded after the
   unchanged Legacy tracker timing retry. Task 7 still needs live imagery
-  authority, verified OSM coverage and held-out mapper evidence.
+  authority, verified OSM coverage and held-out mapper evidence. Work
+  resumes when the source authority and OSM download path are resolved.
 
 ## Completion criteria
 
