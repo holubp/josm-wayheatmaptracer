@@ -1,0 +1,383 @@
+package org.openstreetmap.josm.plugins.wayheatmaptracer.service.review;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.awt.geom.Area;
+import java.awt.geom.Rectangle2D;
+import java.awt.image.BufferedImage;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.CancellationException;
+import org.junit.jupiter.api.Test;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewArea.Reason;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewArea.SupportedPortion;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanInput.ComparisonSupport;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanInput.Footprint;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanInput.HighwaySegment;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanInput.ScanSource;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanInput.TileIdentity;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanResult.Coverage;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.CancellationToken;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileAddress;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileGeneration;
+
+class HighwayGapDetectorTest {
+    private static final ReviewScanOptions STANDARD = new ReviewScanOptions(20, 6);
+
+    @Test void oneSceneSeparatesExplainedDeviationMissingAndWaiting() {
+        Scene one = displaced(30, 9);
+        assertPortion(one.scan(), Reason.SUSPICIOUS_DEVIATION, 24, 35);
+        assertTrue(one.scan(new ReviewScanOptions(35, 6)).areas().isEmpty());
+        assertTrue(one.scan(new ReviewScanOptions(20, 10)).areas().isEmpty());
+        assertTrue(displaced(30, 4).scan().areas().isEmpty());
+        assertTrue(displaced(16, 9).scan().areas().isEmpty());
+
+        Scene both = displaced(30, 9);
+        both.ridge(-16, -3, 16, -3, .52, 1.1);
+        assertPortion(both.scan(), Reason.MISSING_WAY, 24, 35);
+        both.road(2, -20, 6, 20, 6);
+        assertTrue(both.scan().areas().isEmpty());
+
+        Scene shoulder = displaced(30, 9);
+        shoulder.ridge(-16, -3, 16, -3, .33, 11);
+        assertPortion(shoulder.scan(), Reason.SUSPICIOUS_DEVIATION, 24, 35);
+
+        Scene missing = displaced(30, -9);
+        missing.unknown = missing.tiles.keySet().stream().filter(tile -> tile.y() == missing.tileY - 1).toList();
+        var waiting = missing.scan();
+        assertTrue(waiting.areas().isEmpty());
+        assertTrue(missing.contains(waiting, Coverage.UNKNOWN_IMAGERY, 1, -6));
+        assertFalse(missing.contains(waiting, Coverage.ASSESSED, 1, -6));
+        assertTrue(missing.contains(waiting, Coverage.ASSESSED, 1, -43));
+
+        Scene half = displaced(64, 9);
+        half.ridge(-31, -3, 0, -3, .55, 1.1);
+        var areas = half.scan();
+        var portions = portions(areas);
+        assertEquals(List.of(Reason.MISSING_WAY, Reason.SUSPICIOUS_DEVIATION),
+                portions.stream().map(SupportedPortion::reason).sorted().toList());
+        assertTrue(portions.stream().allMatch(p -> p.supportedLengthMetres() > 24 && p.supportedLengthMetres() < 37),
+                portions.toString());
+        assertEquals(1, areas.areas().size());
+    }
+
+    @Test void matchingUsesPhysicalStretchesAcrossTileAndWaySplits() {
+        for (Scene scene : List.of(new Scene(0, 0), new Scene(50, .35), new Scene(0, .5))) {
+            scene.ridge(-16, 9, 16, 9, 1, 1.15);
+            scene.road(1, 0, -11, 0, 23);
+            assertPortion(scene.scan(), Reason.MISSING_WAY, 26, 36);
+            scene.reverseTiles = true;
+            assertPortion(scene.scan(), Reason.MISSING_WAY, 26, 36);
+        }
+
+        Scene switchback = new Scene(0, .2);
+        double[][] path = {{-22, 0}, {18, 0}, {23, 1.7}, {25, 5}, {23, 8.3}, {18, 10}, {-22, 10}};
+        for (int i = 1; i < path.length; i++) {
+            double[] a = path[i - 1];
+            double[] b = path[i];
+            switchback.ridge(a[0], a[1], b[0], b[1], .85, 1.1);
+        }
+        assertPortion(switchback.scan(), Reason.MISSING_WAY, 77, 100);
+        for (int i = 1; i < path.length; i++) {
+            double[] a = path[i - 1];
+            double[] b = path[i];
+            switchback.road(10, a[0], a[1], b[0], b[1]);
+        }
+        assertTrue(switchback.scan().areas().isEmpty());
+        switchback.roads.clear();
+        for (int i = path.length - 1; i > 0; i--) {
+            double[] a = path[i];
+            double[] b = path[i - 1];
+            switchback.road(i, a[0], a[1], b[0], b[1]);
+        }
+        assertTrue(switchback.scan().areas().isEmpty());
+    }
+
+    @Test void supportDoesNotAddShortNoiseOrBridgeAHole() {
+        Scene gaps = new Scene(0, 0);
+        gaps.ridge(-32, 5, -17, 5, 1, 1.2);
+        gaps.ridge(-11, 5, 4, 5, 1, 1.2);
+        gaps.ridge(9, 5, 22, 5, 1, 1.2);
+        gaps.ridge(32, 5, 33, 5, 1, 1.2);
+        assertTrue(gaps.scan().areas().isEmpty());
+
+        Scene bands = new Scene(0, 0);
+        bands.flatBand(-30, 30, 0, 16);
+        assertTrue(bands.scan().areas().isEmpty());
+
+        Scene hole = new Scene(0, 0);
+        hole.ridge(-34, 5, 34, 5, 1, 1.1);
+        hole.hole = hole.box(-16, -3, 16, 12);
+        var result = hole.scan();
+        assertTrue(result.areas().isEmpty());
+        assertFalse(hole.contains(result, Coverage.ASSESSED, 0, 5));
+    }
+
+    @Test void groupsCloseParallelEvidenceOnlyAfterBothStretchesQualify() {
+        Scene parallel = new Scene(0, .25);
+        parallel.ridge(-20, 5, 20, 5, .9, 1.0);
+        parallel.ridge(-18, 7.75, 18, 7.75, .8, 1.0);
+        var grouped = parallel.scan();
+        assertEquals(1, grouped.areas().size());
+        assertEquals(2, grouped.areas().get(0).portions().size());
+
+        Scene perpendicular = new Scene(0, .25);
+        perpendicular.ridge(-30, 5, 0, 5, .9, 1.0);
+        perpendicular.ridge(2, 6, 2, 38, .8, 1.0);
+        assertEquals(2, perpendicular.scan().areas().size());
+    }
+
+    @Test void unpreparedAddressesDoNotUseTheDecodedTileCapacity() {
+        Scene partial = displaced(30, 9);
+        partial.unpreparedTiles = 65;
+        assertPortion(partial.scan(), Reason.SUSPICIOUS_DEVIATION, 24, 35);
+        assertEquals(4, partial.readCalls);
+    }
+
+    @Test void decodedTileCapacityRefusesWithCoverageBeforeReading() {
+        Scene tooMany = displaced(30, 9);
+        tooMany.unpreparedTiles = 65;
+        tooMany.extraTilesPrepared = true;
+        var result = tooMany.scan();
+        assertTrue(result.areas().isEmpty());
+        assertTrue(tooMany.contains(result, Coverage.CAPACITY, 0, 6));
+        assertFalse(tooMany.contains(result, Coverage.ASSESSED, 0, 6));
+        assertEquals(0, tooMany.readCalls);
+    }
+
+    @Test void nativePixelsTooCoarseToResolveTheComparisonAreUnassessed() {
+        int zoom = 13;
+        var source = new ScanSource(Scene.SOURCE.scope(), Scene.SOURCE.generation(), "hot", zoom);
+        var address = new ManagedTileAddress("all", "hot", zoom, 1 << (zoom - 1), 1 << (zoom - 1));
+        var identity = new TileIdentity(source, address, "a".repeat(64));
+        var region = new Footprint(new Area(new Rectangle2D.Double(.001, -.002, .002, .001)));
+        var empty = new Footprint(new Area());
+        var input = new ReviewScanInput(source, STANDARD, region, region, empty, empty, empty, empty,
+                Optional.of(HighwayGapDetector.comparisonSupport(STANDARD)), List.of(), java.util.Set.of(address),
+                Map.of(address, identity), "synthetic");
+        PreparedRasterReader reader = new PreparedRasterReader() {
+            @Override public Optional<TileIdentity> identify(ScanSource s, ManagedTileAddress a, CancellationToken t) {
+                throw new AssertionError("detect must read the frozen digest directly");
+            }
+
+            @Override public Optional<BufferedImage> read(TileIdentity id, CancellationToken t) {
+                return Optional.of(new BufferedImage(Scene.TILE, Scene.TILE, BufferedImage.TYPE_INT_RGB));
+            }
+        };
+        var result = new HighwayGapDetector().detect(input, reader, new CancellationToken());
+        assertTrue(result.coverage().get(Coverage.ASSESSED).area().isEmpty());
+        assertTrue(result.coverage().get(Coverage.UNKNOWN_COMPARISON_SUPPORT).area().contains(.002, -.0015));
+    }
+
+    @Test void refusesChangedDigestAndInadequateDeclaredSupport() {
+        Scene changed = displaced(30, 9);
+        changed.changed = changed.tiles.keySet().iterator().next();
+        var result = changed.scan();
+        assertTrue(result.areas().isEmpty());
+        assertTrue(changed.contains(result, Coverage.CHANGED_IMAGERY, 0, 6));
+
+        Scene insufficient = displaced(30, 9);
+        insufficient.support = new ComparisonSupport(1);
+        var unassessed = insufficient.scan();
+        assertTrue(unassessed.areas().isEmpty());
+        assertTrue(insufficient.contains(unassessed, Coverage.UNKNOWN_COMPARISON_SUPPORT, 0, 6));
+
+        assertEquals(HighwayGapDetector.comparisonSupport(STANDARD),
+                HighwayGapDetector.comparisonSupport(new ReviewScanOptions(200, 6)));
+        assertTrue(HighwayGapDetector.comparisonSupport(new ReviewScanOptions(20, 10)).requiredHaloMetres()
+                > HighwayGapDetector.comparisonSupport(STANDARD).requiredHaloMetres());
+    }
+
+    @Test void cancelledTileReadAbortsBeforeStartingAnotherTile() {
+        Scene scene = displaced(30, 9);
+        scene.cancelFirstRead = true;
+        assertThrows(CancellationException.class, scene::scan);
+        assertEquals(1, scene.readCalls);
+    }
+
+    private static Scene displaced(double length, double separation) {
+        Scene scene = new Scene(0, 0);
+        double mapped = separation < 0 ? 3 : -3;
+        scene.road(1, -length / 2 - 6, mapped, length / 2 + 6, mapped);
+        scene.ridge(-length / 2, mapped + separation, length / 2, mapped + separation, .95, 1.1);
+        return scene;
+    }
+
+    private static void assertPortion(ReviewScanResult result, Reason reason, double low, double high) {
+        var portions = portions(result);
+        assertEquals(1, portions.size(), portions.toString());
+        assertEquals(reason, portions.get(0).reason());
+        double length = portions.get(0).supportedLengthMetres();
+        assertTrue(length >= low && length <= high, () -> "Expected length " + low + " to " + high + ", got " + length);
+    }
+
+    private static List<SupportedPortion> portions(ReviewScanResult result) {
+        return result.areas().stream().flatMap(area -> area.portions().stream()).toList();
+    }
+
+    private static final class Scene implements PreparedRasterReader {
+        private static final int ZOOM = 17;
+        private static final int TILE = 512;
+        private static final double CIRCUMFERENCE = 40_075_016.6856;
+        private static final double GRID = (1L << ZOOM) * (double) TILE;
+        private static final int TILE_X = 1 << (ZOOM - 1);
+        private static final ScanSource SOURCE = new ScanSource(
+                new ReviewScanInput.FeatureScope("synthetic", "review", "all"),
+                new ManagedTileGeneration(1), "hot", ZOOM);
+        final int tileY;
+        final double originX;
+        final double originY;
+        final double pitch;
+        final Map<ManagedTileAddress, BufferedImage> tiles = new LinkedHashMap<>();
+        final List<HighwaySegment> roads = new ArrayList<>();
+        List<ManagedTileAddress> unknown = List.of();
+        ManagedTileAddress changed;
+        Area hole = new Area();
+        ComparisonSupport support;
+        boolean reverseTiles;
+        boolean cancelFirstRead;
+        int readCalls;
+        int unpreparedTiles;
+        boolean extraTilesPrepared;
+
+        Scene(double latitude, double pixelPhase) {
+            double sin = Math.sin(Math.toRadians(latitude));
+            double worldY = GRID * (.5 - Math.log((1 + sin) / (1 - sin)) / (4 * Math.PI));
+            tileY = (int) Math.round(worldY / TILE);
+            originX = TILE_X * TILE + pixelPhase;
+            originY = tileY * TILE + pixelPhase;
+            pitch = CIRCUMFERENCE * Math.cos(Math.toRadians(lat(tileY * TILE))) / GRID;
+            for (int y = tileY - 1; y <= tileY; y++) {
+                for (int x = TILE_X - 1; x <= TILE_X; x++) {
+                    tiles.put(new ManagedTileAddress("all", "hot", ZOOM, x, y),
+                            new BufferedImage(TILE, TILE, BufferedImage.TYPE_INT_RGB));
+                }
+            }
+        }
+
+        void road(long id, double x0, double y0, double x1, double y1) {
+            roads.add(new HighwaySegment(id, roads.size(), lon(originX + x0 / pitch), lat(originY - y0 / pitch),
+                    lon(originX + x1 / pitch), lat(originY - y1 / pitch)));
+        }
+
+        void ridge(double x0, double y0, double x1, double y1, double strength, double width) {
+            paint(Math.min(x0, x1) - width, Math.min(y0, y1) - width,
+                    Math.max(x0, x1) + width, Math.max(y0, y1) + width, (x, y) -> {
+                        double dx = x1 - x0;
+                        double dy = y1 - y0;
+                        double fraction = Math.max(0, Math.min(1, ((x - x0) * dx + (y - y0) * dy) / (dx * dx + dy * dy)));
+                        double distance = Math.hypot(x - x0 - fraction * dx, y - y0 - fraction * dy);
+                        return strength * Math.max(0, 1 - distance / width);
+                    });
+        }
+
+        void flatBand(double west, double east, double south, double north) {
+            paint(west, south, east, north, (x, y) -> x >= west && x < east && y >= south && y < north ? 1 : 0);
+        }
+
+        private void paint(double west, double south, double east, double north, Signal signal) {
+            for (int iy = (int) Math.floor(originY - north / pitch); iy <= (int) (originY - south / pitch); iy++) {
+                for (int ix = (int) Math.floor(originX + west / pitch); ix <= (int) (originX + east / pitch); ix++) {
+                    BufferedImage image = tiles.get(new ManagedTileAddress("all", "hot", ZOOM, ix / TILE, iy / TILE));
+                    int pixel = (int) Math.round(255 * signal.value((ix + .5 - originX) * pitch,
+                            (originY - iy - .5) * pitch));
+                    int old = image.getRGB(ix % TILE, iy % TILE) & 255;
+                    image.setRGB(ix % TILE, iy % TILE, Math.max(old, pixel) * 0x010101);
+                }
+            }
+        }
+
+        ReviewScanResult scan() {
+            return scan(STANDARD);
+        }
+
+        ReviewScanResult scan(ReviewScanOptions options) {
+            Area downloaded = box(-72, -69, 72, 69);
+            downloaded.subtract(hole);
+            Area unknownImagery = new Area();
+            for (var address : unknown) {
+                double south = lat((address.y() + 1) * TILE);
+                double west = lon(address.x() * TILE);
+                unknownImagery.add(new Area(new Rectangle2D.Double(west, south,
+                        lon((address.x() + 1) * TILE) - west, lat(address.y() * TILE) - south)));
+            }
+            var outside = new ArrayList<ManagedTileAddress>();
+            for (int i = 0; i < unpreparedTiles; i++) {
+                var address = new ManagedTileAddress("all", "hot", ZOOM, TILE_X + 3 + 2 * i, tileY);
+                outside.add(address);
+                double west = lon(address.x() * TILE);
+                double east = lon((address.x() + 1) * TILE);
+                double south = lat((tileY + 1) * TILE);
+                double north = lat(tileY * TILE);
+                Area tile = new Area(new Rectangle2D.Double(west, south, east - west, north - south));
+                if (!extraTilesPrepared) unknownImagery.add(tile);
+                downloaded.add(tile);
+            }
+            unknownImagery.intersect(downloaded);
+            Area assessable = new Area(downloaded);
+            assessable.subtract(unknownImagery);
+            var addresses = tiles.keySet().stream().sorted(reverseTiles
+                    ? Comparator.comparingInt(ManagedTileAddress::x).thenComparingInt(ManagedTileAddress::y).reversed()
+                    : Comparator.comparingInt(ManagedTileAddress::y).thenComparingInt(ManagedTileAddress::x)).toList();
+            Map<ManagedTileAddress, TileIdentity> manifest = new LinkedHashMap<>();
+            for (var address : addresses) {
+                if (!unknown.contains(address)) {
+                    manifest.put(address, new TileIdentity(SOURCE, address, "a".repeat(64)));
+                }
+            }
+            if (extraTilesPrepared) {
+                for (var address : outside) manifest.put(address, new TileIdentity(SOURCE, address, "a".repeat(64)));
+            }
+            Footprint empty = new Footprint(new Area());
+            var eligible = new java.util.LinkedHashSet<>(addresses);
+            eligible.addAll(outside);
+            var input = new ReviewScanInput(SOURCE, options, new Footprint(downloaded), new Footprint(assessable),
+                    new Footprint(unknownImagery), empty, empty, empty,
+                    Optional.of(support == null ? HighwayGapDetector.comparisonSupport(options) : support),
+                    roads, eligible, manifest, "synthetic");
+            return new HighwayGapDetector().detect(input, this, new CancellationToken());
+        }
+
+        Area box(double west, double south, double east, double north) {
+            double lon = lon(originX + west / pitch);
+            double lat = lat(originY - south / pitch);
+            return new Area(new Rectangle2D.Double(lon, lat,
+                    lon(originX + east / pitch) - lon, lat(originY - north / pitch) - lat));
+        }
+
+        boolean contains(ReviewScanResult result, Coverage coverage, double x, double y) {
+            Footprint footprint = result.coverage().getOrDefault(coverage, new Footprint(new Area()));
+            return footprint.area().contains(lon(originX + x / pitch), lat(originY - y / pitch));
+        }
+
+        @Override public Optional<TileIdentity> identify(ScanSource source, ManagedTileAddress address, CancellationToken token) {
+            throw new AssertionError("detect must read the frozen digest directly");
+        }
+
+        @Override public Optional<BufferedImage> read(TileIdentity identity, CancellationToken token) {
+            readCalls++;
+            if (cancelFirstRead) token.cancel();
+            return identity.address().equals(changed) || !identity.sha256().equals("a".repeat(64))
+                    ? Optional.empty() : Optional.of(tiles.get(identity.address()));
+        }
+
+        private static double lon(double pixel) {
+            return pixel / GRID * 360 - 180;
+        }
+
+        private static double lat(double pixel) {
+            return Math.toDegrees(Math.atan(Math.sinh(Math.PI * (1 - 2 * pixel / GRID))));
+        }
+    }
+
+    @FunctionalInterface private interface Signal {
+        double value(double x, double y);
+    }
+}
