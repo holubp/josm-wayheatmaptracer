@@ -3,11 +3,14 @@ package org.openstreetmap.josm.plugins.wayheatmaptracer;
 import java.awt.Component;
 import java.awt.Container;
 import java.awt.GraphicsEnvironment;
+import java.awt.Point;
 import java.awt.Robot;
 import java.awt.Window;
 import java.awt.event.ActionEvent;
 import java.awt.event.InputEvent;
 import java.awt.event.KeyEvent;
+import java.awt.event.MouseAdapter;
+import java.awt.event.MouseEvent;
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
 import java.lang.management.ManagementFactory;
@@ -26,6 +29,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Predicate;
 import java.util.regex.Pattern;
@@ -305,8 +309,11 @@ public final class MissingHighwayGuiSmokeMain {
         edt(() -> { map.zoomTo(missing.viewport()); return null; });
         require(edt(() -> !visible(map, deviation.ridge())), "Deviation row was not off-screen");
         clickRow(robot, panel, MissingHighwayGuiSmokeMain::deviationRow);
-        await("clicked row centred and highlighted", () -> visible(map, deviation.ridge()) && !visible(map, missing.ridge())
-                && map.getTemporaryLayers().stream().anyMatch(HighwayReviewDialog.MapHighlight.class::isInstance));
+        await("physical click selected the deviation row", () -> selected(panel, SUSPICIOUS_DEVIATIONS));
+        await("selected deviation row attached the geographic highlight",
+                () -> map.getTemporaryLayers().stream().anyMatch(HighwayReviewDialog.MapHighlight.class::isInstance));
+        await("selected deviation row brought it into view and left missing way off-screen",
+                () -> visible(map, deviation.ridge()) && !visible(map, missing.ridge()));
         passed(run, Check.OUTSIDE_VIEWPORT_CLICK_AND_HIGHLIGHT);
 
         edt(() -> { map.zoomTo(missing.viewport()); return null; });
@@ -561,22 +568,45 @@ public final class MissingHighwayGuiSmokeMain {
     }
 
     private static void clickRow(Robot robot, HighwayReviewDialog panel, Predicate<String> matches) throws Exception {
-        var point = edt(() -> {
+        var received = new AtomicBoolean();
+        var target = edt(() -> {
             JList<?> rows = rows(panel);
             int index = 0;
             while (index < rows.getModel().getSize() && !matches.test(rows.getModel().getElementAt(index).toString())) index++;
             require(index < rows.getModel().getSize(), "Target row missing");
             rows.ensureIndexIsVisible(index);
             var cell = rows.getCellBounds(index, index);
-            var pointOnScreen = rows.getLocationOnScreen();
-            pointOnScreen.translate(cell.x + Math.min(24, cell.width / 2), cell.y + cell.height / 2);
-            return pointOnScreen;
+            var clippedCell = cell.intersection(rows.getVisibleRect());
+            require(rows.isShowing() && !clippedCell.isEmpty(),
+                    "Target row is clipped: cell=" + cell + ", visible list=" + rows.getVisibleRect());
+            var point = new Point(clippedCell.x + Math.min(24, clippedCell.width / 2),
+                    clippedCell.y + clippedCell.height / 2);
+            SwingUtilities.convertPointToScreen(point, rows);
+            var listener = new MouseAdapter() {
+                @Override public void mouseReleased(MouseEvent event) {
+                    if (SwingUtilities.isLeftMouseButton(event) && cell.contains(event.getPoint())) {
+                        received.set(true);
+                    }
+                }
+            };
+            rows.addMouseListener(listener);
+            return new RowClick(rows, point, listener);
         });
-        robot.mouseMove(point.x, point.y);
-        robot.mousePress(InputEvent.BUTTON1_DOWN_MASK);
-        robot.mouseRelease(InputEvent.BUTTON1_DOWN_MASK);
-        robot.waitForIdle();
+        try {
+            robot.mouseMove(target.point().x, target.point().y);
+            robot.mousePress(InputEvent.BUTTON1_DOWN_MASK);
+            robot.mouseRelease(InputEvent.BUTTON1_DOWN_MASK);
+            robot.waitForIdle();
+            require(received.get(), "Robot did not deliver a left-button release to the visible review row");
+        } finally {
+            edt(() -> {
+                target.list().removeMouseListener(target.listener());
+                return null;
+            });
+        }
     }
+
+    private record RowClick(JList<?> list, Point point, MouseAdapter listener) { }
 
     private static boolean selected(HighwayReviewDialog panel, String reason) {
         Object selected = rows(panel).getSelectedValue();

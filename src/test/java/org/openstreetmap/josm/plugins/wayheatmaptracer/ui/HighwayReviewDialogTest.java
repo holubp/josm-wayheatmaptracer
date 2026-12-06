@@ -225,6 +225,71 @@ class HighwayReviewDialogTest {
         list.dispatchEvent(new java.awt.event.MouseEvent(list, java.awt.event.MouseEvent.MOUSE_CLICKED, now + 2, 0, x, y, 1, false, java.awt.event.MouseEvent.BUTTON1));
     }
 
+    @Test void narrowNativeDockKeepsFindingsAndReviewActionsVisible() throws Exception {
+        var previousPreferences = org.openstreetmap.josm.spi.preferences.Config.getPref();
+        org.openstreetmap.josm.spi.preferences.Config.setPreferencesInstance(
+                new org.openstreetmap.josm.spi.preferences.MemoryPreferences());
+        try {
+            javax.swing.SwingUtilities.invokeAndWait(() -> {
+                var dialog = new HighwayReviewDialog.Panel(new Recording(),
+                        new org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanOptions(20, 6));
+                var footprint = new Footprint(new Area(new Rectangle2D.Double(14, 49, .01, .01)));
+                var area = new FeatureScope("test", "test", "ride");
+                var missing = new Row(new AreaKey("missing"), area, ReviewStatus.TO_REVIEW,
+                        footprint, Set.of(Reason.MISSING_WAY), List.of());
+                var deviation = new Row(new AreaKey("deviation"), area, ReviewStatus.TO_REVIEW,
+                        footprint, Set.of(Reason.SUSPICIOUS_DEVIATION), List.of());
+                var empty = new Footprint(new Area());
+                var allowed = org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewSourceCapabilities.Permission.allow();
+                var capability = new org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewSourceCapabilities(
+                        allowed, allowed, allowed);
+                dialog.update(new View(Optional.of(capability), ScanState.COMPLETE, Failure.NONE,
+                        ReviewTilePreparation.State.READY, ReviewTilePreparation.Reason.NONE,
+                        footprint, footprint, empty, footprint, empty,
+                        Map.of(Coverage.ASSESSED, footprint, Coverage.BOUNDARY_MARGIN, footprint), false,
+                        List.of(missing, deviation), List.of(), Optional.of(deviation),
+                        new Actions(true, true, false, false, true, true, true)));
+                dialog.setSize(260, 320);
+                layoutTree(dialog);
+                var rows = child(dialog, javax.swing.JList.class, list -> list.getModel().getSize() == 2);
+                for (int index = 0; index < 2; index++) {
+                    var cell = rows.getCellBounds(index, index);
+                    var target = new java.awt.Point(cell.x + Math.min(24, cell.width / 2), cell.y + cell.height / 2);
+                    assertTrue(rows.getVisibleRect().contains(target), "Finding must be clickable in the dock: " + index);
+                }
+                for (String action : List.of("Prepare imagery", "Scan for missing paths", "Previous", "Next", "Ignore", "Done",
+                        "To review", "Clear statuses in downloaded area", "Clear all statuses")) {
+                    var button = child(dialog, javax.swing.JButton.class, value -> action.equals(value.getText()));
+                    assertTrue(button.getVisibleRect().contains(button.getWidth() / 2, button.getHeight() / 2),
+                            "Review action must be reachable in the dock: " + action);
+                }
+            });
+        } finally {
+            if (previousPreferences != null) {
+                org.openstreetmap.josm.spi.preferences.Config.setPreferencesInstance(previousPreferences);
+            }
+        }
+    }
+
+    private static void layoutTree(java.awt.Container parent) {
+        parent.doLayout();
+        for (var component : parent.getComponents()) {
+            if (component instanceof java.awt.Container child) layoutTree(child);
+        }
+    }
+
+    private static <T extends java.awt.Component> T child(java.awt.Container parent, Class<T> type,
+            java.util.function.Predicate<T> matches) {
+        for (var component : parent.getComponents()) {
+            if (type.isInstance(component) && matches.test(type.cast(component))) return type.cast(component);
+            if (component instanceof java.awt.Container container) {
+                T nested = child(container, type, matches);
+                if (nested != null) return nested;
+            }
+        }
+        return null;
+    }
+
     @Test void nativeDialogTitleIconResolvesFromPluginResources() {
         var preferences = org.openstreetmap.josm.spi.preferences.Config.getPref();
         org.openstreetmap.josm.spi.preferences.Config.setPreferencesInstance(new org.openstreetmap.josm.spi.preferences.MemoryPreferences());

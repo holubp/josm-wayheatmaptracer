@@ -2,7 +2,9 @@ package org.openstreetmap.josm.plugins.wayheatmaptracer.ui;
 
 import java.awt.BorderLayout;
 import java.awt.Component;
+import java.awt.Dimension;
 import java.awt.FlowLayout;
+import java.awt.GridLayout;
 import java.util.Optional;
 import javax.swing.*;
 import javax.swing.text.JTextComponent;
@@ -48,7 +50,7 @@ public final class HighwayReviewDialog extends ToggleDialog {
         this.operations = operations;
         this.map = map;
         panel = new Panel(operations, options);
-        createLayout(panel, true, java.util.List.of());
+        createLayout(panel, false, java.util.List.of());
     }
 
     /** Publish the latest immutable owner view on the EDT. */
@@ -136,11 +138,12 @@ public final class HighwayReviewDialog extends ToggleDialog {
             this.operations = operations;
             minimum = distanceSpinner(options.minimumOutsideLengthMetres());
             tolerance = distanceSpinner(options.highwayToleranceMetres());
-            JPanel controls = new JPanel(); controls.setLayout(new BoxLayout(controls, BoxLayout.Y_AXIS));
+            JPanel controls = new JPanel();
+            controls.setLayout(new BoxLayout(controls, BoxLayout.Y_AXIS));
             controls.add(line(new JLabel("Minimum outside length (m)"), minimum));
             controls.add(line(new JLabel("Highway tolerance (m)"), tolerance));
-            controls.add(line(prepare, cancelPreparation)); controls.add(preparation);
-            controls.add(line(scan, covered, cancelScan)); controls.add(scanState); controls.add(scope); controls.add(coverage); controls.add(permission);
+            controls.add(buttonRow(cancelPreparation, cancelScan));
+            controls.add(covered);
             JComboBox<String> filter = new JComboBox<>(new String[]{"To review", "All", "Ignored", "Done"});
             controls.add(line(new JLabel("Show"), filter));
             coverageMode.addItem("No coverage overlay");
@@ -148,13 +151,30 @@ public final class HighwayReviewDialog extends ToggleDialog {
             coverageMode.addItem("Scan uncovered");
             for (Coverage reason : Coverage.values()) coverageMode.addItem("Scan: " + coverageLabel(reason));
             controls.add(line(new JLabel("Coverage overlay"), coverageMode));
+            controls.add(coverage);
+            controls.add(new JLabel("Magenta: missing; cyan: deviation; amber: review area; blue: selected coverage"));
+            controls.add(new JLabel("Use the configured JOSM review shortcuts"));
             coverageMode.addActionListener(e -> updateCoverage());
-            add(controls, BorderLayout.NORTH); add(new JScrollPane(rows), BorderLayout.CENTER);
-            JPanel actions = new JPanel(); actions.setLayout(new BoxLayout(actions, BoxLayout.Y_AXIS));
+            var secondary = new JScrollPane(controls);
+            secondary.setPreferredSize(new Dimension(0, 78));
+
+            JPanel header = new JPanel();
+            header.setLayout(new BoxLayout(header, BoxLayout.Y_AXIS));
+            header.add(buttonRow(prepare, scan));
+            header.add(preparation);
+            header.add(scanState);
+            header.add(scope);
+            header.add(permission);
+            header.add(secondary);
+            add(header, BorderLayout.NORTH);
+
+            add(new JScrollPane(rows), BorderLayout.CENTER);
+            JPanel actions = new JPanel(new GridLayout(0, 1, 0, 2));
             JButton previous = new JButton("Previous"), next = new JButton("Next");
-            actions.add(line(previous, next, ignored, done, reopen)); actions.add(line(clearArea, clearAll));
-            actions.add(new JLabel("Magenta: missing; cyan: deviation; amber: review area; blue: selected coverage"));
-            actions.add(new JLabel("Use the configured JOSM review shortcuts"));
+            actions.add(buttonRow(previous, next));
+            actions.add(buttonRow(ignored, done, reopen));
+            actions.add(clearArea);
+            actions.add(clearAll);
             add(actions, BorderLayout.SOUTH);
             prepare.addActionListener(e -> operations.prepare()); cancelPreparation.addActionListener(e -> operations.cancelPreparation());
             scan.addActionListener(e -> operations.scan(ScanMode.FULL)); covered.addActionListener(e -> operations.scan(ScanMode.COVERED_ONLY));
@@ -202,6 +222,11 @@ public final class HighwayReviewDialog extends ToggleDialog {
             JSpinner spinner = new JSpinner(model);
             ((JSpinner.DefaultEditor) spinner.getEditor()).getTextField().setColumns(8);
             return spinner;
+        }
+        private static JPanel buttonRow(JButton... buttons) {
+            JPanel row = new JPanel(new GridLayout(1, 0, 2, 0));
+            for (JButton button : buttons) row.add(button);
+            return row;
         }
         private static JPanel line(Component... components) {
             JPanel result = new JPanel(new FlowLayout(FlowLayout.LEADING));
