@@ -1,9 +1,9 @@
 # G011 — Missing-highway review in JOSM
 
 - **Implementation status:** NOT IMPLEMENTED
-- **Execution state:** READY
+- **Execution state:** ACTIVE
 - **Created / updated:** 2026-12-06
-- **Selected for execution:** No
+- **Selected for execution:** Yes
 - **Coordinator:** Sol 6.2 medium
 
 ## Objective
@@ -26,7 +26,7 @@ reset. The workflow preserves normal tracing, OSM data and JOSM history.
   is the checkpoint for task status, revisions, evidence and next actions.
 - RC23 `96497d2a` was the planning baseline. Confirm the current integration
   base before creating worktrees. The primary checkout has unrelated work.
-  At this checkpoint all seven implementation tasks are pending.
+  Tasks 1 and 2 are in progress in separate worktrees. See the ledger.
 
 ## Completion criteria
 
