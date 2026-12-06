@@ -26,15 +26,17 @@ reset. The workflow preserves normal tracing, OSM data and JOSM history.
   is the checkpoint for task status, revisions, evidence and next actions.
 - RC23 `96497d2a` was the planning baseline. Confirm the current integration
   base before creating worktrees. The primary checkout has unrelated work.
-  Tasks 1–5 and the local source adapter are integrated. The manual
-  controller and panel are in progress. See the ledger for revisions,
-  verification and open host and source evidence.
+  Tasks 1–6 are integrated, including the manual controller and native
+  panel. Candidate `352b94fb` passed 73 focused local tests and built a
+  JAR. Task 7 still needs the hosted public and native JOSM receipts,
+  closure of the inconclusive Legacy tracker timing check, and live
+  source, OSM coverage and mapper evidence. See the ledger for details.
 
 ## Completion criteria
 
-- [ ] Shared original tiles, immutable downloaded-area snapshots and
+- [x] Shared original tiles, immutable downloaded-area snapshots and
   bounded imagery preparation pass the tile, coverage and provider tests.
-- [ ] The detector implements both metre settings and both review labels.
+- [x] The detector implements both metre settings and both review labels.
   The manual scan, panel, navigation, persistence and both resets pass
   their focused and integrated checks.
 - [ ] The exact candidate JAR passes public validation and the headed
