@@ -1,6 +1,7 @@
 package org.openstreetmap.josm.plugins.wayheatmaptracer.tile;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -43,33 +44,50 @@ public final class ManagedTileCache {
      * @return validated cache result, or empty when absent/corrupt
      */
     public Optional<TileFetchResult> read(TileRequest request) {
-        Path file = path(request.generation(), request.address());
+        return readValidated(request.generation(), request.address(), true).map(tile ->
+            new TileFetchResult(request.address(), request.generation(), request.purpose(),
+                TileFetchStatus.SUCCESS_DISK_CACHE, tile.decoded().image(), tile.bytes(), 200, "image/png", null, 0,
+                null, tile.decoded().quality(), "", ""));
+    }
+
+    Optional<PreparedTile> readPrepared(ManagedTileGeneration generation, ManagedTileAddress address) {
+        return readValidated(generation, address, false).map(tile ->
+            new PreparedTile(address, generation, tile.decoded().quality().sha256(), tile.bytes()));
+    }
+
+    private Optional<CachedPng> readValidated(ManagedTileGeneration generation, ManagedTileAddress address,
+        boolean removeInvalid) {
+        Path file = path(generation, address);
         if (!Files.isRegularFile(file)) {
             return Optional.empty();
         }
         try {
-            if (Files.size(file) > maximumBodyBytes) {
-                Files.deleteIfExists(file);
-                return Optional.empty();
+            byte[] bytes;
+            boolean overLimit;
+            try (InputStream stream = Files.newInputStream(file)) {
+                bytes = stream.readNBytes(maximumBodyBytes);
+                overLimit = stream.read() != -1;
             }
-            byte[] bytes = Files.readAllBytes(file);
-            DecodedTile decoded = classifier.decodeAndClassify(request.address(), "image/png", bytes);
-            if (!decoded.usable()) {
-                Files.deleteIfExists(file);
-                return Optional.empty();
+            if (!overLimit) {
+                DecodedTile decoded = classifier.decodeAndClassify(address, "image/png", bytes);
+                if (decoded.usable()) {
+                    return Optional.of(new CachedPng(bytes, decoded));
+                }
             }
-            return Optional.of(new TileFetchResult(request.address(), request.generation(), request.purpose(),
-                TileFetchStatus.SUCCESS_DISK_CACHE, decoded.image(), bytes, 200, "image/png", null, 0,
-                null, decoded.quality(), "", ""));
-        } catch (IOException ex) {
+        } catch (IOException ignored) {
+            // Unreadable entries are unavailable.
+        }
+        if (removeInvalid) {
             try {
                 Files.deleteIfExists(file);
             } catch (IOException ignored) {
                 // A later request can retry validation; never expose path details.
             }
-            return Optional.empty();
         }
+        return Optional.empty();
     }
+
+    private record CachedPng(byte[] bytes, DecodedTile decoded) { }
 
     /**
      * Atomically writes one already validated positive tile.

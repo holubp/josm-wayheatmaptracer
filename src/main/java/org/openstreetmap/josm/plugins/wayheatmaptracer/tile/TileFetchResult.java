@@ -29,6 +29,7 @@ public final class TileFetchResult {
     private final TileQuality quality;
     private final String reasonCode;
     private final String message;
+    private final boolean confirmedSpatialAbsence;
 
     /**
      * Creates one controlled safe tile result.
@@ -52,6 +53,14 @@ public final class TileFetchResult {
         TileFetchStatus status, BufferedImage image, byte[] encodedBytes, int httpStatus, String contentType,
         Duration elapsed, int attempts, Instant retryNotBefore, TileQuality quality, String reasonCode,
         String message) {
+        this(address, generation, purpose, status, image, encodedBytes, httpStatus, contentType, elapsed,
+            attempts, retryNotBefore, quality, reasonCode, message, false);
+    }
+
+    TileFetchResult(ManagedTileAddress address, ManagedTileGeneration generation, TilePurpose purpose,
+        TileFetchStatus status, BufferedImage image, byte[] encodedBytes, int httpStatus, String contentType,
+        Duration elapsed, int attempts, Instant retryNotBefore, TileQuality quality, String reasonCode,
+        String message, boolean confirmedSpatialAbsence) {
         this.address = Objects.requireNonNull(address, "address");
         this.generation = Objects.requireNonNull(generation, "generation");
         this.purpose = Objects.requireNonNull(purpose, "purpose");
@@ -66,6 +75,7 @@ public final class TileFetchResult {
         this.quality = quality == null ? TileQuality.unavailable(status.name().toLowerCase()) : quality;
         this.reasonCode = sanitizeReasonCode(reasonCode);
         this.message = message == null ? "" : message;
+        this.confirmedSpatialAbsence = confirmedSpatialAbsence && status == TileFetchStatus.NO_TILE;
     }
 
     /** Returns the tile identity.
@@ -117,10 +127,14 @@ public final class TileFetchResult {
      * @return true when a validated image is available */
     public boolean usable() { return status.usable() && image != null; }
 
+    /** Returns whether this absence is eligible for display-only transparency. */
+    public boolean confirmedSpatialAbsence() { return confirmedSpatialAbsence; }
+
     /** Returns a copy with a cache-hit status and requesting purpose. */
     TileFetchResult as(TileFetchStatus replacement, TilePurpose requestedPurpose) {
         return new TileFetchResult(address, generation, requestedPurpose, replacement, image, encodedBytes,
-            httpStatus, contentType, elapsed, attempts, retryNotBefore, quality, reasonCode, message);
+            httpStatus, contentType, elapsed, attempts, retryNotBefore, quality, reasonCode, message,
+            confirmedSpatialAbsence);
     }
 
     @Override

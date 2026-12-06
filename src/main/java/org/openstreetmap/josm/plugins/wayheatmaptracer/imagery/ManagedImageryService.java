@@ -7,8 +7,12 @@ import org.openstreetmap.josm.gui.MainApplication;
 import org.openstreetmap.josm.gui.layer.ImageryLayer;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.config.PluginPreferences;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.ManagedHeatmapConfig;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.CredentialSnapshot;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileAddress;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileGeneration;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileRuntime;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileUrlBuilder;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.TileFetchCoordinator;
 
 /**
  * Creates and locates the plugin-managed Strava heatmap TMS layer.
@@ -35,23 +39,28 @@ public final class ManagedImageryService {
             throw new IllegalStateException("Managed heatmap access values are incomplete.");
         }
 
-        findManagedLayer().ifPresent(layer -> MainApplication.getLayerManager().removeLayer(layer));
+        ManagedHeatmapLayer layer = createManagedLayer(config, ManagedTileRuntime.initialize(config));
+        findManagedLayer().ifPresent(existing -> MainApplication.getLayerManager().removeLayer(existing));
+        MainApplication.getLayerManager().addLayer(layer);
+        return layer;
+    }
 
+    static ManagedHeatmapLayer createManagedLayer(ManagedHeatmapConfig config, TileFetchCoordinator coordinator) {
         String activity = sanitizeOption(config.activity(), "all");
         String color = sanitizeOption(config.color(), "hot");
+        var generation = new ManagedTileGeneration(Math.max(0L, config.cacheBuster()));
+        var sourceAddress = new ManagedTileAddress(activity, color, 0, 0, 0);
         ImageryInfo info = new ImageryInfo(
             MANAGED_LAYER_NAME + " (" + activity + "/" + color + ")",
-            URL_BUILDER.buildJosmTemplate(activity, color,
-                new ManagedTileGeneration(Math.max(0L, config.cacheBuster()))),
+            URL_BUILDER.buildJosmTemplate(activity, color, generation),
             "tms",
             null,
-            config.toCookieHeader(),
+            null,
             MANAGED_LAYER_ID
         );
         info.setDefaultMaxZoom(15);
-        ImageryLayer layer = new ManagedHeatmapLayer(info);
-        MainApplication.getLayerManager().addLayer(layer);
-        return layer;
+        return new ManagedHeatmapLayer(info, new ManagedHeatmapLayer.DisplaySource(
+            sourceAddress, generation, CredentialSnapshot.fromConfig(config), coordinator));
     }
 
     /**

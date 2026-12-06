@@ -81,10 +81,7 @@ public final class TileDecoderClassifier {
                 if (((argb >>> 24) & 0xff) > 16) {
                     nonTransparent++;
                 }
-                int red = (argb >>> 16) & 0xff;
-                int green = (argb >>> 8) & 0xff;
-                int blue = argb & 0xff;
-                if (RenderedHeatmapSampler.colorIntensity(red, green, blue, address.color()) > 0.16) {
+                if (hasVisibleHeat(argb, address.color())) {
                     heatPixels++;
                 }
                 sampledColors.add(argb);
@@ -93,8 +90,14 @@ public final class TileDecoderClassifier {
         int samples = Math.max(1, (image.getWidth() / 8) * (image.getHeight() / 8));
         double opaqueRatio = nonTransparent / (double) samples;
         double heatCoverage = heatPixels / (double) samples;
-        boolean placeholder = opaqueRatio > 0.92 && heatCoverage < 0.003 && sampledColors.size() <= 24;
-        String label = placeholder ? "placeholder-suspected" : heatCoverage == 0.0 ? "empty-valid" : "valid";
+        boolean possiblePlaceholder = opaqueRatio > 0.92 && heatCoverage < 0.003 && sampledColors.size() <= 24;
+        if (heatPixels == 0 || possiblePlaceholder) {
+            // The sampled grid can miss a ridge completely. Check all pixels before assigning absence.
+            heatPixels = countHeatPixels(image, address.color());
+            heatCoverage = heatPixels / (double) (image.getWidth() * image.getHeight());
+        }
+        boolean placeholder = possiblePlaceholder && heatPixels == 0;
+        String label = placeholder ? "placeholder-suspected" : heatPixels == 0 ? "empty-valid" : "valid";
         TileQuality quality = new TileQuality(label, image.getWidth(), image.getHeight(), opaqueRatio,
             heatCoverage, sampledColors.size(), sha256(body));
         if (placeholder) {
@@ -102,6 +105,25 @@ public final class TileDecoderClassifier {
                 "placeholder", "The tile looked like an authentication or error placeholder.");
         }
         return new DecodedTile(TileFetchStatus.SUCCESS_NETWORK, image, quality, "", "");
+    }
+
+    private static int countHeatPixels(BufferedImage image, String color) {
+        int count = 0;
+        int[] row = new int[image.getWidth()];
+        for (int y = 0; y < image.getHeight(); y++) {
+            image.getRGB(0, y, row.length, 1, row, 0, row.length);
+            for (int argb : row) {
+                if (hasVisibleHeat(argb, color)) count++;
+            }
+        }
+        return count;
+    }
+
+    private static boolean hasVisibleHeat(int argb, String color) {
+        int red = (argb >>> 16) & 0xff;
+        int green = (argb >>> 8) & 0xff;
+        int blue = argb & 0xff;
+        return (argb >>> 24) > 16 && RenderedHeatmapSampler.colorIntensity(red, green, blue, color) > 0.16;
     }
 
     private DecodedTile failure(TileFetchStatus status, String code, String message) {

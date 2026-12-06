@@ -38,7 +38,7 @@ public final class TileFetchCoordinator implements AutoCloseable {
     private final ConcurrentHashMap<Long, TileFetchStatus> authBlocked = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, Instant> rateLimited = new ConcurrentHashMap<>();
     private final MemoryCache memoryCache;
-    private final ArrayDeque<TileFetchResult> recentResults = new ArrayDeque<>();
+    private final ArrayDeque<ResultSummary> recentResults = new ArrayDeque<>();
     private final AtomicBoolean closed = new AtomicBoolean();
     private final AtomicLong sequence = new AtomicLong();
     private final AtomicInteger admitted = new AtomicInteger();
@@ -138,9 +138,9 @@ public final class TileFetchCoordinator implements AutoCloseable {
                 return completedObserved(memory.as(TileFetchStatus.SUCCESS_MEMORY_CACHE, request.purpose()));
             }
         }
-        TileFetchResult blocked = blockedResult(request, cacheKey);
-        if (blocked != null) {
-            return completedObserved(blocked);
+        if (!request.cachePolicy().reads()) {
+            TileFetchResult blocked = blockedResult(request, cacheKey);
+            if (blocked != null) return completedObserved(blocked);
         }
         FlightKey flightKey = new FlightKey(cacheKey, request.cachePolicy());
         Flight proposed = new Flight(flightKey, request);
@@ -148,8 +148,30 @@ public final class TileFetchCoordinator implements AutoCloseable {
         return subscriber(previous == null ? proposed : previous, request, credentials, previous != null);
     }
 
+    /**
+     * Reads a validated original from the active generation's disk cache. Call from a worker thread.
+     * Does not participate in positive memory caching, single flights, negative caching or network admission.
+     * @param generation captured active generation
+     * @param address required source tile
+     * @param cancellation operation lifecycle
+     * @return owned original bytes when readable and the operation still owns the source
+     */
+    public Optional<PreparedTile> readPrepared(ManagedTileGeneration generation, ManagedTileAddress address,
+        CancellationToken cancellation) {
+        Objects.requireNonNull(generation, "generation");
+        Objects.requireNonNull(address, "address");
+        Objects.requireNonNull(cancellation, "cancellation");
+        GenerationStamp stamp;
+        synchronized (publicationFence) {
+            if (cancellation.isCancelled() || !isActiveGeneration(generation)) return Optional.empty();
+            stamp = new GenerationStamp(this, activeGeneration, generationRevision);
+        }
+        Optional<PreparedTile> prepared = diskCache.readPrepared(generation, address);
+        return !cancellation.isCancelled() && isCurrent(stamp) ? prepared : Optional.empty();
+    }
+
     private void start(Flight flight, CredentialSnapshot credentials) {
-        TileFetchResult refused = null;
+        TileFetchResult refused;
         synchronized (publicationFence) {
             refused = unavailable(flight);
             if (refused == null) {
@@ -158,34 +180,52 @@ public final class TileFetchCoordinator implements AutoCloseable {
                     admitted.decrementAndGet();
                     refused = failure(flight.request, TileFetchStatus.OFFLINE, "queue-full",
                         "Tile acquisition queue is full.", clock.instant().plus(policy.transientFailureTtl()));
-                } else flight.admitted = true;
+                } else {
+                    flight.admitted = true;
+                    flight.queuedTask = new PrioritizedTask(flight.priority, sequence.getAndIncrement(),
+                        () -> runFlight(flight, credentials));
+                    try {
+                        workers.execute(flight.queuedTask);
+                    } catch (RejectedExecutionException ex) {
+                        refused = failure(flight.request, TileFetchStatus.CANCELLED, "closed",
+                            "Tile acquisition is closed.", null);
+                    }
+                }
             }
         }
-        if (refused != null) { finish(flight, refused); return; }
+        if (refused != null) finish(flight, refused);
+    }
+
+    private void runFlight(Flight flight, CredentialSnapshot credentials) {
         try {
-            workers.execute(new PrioritizedTask(flight.request.purpose().priority(), sequence.getAndIncrement(), () -> {
-                try {
-                    TileFetchResult result;
-                    try { result = execute(flight, credentials); }
-                    catch (RuntimeException ex) {
-                        synchronized (publicationFence) {
-                            result = unavailable(flight);
-                            if (result == null) {
-                                result = failure(flight.request, TileFetchStatus.NETWORK_ERROR, "internal-fetch",
-                                    "Tile acquisition failed safely.", clock.instant().plus(policy.transientFailureTtl()));
-                                rememberFailure(flight.key.key(), result);
-                            }
-                        }
+            TileFetchResult result;
+            try {
+                result = execute(flight, credentials);
+            } catch (RuntimeException ex) {
+                synchronized (publicationFence) {
+                    result = unavailable(flight);
+                    if (result == null) {
+                        result = failure(flight.request, TileFetchStatus.NETWORK_ERROR, "internal-fetch",
+                            "Tile acquisition failed safely.", clock.instant().plus(policy.transientFailureTtl()));
+                        rememberFailure(flight.key.key(), result);
                     }
-                    finish(flight, result);
-                } finally {
-                    // Retire even an abnormal worker exit; never strand admission or subscribers.
-                    if (retire(flight)) flight.result.completeExceptionally(new IllegalStateException("Tile acquisition stopped."));
                 }
-            }));
-        } catch (RejectedExecutionException ex) {
-            finish(flight, failure(flight.request, TileFetchStatus.CANCELLED, "closed",
-                "Tile acquisition is closed.", null));
+            }
+            finish(flight, result);
+        } finally {
+            // Retire even an abnormal worker exit; never strand admission or subscribers.
+            if (retire(flight)) flight.result.completeExceptionally(new IllegalStateException("Tile acquisition stopped."));
+        }
+    }
+
+    /** Runs under the publication fence; removing a non-queued task leaves its active worker alone. */
+    private void promote(Flight flight, int priority) {
+        if (priority >= flight.priority) return;
+        flight.priority = priority;
+        PrioritizedTask task = flight.queuedTask;
+        if (task != null && workers.getQueue().remove(task)) {
+            flight.queuedTask = new PrioritizedTask(priority, task.sequence(), task.delegate());
+            workers.getQueue().add(flight.queuedTask);
         }
     }
 
@@ -194,6 +234,7 @@ public final class TileFetchCoordinator implements AutoCloseable {
             if (flight.terminal) return false;
             flight.terminal = true;
             flight.accepting = false;
+            flight.queuedTask = null;
             flights.remove(flight.key, flight);
             if (flight.admitted) { flight.admitted = false; admitted.decrementAndGet(); }
             return true;
@@ -251,6 +292,21 @@ public final class TileFetchCoordinator implements AutoCloseable {
         synchronized (publicationFence) {
             return stamp != null && stamp.owner == this && !closed.get()
                 && stamp.generation == activeGeneration && stamp.revision == generationRevision;
+        }
+    }
+
+    /**
+     * Publishes a small display-state update atomically with the source generation check.
+     * The action must not call host listeners or perform I/O.
+     * @param stamp captured continuous source generation
+     * @param publish display-state update
+     * @return whether the generation owned the publication
+     */
+    public boolean publishIfCurrent(GenerationStamp stamp, Runnable publish) {
+        synchronized (publicationFence) {
+            if (!isCurrent(stamp)) return false;
+            publish.run();
+            return true;
         }
     }
 
@@ -347,7 +403,7 @@ public final class TileFetchCoordinator implements AutoCloseable {
             .append("\"retrySuppressed\":").append(snapshot.retrySuppressed())
             .append("},\"recentResults\":[");
         int index = 0;
-        for (TileFetchResult result : recentResults) {
+        for (ResultSummary result : recentResults) {
             if (index++ > 0) builder.append(',');
             builder.append('{')
                 .append("\"generation\":").append(result.generation().value()).append(',')
@@ -404,7 +460,8 @@ public final class TileFetchCoordinator implements AutoCloseable {
                 return CompletableFuture.completedFuture(failure(request, TileFetchStatus.STALE_GENERATION,
                     "stale-generation", "Tile settings changed before acquisition completed.", null));
             }
-            flight.subscribers.add(consumer);
+            flight.subscribers.put(consumer, request);
+            promote(flight, request.purpose().priority());
             start = !flight.started;
             flight.started = true;
             if (joined) joins.incrementAndGet();
@@ -436,7 +493,7 @@ public final class TileFetchCoordinator implements AutoCloseable {
     private void detach(Flight flight, CompletableFuture<TileFetchResult> consumer) {
         boolean cancel = false;
         synchronized (publicationFence) {
-            if (flight.subscribers.remove(consumer) && flight.subscribers.isEmpty() && !flight.terminal) {
+            if (flight.subscribers.remove(consumer) != null && flight.subscribers.isEmpty() && !flight.terminal) {
                 flight.accepting = false;
                 cancel = true;
             }
@@ -460,7 +517,9 @@ public final class TileFetchCoordinator implements AutoCloseable {
     }
 
     private synchronized void observe(TileFetchResult result) {
-        recentResults.addLast(result);
+        recentResults.addLast(new ResultSummary(result.generation(), result.purpose(), result.address(),
+            result.status(), result.httpStatus(), result.sanitizedContentType(), result.responseBytes(),
+            result.attemptCount(), result.elapsed(), result.safeReasonCode()));
         while (recentResults.size() > 512) {
             recentResults.removeFirst();
         }
@@ -470,6 +529,7 @@ public final class TileFetchCoordinator implements AutoCloseable {
         TileRequest request = flight.request;
         CacheKey cacheKey = flight.key.key();
         synchronized (publicationFence) {
+            flight.queuedTask = null;
             TileFetchResult invalid = unavailable(flight);
             if (invalid != null) return invalid;
         }
@@ -487,6 +547,11 @@ public final class TileFetchCoordinator implements AutoCloseable {
                 synchronized (publicationFence) {
                     TileFetchResult invalid = unavailable(flight);
                     if (invalid != null) return invalid;
+                    TileFetchResult latest = memoryCache.get(cacheKey);
+                    if (latest != null) {
+                        memoryHits.incrementAndGet();
+                        return latest.as(TileFetchStatus.SUCCESS_MEMORY_CACHE, request.purpose());
+                    }
                     diskHits.incrementAndGet();
                     memoryCache.put(cacheKey, disk.get());
                     return disk.get();
@@ -502,7 +567,7 @@ public final class TileFetchCoordinator implements AutoCloseable {
         int attempts = 1;
         Duration elapsed = response.elapsed();
         boolean retryRequest;
-        synchronized (publicationFence) { retryRequest = unavailable(flight) == null && shouldRetryRequired(request, response.status()); }
+        synchronized (publicationFence) { retryRequest = unavailable(flight) == null && shouldRetryRequired(flight, response.status()); }
         if (retryRequest) {
             transportExecutions.incrementAndGet();
             TransportResponse retried = transport.execute(request, credentials);
@@ -543,7 +608,8 @@ public final class TileFetchCoordinator implements AutoCloseable {
             Instant retry = response.retryNotBefore();
             result = new TileFetchResult(request.address(), request.generation(), request.purpose(), response.status(),
                 null, null, response.httpStatus(), response.contentType(), elapsed, attempts, retry,
-                TileQuality.unavailable(response.reasonCode()), response.reasonCode(), safeMessage(response.status()));
+                TileQuality.unavailable(response.reasonCode()), response.reasonCode(), safeMessage(response.status()),
+                response.confirmedSpatialAbsence());
         }
         synchronized (publicationFence) {
             TileFetchResult invalid = unavailable(flight);
@@ -553,13 +619,13 @@ public final class TileFetchCoordinator implements AutoCloseable {
         return result;
     }
 
-    private boolean shouldRetryRequired(TileRequest request, TileFetchStatus status) {
-        if (request.purpose() != TilePurpose.ALIGNMENT_REQUIRED || !request.deadline().isAfter(clock.instant())
-            || request.cancellation().isCancelled()) {
-            return false;
-        }
-        return status == TileFetchStatus.HTTP_SERVER_ERROR || status == TileFetchStatus.NETWORK_ERROR
-            || status == TileFetchStatus.CONNECT_TIMEOUT || status == TileFetchStatus.READ_TIMEOUT;
+    private boolean shouldRetryRequired(Flight flight, TileFetchStatus status) {
+        if (status != TileFetchStatus.HTTP_SERVER_ERROR && status != TileFetchStatus.NETWORK_ERROR
+            && status != TileFetchStatus.CONNECT_TIMEOUT && status != TileFetchStatus.READ_TIMEOUT) return false;
+        Instant now = clock.instant();
+        return flight.request.deadline().isAfter(now) && flight.subscribers.values().stream().anyMatch(request ->
+            request.purpose() == TilePurpose.ALIGNMENT_REQUIRED && request.deadline().isAfter(now)
+                && !request.cancellation().isCancelled());
     }
 
     private TileFetchResult blockedResult(TileRequest request, CacheKey cacheKey) {
@@ -578,8 +644,10 @@ public final class TileFetchCoordinator implements AutoCloseable {
         if (negative != null && negative.retryNotBefore().isAfter(clock.instant())) {
             negativeHits.incrementAndGet();
             retrySuppressed.incrementAndGet();
-            return failure(request, negative.status(), negative.reasonCode(), safeMessage(negative.status()),
-                negative.retryNotBefore());
+            return new TileFetchResult(request.address(), request.generation(), request.purpose(), negative.status(),
+                null, null, negative.confirmedSpatialAbsence() ? 404 : -1, "", Duration.ZERO, 0,
+                negative.retryNotBefore(), TileQuality.unavailable(negative.reasonCode()), negative.reasonCode(),
+                safeMessage(negative.status()), negative.confirmedSpatialAbsence());
         }
         if (negative != null) {
             negatives.remove(cacheKey, negative);
@@ -610,7 +678,7 @@ public final class TileFetchCoordinator implements AutoCloseable {
                 }
             });
         }
-        negatives.put(key, new NegativeState(result.status(), retry, result.safeReasonCode()));
+        negatives.put(key, new NegativeState(result.status(), retry, result.safeReasonCode(), result.confirmedSpatialAbsence()));
     }
 
     private Duration ttl(TileFetchStatus status) {
@@ -646,18 +714,24 @@ public final class TileFetchCoordinator implements AutoCloseable {
         final FlightKey key;
         final TileRequest request;
         final CompletableFuture<TileFetchResult> result = new CompletableFuture<>();
-        final java.util.Set<CompletableFuture<TileFetchResult>> subscribers =
-            java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        final Map<CompletableFuture<TileFetchResult>, TileRequest> subscribers = new java.util.IdentityHashMap<>();
+        int priority;
+        PrioritizedTask queuedTask;
         boolean accepting = true, started, terminal, admitted;
         Flight(FlightKey key, TileRequest source) {
             this.key = key;
+            priority = source.purpose().priority();
             request = new TileRequest(source.address(), source.generation(), source.purpose(), source.cachePolicy(),
                 source.deadline(), new CancellationToken());
         }
     }
 
     private record FlightKey(CacheKey key, TileCachePolicy policy) { }
-    private record NegativeState(TileFetchStatus status, Instant retryNotBefore, String reasonCode) { }
+    private record NegativeState(TileFetchStatus status, Instant retryNotBefore, String reasonCode,
+        boolean confirmedSpatialAbsence) { }
+    private record ResultSummary(ManagedTileGeneration generation, TilePurpose purpose, ManagedTileAddress address,
+        TileFetchStatus status, int httpStatus, String sanitizedContentType, long responseBytes, int attemptCount,
+        Duration elapsed, String safeReasonCode) { }
 
     private record PrioritizedTask(int priority, long sequence, Runnable delegate)
         implements Runnable, Comparable<PrioritizedTask> {

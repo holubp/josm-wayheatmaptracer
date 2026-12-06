@@ -8,10 +8,14 @@ public enum TilePurpose {
     ALIGNMENT_REQUIRED(1),
     /** Additional palette work for an explicit aggregate detector. */
     ALIGNMENT_OPTIONAL_AGGREGATE(2),
+    /** Visible tiles for the managed TMS layer. */
+    MANAGED_DISPLAY(3),
     /** Foreground calibration export. */
-    CALIBRATION_EXPORT(3),
+    CALIBRATION_EXPORT(4),
     /** Low-priority live diagnostic aggregate work. */
-    LIVE_AGGREGATE_VISUALIZATION(4);
+    LIVE_AGGREGATE_VISUALIZATION(5),
+    /** Low-priority acquisition for the explicitly requested review footprint. */
+    REVIEW_PREPARATION(6);
 
     private final int priority;
 

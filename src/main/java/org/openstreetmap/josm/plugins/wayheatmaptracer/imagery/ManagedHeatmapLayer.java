@@ -1,48 +1,49 @@
 package org.openstreetmap.josm.plugins.wayheatmaptracer.imagery;
 
 import java.awt.image.BufferedImage;
-import java.util.HashMap;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.Map;
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicInteger;
 
-import org.apache.commons.jcs3.access.behavior.ICacheAccess;
+import javax.swing.SwingUtilities;
+
 import org.openstreetmap.gui.jmapviewer.Tile;
 import org.openstreetmap.gui.jmapviewer.interfaces.TileJob;
 import org.openstreetmap.gui.jmapviewer.interfaces.TileLoader;
 import org.openstreetmap.gui.jmapviewer.interfaces.TileLoaderListener;
-import org.openstreetmap.josm.data.cache.BufferedImageCacheEntry;
-import org.openstreetmap.josm.data.cache.CacheEntry;
-import org.openstreetmap.josm.data.cache.CacheEntryAttributes;
-import org.openstreetmap.josm.data.cache.ICachedLoaderListener.LoadResult;
 import org.openstreetmap.josm.data.imagery.ImageryInfo;
-import org.openstreetmap.josm.data.imagery.TMSCachedTileLoader;
-import org.openstreetmap.josm.data.imagery.TMSCachedTileLoaderJob;
-import org.openstreetmap.josm.data.imagery.TileJobOptions;
+import org.openstreetmap.josm.data.imagery.TileLoaderFactory;
 import org.openstreetmap.josm.gui.layer.TMSLayer;
 import org.openstreetmap.josm.gui.layer.imagery.TileSourceDisplaySettings;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.CancellationToken;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.CredentialSnapshot;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileAddress;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileGeneration;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.TileCachePolicy;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.TileFetchCoordinator;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.TileFetchResult;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.TileFetchStatus;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.TilePurpose;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.TileRequest;
 
-/**
- * Managed Strava display layer that paints confirmed spatially empty source tiles transparently.
- *
- * <p>The substitution is deliberately limited to JOSM's visual TMS path. Plugin-owned alignment,
- * source probing, and aggregate detection continue to receive {@code NO_TILE} for the same address.</p>
- */
+/** JOSM TMS rendering backed by the plugin-owned managed tile source. */
 public final class ManagedHeatmapLayer extends TMSLayer {
-    private static final Map<Integer, BufferedImageCacheEntry> TRANSPARENT_TILES = new ConcurrentHashMap<>();
-    private static final Set<String> RESERVED_CACHE_METADATA = Set.of(
-        "noTileAtZoom", "Etag", "lastModification", "expirationTime",
-        "httpResponseCode", "errorMessage", "exception");
     private final VisibleSourceEpoch sourceEpoch = new VisibleSourceEpoch();
+    private final DisplaySource source;
+    // JOSM can create a separate loader for its explicit precache command. All loads share this layer's ownership.
+    private final Map<Tile, Submission> pending = new IdentityHashMap<>();
+    private boolean destroyed;
 
-    /**
-     * Creates a managed display layer for the supplied imagery definition.
-     *
-     * @param info managed Strava imagery definition
-     */
+    /** Creates a non-acquiring managed layer for offline rendered imagery fixtures. */
     public ManagedHeatmapLayer(ImageryInfo info) {
+        this(info, null);
+    }
+
+    ManagedHeatmapLayer(ImageryInfo info, DisplaySource source) {
         super(info);
+        this.source = source;
     }
 
     /** Returns the source owner whose revisions guard rendered alignment evidence. */
@@ -98,7 +99,14 @@ public final class ManagedHeatmapLayer extends TMSLayer {
 
     @Override
     public void destroy() {
-        mutateVisibleSource(super::destroy);
+        List<Submission> abandoned;
+        synchronized (sourceEpoch) {
+            if (destroyed) return;
+            destroyed = true;
+            abandoned = new ArrayList<>(pending.values());
+            mutateVisibleSource(super::destroy);
+        }
+        abandoned.forEach(submission -> submission.cancellation().cancel());
     }
 
     @Override
@@ -107,134 +115,132 @@ public final class ManagedHeatmapLayer extends TMSLayer {
     }
 
     @Override
-    protected Class<? extends TileLoader> getTileLoaderClass() {
-        return EmptyAreaTileLoader.class;
+    protected TileLoaderFactory getTileLoaderFactory() {
+        return (listener, headers, minimumExpire) -> new CoordinatedLoader(listener);
     }
 
-    /**
-     * Converts one confirmed spatial 404 into a transient transparent display entry.
-     *
-     * @param entry original JOSM cache entry
-     * @param attributes original response/cache attributes
-     * @param result original load result
-     * @param tileSize display tile size in pixels
-     * @return normalized display inputs; unchanged for every non-spatial failure
-     */
-    static DisplayLoad normalizeForDisplay(
-        CacheEntry entry,
-        CacheEntryAttributes attributes,
-        LoadResult result,
-        int tileSize
-    ) {
-        if (attributes == null || result != LoadResult.SUCCESS
-            || attributes.getResponseCode() != 404 || !attributes.isNoTileAtZoom()) {
-            return new DisplayLoad(entry, attributes, result);
+    record DisplaySource(ManagedTileAddress layer, ManagedTileGeneration generation, CredentialSnapshot credentials,
+        TileFetchCoordinator coordinator, TileFetchCoordinator.GenerationStamp stamp) {
+        DisplaySource(ManagedTileAddress layer, ManagedTileGeneration generation, CredentialSnapshot credentials,
+            TileFetchCoordinator coordinator) {
+            this(layer, generation, credentials, coordinator, coordinator.captureGenerationStamp(generation));
         }
-        int safeTileSize = tileSize > 0 && tileSize <= 4096 ? tileSize : 512;
-        CacheEntryAttributes displayAttributes = copyDisplayAttributes(attributes);
-        displayAttributes.setResponseCode(200);
-        return new DisplayLoad(transparentTile(safeTileSize), displayAttributes, result);
+
+        ManagedTileAddress address(Tile tile) {
+            return new ManagedTileAddress(layer.activity(), layer.color(), tile.getZoom(), tile.getXtile(), tile.getYtile());
+        }
     }
 
-    private static CacheEntryAttributes copyDisplayAttributes(CacheEntryAttributes source) {
-        CacheEntryAttributes copy = new CacheEntryAttributes();
-        copy.setEtag(source.getEtag());
-        copy.setLastModification(source.getLastModification());
-        copy.setExpirationTime(source.getExpirationTime());
-        Map<String, String> metadata = new HashMap<>(source.getMetadata());
-        RESERVED_CACHE_METADATA.forEach(metadata::remove);
-        copy.setMetadata(metadata);
-        return copy;
-    }
+    private record Submission(Tile tile, CoordinatedLoader loader, CancellationToken cancellation) { }
 
-    private static BufferedImageCacheEntry transparentTile(int tileSize) {
-        return TRANSPARENT_TILES.computeIfAbsent(tileSize, size -> BufferedImageCacheEntry.pngEncoded(
-            new BufferedImage(size, size, BufferedImage.TYPE_INT_ARGB)));
-    }
+    private final class CoordinatedLoader implements TileLoader {
+        private final TileLoaderListener listener;
 
-    /** Inputs passed to JOSM's ordinary tile completion and painting path. */
-    record DisplayLoad(CacheEntry entry, CacheEntryAttributes attributes, LoadResult result) {
-    }
-
-    /** Cached JOSM tile loader that installs the managed display completion job. */
-    public static final class EmptyAreaTileLoader extends TMSCachedTileLoader {
-        /**
-         * Creates a loader through JOSM's reflective cached-loader factory.
-         *
-         * @param listener tile completion listener
-         * @param cache ordinary JOSM TMS cache
-         * @param options JOSM request options and managed Cookie header
-         */
-        public EmptyAreaTileLoader(
-            TileLoaderListener listener,
-            ICacheAccess<String, BufferedImageCacheEntry> cache,
-            TileJobOptions options
-        ) {
-            super(listener, cache, options);
+        private CoordinatedLoader(TileLoaderListener listener) {
+            this.listener = listener;
         }
 
         @Override
         public TileJob createTileLoaderJob(Tile tile) {
-            return new EmptyAreaTileLoaderJob(listener, tile, cache, options, getDownloadExecutor(),
-                listener instanceof ManagedHeatmapLayer layer ? layer : null);
+            return new TileJob() {
+                @Override public void run() { submit(); }
+                @Override public void submit() { submit(false); }
+                @Override public void submit(boolean force) { CoordinatedLoader.this.submit(tile, force); }
+            };
+        }
+
+        private void submit(Tile tile, boolean force) {
+            Submission submission = new Submission(tile, this, new CancellationToken());
+            synchronized (sourceEpoch) {
+                if (destroyed || pending.containsKey(tile)) return;
+                sourceEpoch.beginLoad();
+                pending.put(tile, submission);
+                tile.initLoading();
+            }
+            if (source == null || !source.coordinator().isCurrent(source.stamp())) {
+                scheduleCompletion(submission, null);
+                return;
+            }
+            try {
+                TileCachePolicy cachePolicy = force ? TileCachePolicy.BYPASS_READ_ALLOW_WRITE : TileCachePolicy.USE_CACHE;
+                TileRequest request = new TileRequest(source.address(tile), source.generation(), TilePurpose.MANAGED_DISPLAY,
+                    cachePolicy, Instant.now().plusSeconds(30), submission.cancellation());
+                source.coordinator().fetch(request, source.credentials())
+                    .whenComplete((result, failure) -> scheduleCompletion(submission, result));
+            } catch (IllegalArgumentException invalidAddress) {
+                scheduleCompletion(submission, null);
+            }
+        }
+
+        @Override
+        public boolean hasOutstandingTasks() {
+            synchronized (sourceEpoch) {
+                return pending.values().stream().anyMatch(submission -> submission.loader() == this);
+            }
+        }
+
+        @Override
+        public void cancelOutstandingTasks() {
+            List<Submission> abandoned;
+            synchronized (sourceEpoch) {
+                abandoned = pending.values().stream().filter(submission -> submission.loader() == this).toList();
+            }
+            abandoned.forEach(submission -> submission.cancellation().cancel());
         }
     }
 
-    /** Adapts only the completion value delivered to the managed display tile. */
-    private static final class EmptyAreaTileLoaderJob extends TMSCachedTileLoaderJob {
-        private final Tile displayTile;
-        private final ManagedHeatmapLayer sourceOwner;
-        private final AtomicInteger pendingSubmissions = new AtomicInteger();
+    private void scheduleCompletion(Submission submission, TileFetchResult result) {
+        SwingUtilities.invokeLater(() -> complete(submission, result));
+    }
 
-        EmptyAreaTileLoaderJob(
-            TileLoaderListener listener,
-            Tile tile,
-            ICacheAccess<String, BufferedImageCacheEntry> cache,
-            TileJobOptions options,
-            java.util.concurrent.ThreadPoolExecutor downloadExecutor,
-            ManagedHeatmapLayer sourceOwner
-        ) {
-            super(listener, tile, cache, options, downloadExecutor);
-            this.displayTile = tile;
-            this.sourceOwner = sourceOwner;
-        }
-
-        @Override
-        public void submit(boolean force) {
-            if (sourceOwner != null) {
-                sourceOwner.sourceEpoch().beginLoad();
-                pendingSubmissions.incrementAndGet();
-            }
-            super.submit(force);
-        }
-
-        @Override
-        public void loadingFinished(CacheEntry entry, CacheEntryAttributes attributes, LoadResult result) {
-            VisibleSourceEpoch epoch = sourceOwner == null ? null : sourceOwner.sourceEpoch();
-            if (epoch == null) {
-                completeDisplayLoad(entry, attributes, result);
-            } else {
-                synchronized (epoch) {
-                    try {
-                        completeDisplayLoad(entry, attributes, result);
-                    } finally {
-                        finishSourceLoad();
+    private void complete(Submission submission, TileFetchResult result) {
+        Tile tile = submission.tile();
+        synchronized (sourceEpoch) {
+            if (pending.get(tile) != submission) return;
+            boolean success = false;
+            try {
+                if (destroyed || submission.cancellation().isCancelled() || rejected(result)) {
+                    tile.loadingCanceled();
+                } else {
+                    BufferedImage image = displayImage(result);
+                    boolean published = source != null && source.coordinator().publishIfCurrent(source.stamp(),
+                        () -> finishTile(tile, result, image));
+                    if (published) {
+                        success = image != null;
+                    } else {
+                        tile.loadingCanceled();
                     }
                 }
+                submission.loader().listener.tileLoadingFinished(tile, success);
+            } finally {
+                pending.remove(tile);
+                sourceEpoch.finishLoad();
             }
         }
+    }
 
-        private void completeDisplayLoad(CacheEntry entry, CacheEntryAttributes attributes,
-                LoadResult result) {
-            DisplayLoad display = normalizeForDisplay(
-                entry, attributes, result, displayTile.getTileSource().getTileSize());
-            super.loadingFinished(display.entry(), display.attributes(), display.result());
-        }
+    private static boolean rejected(TileFetchResult result) {
+        return result != null && (result.status() == TileFetchStatus.CANCELLED
+            || result.status() == TileFetchStatus.STALE_GENERATION);
+    }
 
-        private void finishSourceLoad() {
-            if (sourceOwner != null && pendingSubmissions.getAndUpdate(n -> n > 0 ? n - 1 : 0) > 0) {
-                sourceOwner.sourceEpoch().finishLoad();
-            }
+    private static BufferedImage displayImage(TileFetchResult result) {
+        if (result == null) return null;
+        if (result.confirmedSpatialAbsence()) {
+            // This transient image only participates in JOSM painting. A single pixel covers the tile at any scale.
+            return new BufferedImage(1, 1, BufferedImage.TYPE_INT_ARGB);
         }
+        if (!result.usable()) return null;
+        BufferedImage image = result.image();
+        return new BufferedImage(image.getColorModel(), image.copyData(null), image.isAlphaPremultiplied(), null);
+    }
+
+    private static void finishTile(Tile tile, TileFetchResult result, BufferedImage image) {
+        if (image == null) {
+            tile.setError(result == null ? "Managed heatmap tile unavailable" : result.safeMessage());
+        } else {
+            tile.setImage(image);
+        }
+        tile.finishLoading();
     }
 }

@@ -13,6 +13,7 @@ public final class TransportResponse {
     private final Instant retryNotBefore;
     private final Duration elapsed;
     private final String reasonCode;
+    private final boolean confirmedSpatialAbsence;
 
     /**
      * Creates one transport response with defensive body ownership.
@@ -27,6 +28,11 @@ public final class TransportResponse {
      */
     public TransportResponse(TileFetchStatus status, int httpStatus, String contentType, byte[] body,
         Instant retryNotBefore, Duration elapsed, String reasonCode) {
+        this(status, httpStatus, contentType, body, retryNotBefore, elapsed, reasonCode, false);
+    }
+
+    private TransportResponse(TileFetchStatus status, int httpStatus, String contentType, byte[] body,
+        Instant retryNotBefore, Duration elapsed, String reasonCode, boolean confirmedSpatialAbsence) {
         this.status = status;
         this.httpStatus = httpStatus;
         this.contentType = contentType == null ? "" : contentType;
@@ -34,7 +40,25 @@ public final class TransportResponse {
         this.retryNotBefore = retryNotBefore;
         this.elapsed = elapsed == null ? Duration.ZERO : elapsed;
         this.reasonCode = reasonCode == null ? "" : reasonCode;
+        this.confirmedSpatialAbsence = confirmedSpatialAbsence;
     }
+
+    /**
+     * Returns an absence explicitly identified by the source as spatial.
+     * An HTTP 404 alone is insufficient to use this outcome.
+     * @param httpStatus confirmed spatial HTTP status (404)
+     * @param contentType source response content type
+     * @param elapsed time spent on the response
+     * @return typed display-eligible absence, with no encoded image
+     */
+    public static TransportResponse confirmedSpatialNoTile(int httpStatus, String contentType, Duration elapsed) {
+        if (httpStatus != 404) throw new IllegalArgumentException("Spatial no-tile requires HTTP 404");
+        return new TransportResponse(TileFetchStatus.NO_TILE, httpStatus, contentType, null,
+            null, elapsed, "http-no-tile", true);
+    }
+
+    /** Returns whether the source explicitly confirms spatial absence. */
+    public boolean confirmedSpatialAbsence() { return confirmedSpatialAbsence; }
 
     /** Returns the status.
      * @return transport status */

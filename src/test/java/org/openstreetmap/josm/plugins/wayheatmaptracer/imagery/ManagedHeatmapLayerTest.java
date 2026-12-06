@@ -2,28 +2,42 @@ package org.openstreetmap.josm.plugins.wayheatmaptracer.imagery;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotSame;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.awt.image.BufferedImage;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.nio.file.Path;
+import java.time.Duration;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 
-import org.apache.commons.jcs3.access.behavior.ICacheAccess;
-import org.openstreetmap.gui.jmapviewer.interfaces.TileLoaderListener;
+import javax.imageio.ImageIO;
+import javax.swing.SwingUtilities;
 
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
-import org.openstreetmap.josm.data.cache.BufferedImageCacheEntry;
-import org.openstreetmap.josm.data.cache.CacheEntryAttributes;
-import org.openstreetmap.josm.data.cache.ICachedLoaderListener.LoadResult;
-import org.openstreetmap.josm.data.imagery.TileJobOptions;
+import org.junit.jupiter.api.io.TempDir;
+import org.openstreetmap.gui.jmapviewer.Tile;
+import org.openstreetmap.gui.jmapviewer.interfaces.TileLoader;
+import org.openstreetmap.gui.jmapviewer.interfaces.TileLoaderListener;
 import org.openstreetmap.josm.data.imagery.ImageryInfo;
+import org.openstreetmap.josm.gui.layer.TMSLayer;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.model.ManagedHeatmapConfig;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.CancellationToken;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileAddress;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileCache;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileGeneration;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileTransport;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.TileDecoderClassifier;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.TileFetchCoordinator;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.TileFetchStatus;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.TileReliabilityPolicy;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.TransportResponse;
 import org.openstreetmap.josm.spi.preferences.Config;
 import org.openstreetmap.josm.spi.preferences.IBaseDirectories;
 import org.openstreetmap.josm.spi.preferences.MemoryPreferences;
@@ -40,11 +54,8 @@ class ManagedHeatmapLayerTest {
         });
     }
 
-    @Test
-    void exposesJosmReflectiveLoaderConstructor() throws Exception {
-        assertNotNull(ManagedHeatmapLayer.EmptyAreaTileLoader.class.getConstructor(
-            TileLoaderListener.class, ICacheAccess.class, TileJobOptions.class));
-    }
+    private static final ManagedTileGeneration GENERATION = new ManagedTileGeneration(9);
+    @TempDir Path root;
 
     @Test
     void filterChangeInvalidatesAVisibleSourceReceipt() {
@@ -90,66 +101,153 @@ class ManagedHeatmapLayerTest {
     }
 
     @Test
-    void substitutesSpatial404WithTransparentDisplayTile() throws Exception {
-        BufferedImageCacheEntry original = new BufferedImageCacheEntry(new byte[0]);
-        CacheEntryAttributes attributes = attributes(404, true);
-        attributes.setEtag("etag-value");
-        attributes.setLastModification(1234L);
-        attributes.setExpirationTime(5678L);
-        attributes.setMetadata(Map.of("safe", "value"));
+    void managedDisplaySettlesEachJobOnceAndRejectsAStaleCompletion() throws Exception {
+        byte[] png = png();
+        var requests = new LinkedBlockingQueue<Integer>();
+        var releases = new LinkedBlockingQueue<Integer>();
+        var completions = new LinkedBlockingQueue<Completion>();
+        try (TileFetchCoordinator coordinator = coordinator((request, credentials) -> {
+            requests.add(request.address().x());
+            try {
+                if (!Integer.valueOf(request.address().x()).equals(releases.poll(5, TimeUnit.SECONDS))) {
+                    throw new AssertionError("Unexpected transport release");
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+            return response(TileFetchStatus.SUCCESS_NETWORK, 200, png);
+        })) {
+            ManagedHeatmapLayer original = managedLayer(coordinator);
+            TileLoader first = nativeLoader(original, completionQueue(completions));
+            Tile stale = tile(original, 1);
+            var staleJob = first.createTileLoaderJob(stale);
+            SwingUtilities.invokeAndWait(() -> {
+                staleJob.submit();
+                staleJob.submit();
+            });
+            assertEquals(1, requests.poll(5, TimeUnit.SECONDS));
+            assertThrows(IllegalStateException.class, () -> original.sourceEpoch().captureStable());
+            coordinator.updateActiveGeneration(new ManagedTileGeneration(10));
+            releases.add(1);
+            assertCompletion(completions, stale, false);
+            assertFalse(stale.isLoaded());
+            assertFalse(stale.isLoading());
+            assertNull(stale.getImage());
+            original.sourceEpoch().captureStable();
+            assertFalse(first.hasOutstandingTasks());
 
-        ManagedHeatmapLayer.DisplayLoad normalized = ManagedHeatmapLayer.normalizeForDisplay(
-            original, attributes, LoadResult.SUCCESS, 512);
+            coordinator.updateActiveGeneration(GENERATION);
+            ManagedHeatmapLayer fresh = managedLayer(coordinator);
+            TileLoader second = nativeLoader(fresh, completionQueue(completions));
+            Tile cancelled = tile(fresh, 2);
+            SwingUtilities.invokeAndWait(second.createTileLoaderJob(cancelled)::submit);
+            assertEquals(2, requests.poll(5, TimeUnit.SECONDS));
+            second.cancelOutstandingTasks();
+            assertCompletion(completions, cancelled, false);
+            assertFalse(cancelled.isLoading());
+            fresh.sourceEpoch().captureStable();
+            releases.add(2);
 
-        assertNotSame(original, normalized.entry());
-        assertNotSame(attributes, normalized.attributes());
-        assertEquals(LoadResult.SUCCESS, normalized.result());
-        assertEquals(200, normalized.attributes().getResponseCode());
-        assertFalse(normalized.attributes().isNoTileAtZoom());
-        assertEquals("value", normalized.attributes().getMetadata().get("safe"));
-        assertEquals("etag-value", normalized.attributes().getEtag());
-        assertEquals(1234L, normalized.attributes().getLastModification());
-        assertEquals(5678L, normalized.attributes().getExpirationTime());
-        assertEquals(404, attributes.getResponseCode());
-        assertTrue(attributes.isNoTileAtZoom());
+            Tile loaded = tile(fresh, 3);
+            SwingUtilities.invokeAndWait(second.createTileLoaderJob(loaded)::submit);
+            assertEquals(3, requests.poll(5, TimeUnit.SECONDS));
+            releases.add(3);
+            assertCompletion(completions, loaded, true);
+            assertTrue(loaded.isLoaded());
+            assertEquals(0xffff7800, loaded.getImage().getRGB(9, 5));
+            fresh.sourceEpoch().captureStable();
 
-        BufferedImage image = ((BufferedImageCacheEntry) normalized.entry()).getImage();
-        assertEquals(512, image.getWidth());
-        assertEquals(512, image.getHeight());
-        assertEquals(0, image.getRGB(256, 256) >>> 24);
+            Tile destroyed = tile(fresh, 4);
+            SwingUtilities.invokeAndWait(second.createTileLoaderJob(destroyed)::submit);
+            assertEquals(4, requests.poll(5, TimeUnit.SECONDS));
+            fresh.destroy();
+            fresh.destroy();
+            assertCompletion(completions, destroyed, false);
+            assertFalse(destroyed.isLoaded());
+            assertFalse(destroyed.isLoading());
+            releases.add(4);
+            fresh.sourceEpoch().captureStable();
+            assertFalse(second.hasOutstandingTasks());
+            SwingUtilities.invokeAndWait(() -> { });
+            assertTrue(completions.isEmpty());
+            original.destroy();
+        }
     }
 
     @Test
-    void preservesAuthenticationAndOtherFailures() {
-        BufferedImageCacheEntry original = new BufferedImageCacheEntry(new byte[0]);
-
-        ManagedHeatmapLayer.DisplayLoad forbidden = ManagedHeatmapLayer.normalizeForDisplay(
-            original, attributes(403, false), LoadResult.FAILURE, 512);
-        ManagedHeatmapLayer.DisplayLoad ordinary404 = ManagedHeatmapLayer.normalizeForDisplay(
-            original, attributes(404, false), LoadResult.FAILURE, 512);
-        ManagedHeatmapLayer.DisplayLoad failedSpatial404 = ManagedHeatmapLayer.normalizeForDisplay(
-            original, attributes(404, true), LoadResult.FAILURE, 512);
-        ManagedHeatmapLayer.DisplayLoad rateLimited = ManagedHeatmapLayer.normalizeForDisplay(
-            original, attributes(429, false), LoadResult.FAILURE, 512);
-
-        assertSame(original, forbidden.entry());
-        assertEquals(403, forbidden.attributes().getResponseCode());
-        assertEquals(LoadResult.FAILURE, forbidden.result());
-        assertSame(original, ordinary404.entry());
-        assertEquals(404, ordinary404.attributes().getResponseCode());
-        assertEquals(LoadResult.FAILURE, ordinary404.result());
-        assertSame(original, failedSpatial404.entry());
-        assertEquals(404, failedSpatial404.attributes().getResponseCode());
-        assertEquals(LoadResult.FAILURE, failedSpatial404.result());
-        assertSame(original, rateLimited.entry());
-        assertEquals(429, rateLimited.attributes().getResponseCode());
-        assertEquals(LoadResult.FAILURE, rateLimited.result());
+    void onlyConfirmedSpatialAbsenceBecomesDisplayTransparency() throws Exception {
+        var responses = Map.of(
+            1, TransportResponse.confirmedSpatialNoTile(404, "", Duration.ZERO),
+            2, response(TileFetchStatus.NO_TILE, 404, null),
+            3, response(TileFetchStatus.SUCCESS_NETWORK, 200,
+                new byte[] {(byte) 0x89, 'P', 'N', 'G', 13, 10, 26, 10}),
+            4, response(TileFetchStatus.AUTH_FAILURE, 403, null));
+        var completions = new LinkedBlockingQueue<Completion>();
+        try (TileFetchCoordinator coordinator = coordinator((request, credentials) -> responses.get(request.address().x()))) {
+            ManagedHeatmapLayer layer = managedLayer(coordinator);
+            TileLoader loader = nativeLoader(layer, completionQueue(completions));
+            for (int x : new int[] {1, 1, 2, 3, 4}) {
+                Tile tile = tile(layer, x);
+                SwingUtilities.invokeAndWait(loader.createTileLoaderJob(tile)::submit);
+                boolean spatial = x == 1;
+                assertCompletion(completions, tile, spatial);
+                assertTrue(tile.isLoaded());
+                assertEquals(!spatial, tile.hasError());
+                if (spatial) assertEquals(0, tile.getImage().getRGB(0, 0));
+            }
+            var spatial = new ManagedTileAddress("all", "hot", 15, 1, 1);
+            assertTrue(coordinator.readPrepared(GENERATION, spatial, new CancellationToken()).isEmpty());
+            assertEquals(4, coordinator.stats().transportExecutions());
+            layer.destroy();
+        }
     }
 
-    private CacheEntryAttributes attributes(int responseCode, boolean noTile) {
-        CacheEntryAttributes attributes = new CacheEntryAttributes();
-        attributes.setResponseCode(responseCode);
-        attributes.setNoTileAtZoom(noTile);
-        return attributes;
+    private ManagedHeatmapLayer managedLayer(TileFetchCoordinator coordinator) {
+        var config = new ManagedHeatmapConfig("synthetic-key", "synthetic-policy", "synthetic-signature",
+            "synthetic-session", "all", "hot", "", "", null, null, false, false, false, false, false,
+            false, false, false, false, false, 8, 2, 1.0, null, 15, 15, 8.0, 2.0, null, GENERATION.value());
+        return ManagedImageryService.createManagedLayer(config, coordinator);
     }
+
+    private static TileLoader nativeLoader(ManagedHeatmapLayer layer, TileLoaderListener listener) {
+        return layer.getTileLoaderFactory().makeTileLoader((tile, success) -> {
+            layer.tileLoadingFinished(tile, success);
+            listener.tileLoadingFinished(tile, success);
+        }, Map.of(), 0L);
+    }
+
+    private static Tile tile(ManagedHeatmapLayer layer, int x) {
+        return new Tile(TMSLayer.getTileSourceStatic(layer.getInfo()), x, 1, 15, null);
+    }
+
+    private TileFetchCoordinator coordinator(ManagedTileTransport transport) {
+        var classifier = new TileDecoderClassifier();
+        var coordinator = new TileFetchCoordinator(transport, new ManagedTileCache(root, classifier), classifier,
+            TileReliabilityPolicy.defaults());
+        coordinator.updateActiveGeneration(GENERATION);
+        return coordinator;
+    }
+
+    private static TransportResponse response(TileFetchStatus status, int code, byte[] png) {
+        return new TransportResponse(status, code, "image/png", png, null, Duration.ZERO, "");
+    }
+
+    private static byte[] png() throws Exception {
+        var image = new BufferedImage(512, 512, BufferedImage.TYPE_INT_ARGB);
+        for (int y = 0; y < 512; y++) image.setRGB(9, y, 0xffff7800);
+        var encoded = new ByteArrayOutputStream();
+        assertTrue(ImageIO.write(image, "png", encoded));
+        return encoded.toByteArray();
+    }
+
+    private static TileLoaderListener completionQueue(LinkedBlockingQueue<Completion> completions) {
+        return (tile, success) -> completions.add(new Completion(tile, success, SwingUtilities.isEventDispatchThread()));
+    }
+
+    private static void assertCompletion(LinkedBlockingQueue<Completion> completions, Tile tile, boolean success)
+        throws Exception {
+        assertEquals(new Completion(tile, success, true), completions.poll(5, TimeUnit.SECONDS));
+    }
+
+    private record Completion(Tile tile, boolean success, boolean edt) { }
 }
