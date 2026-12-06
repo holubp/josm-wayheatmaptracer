@@ -443,8 +443,22 @@ class HighwayReviewControllerTest {
         settlePresentation();
         preparation.publish(snapshot(preparation.current.runId(), preparation.current.input(), State.READY, BOTH));
         pump();
+        assertEquals(State.CHECKING_LOCAL, controller.view().preparationState());
         assertMask(empty(), controller.view().preparationCovered());
+        assertMask(empty(), controller.view().preparationUncovered());
         assertFalse(presentation.isEmpty());
+        settlePresentation();
+        assertEquals(State.READY, controller.view().preparationState());
+        assertMask(DOWNLOAD, controller.view().preparationCovered());
+        assertMask(empty(), controller.view().preparationUncovered());
+
+        preparation.publish(snapshot(preparation.current.runId(), preparation.current.input(), State.INCOMPLETE,
+                Map.of(LEFT, LEFT_ID)));
+        pump();
+        assertEquals(State.CHECKING_LOCAL, controller.view().preparationState());
+        assertEquals(ReviewTilePreparation.Reason.NONE, controller.view().preparationReason());
+        assertMask(empty(), controller.view().preparationCovered());
+        assertMask(empty(), controller.view().preparationUncovered());
         controller.setContext(context(new Object(), SOURCE, DOWNLOAD, 2));
         settlePresentation();
         assertEquals(State.IDLE, controller.view().preparationState());

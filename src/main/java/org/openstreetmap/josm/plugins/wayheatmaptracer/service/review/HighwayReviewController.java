@@ -640,20 +640,33 @@ public final class HighwayReviewController implements AutoCloseable {
                 && source.map(ScanSource::scope).filter(selected.get().scope()::equals).isPresent()
                 && Objects.equals(renderedRows, rowsFor(published))
                 && (saved.contains(selected.get()) || published != null && sameLayerSource(published.context(), context));
+        boolean masksReady = preparedMasks != null && preparedMasks.snapshot() == prepared;
         boolean canAnalyze = scanPermitted();
         Actions actions = new Actions(canAnalyze && capabilities.backgroundAcquisition().allowed(),
-                canAnalyze && !stoppedPreparation(prepared), canAnalyze && allowsPartial(prepared),
+                canAnalyze && !stoppedPreparation(prepared), canAnalyze && masksReady && allowsPartial(prepared),
                 current != null, mark, hasSavedMarks && hasFootprint(), hasSavedMarks);
         List<Row> visible = new ArrayList<>();
         rows.open().stream().filter(this::matchesFilter).forEach(visible::add);
         saved.stream().filter(this::matchesFilter).forEach(visible::add);
         Map<Coverage, Footprint> coverage = published == null ? Map.of() : published.result().coverage();
         Footprint downloaded = context == null ? EMPTY : context.downloaded();
-        boolean masksReady = preparedMasks != null && preparedMasks.snapshot() == prepared;
+        State visiblePreparation = State.IDLE;
+        var visiblePreparationReason = ReviewTilePreparation.Reason.NONE;
+        Footprint covered = EMPTY;
+        Footprint uncovered = downloaded;
+        if (masksReady) {
+            visiblePreparation = prepared.state();
+            visiblePreparationReason = prepared.reason();
+            covered = preparedMasks.covered();
+            uncovered = preparedMasks.uncovered();
+        } else if (prepared != null) {
+            // A newly reported readiness state has no geographic display evidence until its own masks arrive.
+            visiblePreparation = failedMasks == prepared ? State.INCOMPLETE : State.CHECKING_LOCAL;
+            uncovered = EMPTY;
+        }
         Failure visibleFailure = scopeFailure == Failure.NONE ? failure : scopeFailure;
-        return new View(Optional.ofNullable(capabilities), scanState, visibleFailure, prepared == null ? State.IDLE : prepared.state(),
-                prepared == null ? ReviewTilePreparation.Reason.NONE : prepared.reason(), downloaded,
-                masksReady ? preparedMasks.covered() : EMPTY, masksReady ? preparedMasks.uncovered() : downloaded,
+        return new View(Optional.ofNullable(capabilities), scanState, visibleFailure, visiblePreparation,
+                visiblePreparationReason, downloaded, covered, uncovered,
                 published == null ? EMPTY : published.context().downloaded(),
                 coverage.getOrDefault(Coverage.UNKNOWN_IMAGERY, EMPTY), coverage, stale, visible, saved, selected, actions);
     }
