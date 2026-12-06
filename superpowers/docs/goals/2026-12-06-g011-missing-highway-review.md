@@ -27,10 +27,10 @@ reset. The workflow preserves normal tracing, OSM data and JOSM history.
 - RC23 `96497d2a` was the planning baseline. Confirm the current integration
   base before creating worktrees. The primary checkout has unrelated work.
   Tasks 1–6 are integrated, including the manual controller and native
-  panel. Candidate `352b94fb` passed 73 focused local tests and built a
-  JAR. Task 7 still needs the hosted public and native JOSM receipts,
-  closure of the inconclusive Legacy tracker timing check, and live
-  source, OSM coverage and mapper evidence. See the ledger for details.
+  panel. Candidate `7c877fd3` passed all 19 exact-JAR headed checks locally
+  and in GitHub CI. Task 7 still needs the full public qualification
+  receipt, closure of the inconclusive Legacy tracker timing check, and
+  live source, OSM coverage and mapper evidence. See the ledger for details.
 
 ## Completion criteria
 
