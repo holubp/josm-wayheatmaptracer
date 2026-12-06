@@ -1,13 +1,13 @@
 # G011 execution checkpoint
 
-- **Checkpoint:** 2026-12-06, active, shared tiles and snapshot integrated
+- **Checkpoint:** 2026-12-06, active, Tasks 1–5 integrated and Task 6 started
 - **Goal:** [G011 missing-highway review](../../../superpowers/docs/goals/2026-12-06-g011-missing-highway-review.md)
 - **Design:** [approved design](../specs/2026-12-06-missing-highway-review-design.md)
   at `24e59a298727e24b5ac119c723e866ea88a8f603`
 - **Plan:** [reviewed implementation plan](2026-12-06-missing-highway-review-implementation.md)
   with SHA-256 `37510314abc167786682cefc18322ca4791e856236b994c082db2d828d002ec1`
 - **Planning baseline:** RC23 `96497d2a8a3f7a96cfffe4edc56a77fc6d154a8c`
-- **Integration revision / worktrees:** `codex/g011-integration` at `11ab6b38` contains shared tiles, snapshot, detector and status store. Worker tips are `8b4cda17` on `codex/g011-tiles`, `5e2b7280` on `codex/g011-snapshot`, `4572cf2c` on `codex/g011-status`, and `c46092b8` on `codex/g011-detector`. Preparation uses integration `42c1ef0d`. All are under `build/worktrees/`.
+- **Integration revision / worktrees:** `codex/g011-integration` at `3c6c022f` contains Tasks 1–5 and the Task 6 source adapter. Worker tips are `8b4cda17` on `codex/g011-tiles`, `5e2b7280` on `codex/g011-snapshot`, `4572cf2c` on `codex/g011-status`, `c46092b8` on `codex/g011-detector`, `191fe030` on `codex/g011-preparation`, and `99d5b7d6` on `codex/g011-review-source`. The detached controller has base `7f5d974f`. All worktrees are under `build/worktrees/`.
 - **Evidence:** Astra xhigh reviewed the plan against RC23. The corrections
   are in the linked plan. The isolated Gradle 9.4.1 wrapper runs offline on Termux with Java 21.
   Task 2 RED reproduced the absent scan contract at compileTestJava.
@@ -19,11 +19,11 @@
 | 2. Coverage and immutable snapshot | Reviewed, tested and integrated at `42c1ef0d` | Confirmed base | Corrected known-coordinate uncertainty and separate latitude bands. Combined Gradle passed. Verify host provenance and missing coverage in Task 6. |
 | 3. Detector and area grouping | Reviewed, tested and integrated at `11ab6b38` | Task 2 contract landed | Exact direct JUnit passed 54 tests. Repeat in the combined Gradle run. |
 | 4. Geographic status and resets | Reviewed, tested and integrated at `bd963466` | Task 2 contract landed | Task 6 must use asynchronous drain before reopening, qualify a full finding before status subtraction, and bind area reset to the current layer and footprint. |
-| 5. Preparation and provider pauses | In progress, Sol high, `codex/g011-preparation` | Tasks 1–2 integrated | Bounded missing-tile scheduling and preserved provider retry deadlines. |
-| 6. Manual scan and JOSM panel | Source adapter started independently, live wiring pending | Landed Tasks 1–2 for adapter, Tasks 1–5 for wiring | Verify exact digest and capability refusals in `codex/g011-review-source`, then prove controlled scan lifecycle, status composition and real panel controls. |
+| 5. Preparation and provider pauses | Reviewed, tested and integrated at `3c6c022f` | Tasks 1–2 integrated | Exact Gradle passed 76 tests. Exercise through the native panel and exact JAR. |
+| 6. Manual scan and JOSM panel | Adapter integrated at `aa5ccfa5`. Detached controller started. | Landed Tasks 1–4 for core, reviewed Task 5 for live wiring | Prove controlled scan lifecycle in `codex/g011-controller`, then wire the native panel with the frozen view contract. |
 | 7. Integrated qualification | Pending | Task 6 | Exact JAR public and headed evidence, independent review and local held-out results. |
 
-**Next action:** Finish and review preparation, then run the combined focused Gradle suites. Once the preparation interface lands, implement the manual scan controller, JOSM panel and real pinned-host qualification. Serialize heavy Gradle runs on the tablet.
+**Next action:** Collect the exact preparation result, finish the manual scan controller, and freeze its view contract for the panel worker. Wire and qualify the resulting JOSM workflow with the approved source and provenance boundaries. Serialize heavy Gradle runs on the tablet.
 
 **Task 6 host evidence:** JOSM 19555 exposes dataset and data-source change listeners. Use both for stale scan ownership. Its ordinary download task adds a `DataSource` with a bound and the text origin `OpenStreetMap server` for multiple reader paths. The pinned Overpass adapter strips download bounds for custom queries it considers partial. The OSM file reader accepts an arbitrary bounds origin. Use the host's verified full-coverage path and test native ordinary, filtered and opened-file cases. A parser postprocessor receives only dataset and progress monitor and cannot certify a download type on its own. Resolve production OSM provenance separately from imagery capability and headless fixture provenance.
 
@@ -46,6 +46,12 @@
 **Provenance review:** An independent inspection found no supported API that proves download type after the layer already exists. Bounds and origin are useful host metadata and can also be present on parsed files. Keep fixture provenance explicit and separate from live source permission. A plugin-owned OSM download would provide stronger provenance but expands scope and must not be added silently. Task 6 needs a way to handle uncertainty visibly while retaining the manual scan and clearable prior statuses.
 
 **Sequencing decision:** The Task 6 local reader and capability resolution depend only on the already-landed tile and snapshot APIs. The bounded adapter packet started in `codex/g011-review-source` from `11ab6b38` with Terra medium while Task 5 finishes. It changes no preparation, controller, panel or plugin lifecycle files. Live wiring still waits for Task 5.
+
+**Adapter and controller:** Worker `99d5b7d6` passed three direct JUnit tests, including one original shared with display and zero scanner transport. Source bridge and independent capability decisions landed as `aa5ccfa5`. The detached controller uses isolated base `7f5d974f` with provisional preparation API `709de97d` and changes only the controller and its tests. Check the reviewed preparation API when integrating. No live plugin wiring was started.
+
+**Task 5 review:** `709de97d` passed all 70 tests in six offline public-profile Gradle suites, with zero failures or skips. The retained log is `g011-preparation/build/g011-task5-final-709de97d.log`. Independent review found that a long server pause hid newly readable local entries, terminal refusal could show evicted tiles as covered, an unsubscribed listener could still be invoked, and a deferred retry could run after its required subscriber detached. HTTP-date parsing must support all three standard input forms. The worker is repairing these in one bounded batch. [RFC 9110 date formats](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.7)
+
+**Task 5 review closure:** Follow-up `191fe030` reproduced six failures and passed 48 direct focused cases. Independent exact-delta review closed the findings. During an active pause, bounded local-only batches can finish readiness without a new network request. Refusal paths revalidate local coverage, unsubscribe suppresses unclaimed delivery, and deferred retries require a live required alignment subscriber on admission. Valid HTTP-date forms share the maximum provider deadline. Explicit cancel retains last observed coverage, so the controller must rebind readable local tile digests before any covered-only scan. Exact offline public-profile Gradle passed 76 tests with zero failures or skips in the six suites. See `g011-preparation/build/g011-task5-final-191fe030.log`.
 
 **Provider evidence:** [Strava's current terms, section 19](https://www.strava.com/legal/terms) expressly prohibit automated access or collection under the general terms. The [OSM permission record](https://wiki.openstreetmap.org/wiki/Permissions/Strava) records permission to trace. No separate authorization for G011 background acquisition or area-wide analysis and retention was identified. Verify scheduler and the panel against synthetic or otherwise authorized sources. Live Strava capability needs separate evidence.
 
