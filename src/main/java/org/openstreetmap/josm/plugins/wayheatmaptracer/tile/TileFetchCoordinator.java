@@ -18,6 +18,7 @@ import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.PriorityBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -41,7 +42,9 @@ public final class TileFetchCoordinator implements AutoCloseable {
     private final Runnable beforePublication;
     private final ConcurrentHashMap<CacheKey, NegativeState> negatives = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, TileFetchStatus> authBlocked = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<Long, Instant> rateLimited = new ConcurrentHashMap<>();
+    // One coordinator owns one fixed transport origin. Provider limits span its credentials, layers,
+    // activities, palettes and settings generations. Access is serialized by the publication fence.
+    private Instant providerRetryNotBefore;
     private final MemoryCache memoryCache;
     private final ArrayDeque<ResultSummary> recentResults = new ArrayDeque<>();
     private final AtomicBoolean closed = new AtomicBoolean();
@@ -200,6 +203,7 @@ public final class TileFetchCoordinator implements AutoCloseable {
     }
 
     private void runFlight(Flight flight, CredentialSnapshot credentials) {
+        boolean waitingForRetry = false;
         try {
             TileFetchResult result;
             try {
@@ -214,10 +218,11 @@ public final class TileFetchCoordinator implements AutoCloseable {
                     }
                 }
             }
-            finish(flight, result);
+            waitingForRetry = result == null;
+            if (!waitingForRetry) finish(flight, result);
         } finally {
             // Retire even an abnormal worker exit; never strand admission or subscribers.
-            if (retire(flight)) flight.result.completeExceptionally(new IllegalStateException("Tile acquisition stopped."));
+            if (!waitingForRetry && retire(flight)) flight.result.completeExceptionally(new IllegalStateException("Tile acquisition stopped."));
         }
     }
 
@@ -238,6 +243,8 @@ public final class TileFetchCoordinator implements AutoCloseable {
             flight.terminal = true;
             flight.accepting = false;
             flight.queuedTask = null;
+            if (flight.scheduledRetry != null) flight.scheduledRetry.cancel(false);
+            flight.scheduledRetry = null;
             flights.remove(flight.key, flight);
             if (flight.admitted) { flight.admitted = false; admitted.decrementAndGet(); }
             return true;
@@ -251,7 +258,7 @@ public final class TileFetchCoordinator implements AutoCloseable {
     }
 
     /**
-     * Marks one generation active and invalidates stale circuit/negative state.
+     * Marks one generation active and invalidates generation-specific authentication and negative state.
      *
      * @param generation newly active settings generation
      */
@@ -263,7 +270,17 @@ public final class TileFetchCoordinator implements AutoCloseable {
             generationRevision = Math.incrementExact(generationRevision);
             negatives.keySet().removeIf(key -> key.generation().value() != next);
             authBlocked.keySet().removeIf(value -> value != next);
-            rateLimited.keySet().removeIf(value -> value != next);
+        }
+    }
+
+    /**
+     * Returns the current provider-wide remote dispatch pause. Local cache reads remain available.
+     * @return current provider Retry-After deadline or an empty value
+     */
+    public Optional<Instant> providerRetryNotBefore() {
+        synchronized (publicationFence) {
+            return Optional.ofNullable(!closed.get() && providerRetryNotBefore != null
+                && providerRetryNotBefore.isAfter(clock.instant()) ? providerRetryNotBefore : null);
         }
     }
 
@@ -329,7 +346,10 @@ public final class TileFetchCoordinator implements AutoCloseable {
             scheduledCallbacks.decrementAndGet();
             return;
         }
-        long delay = Math.max(0L, Duration.between(clock.instant(), when).toMillis());
+        Duration remaining = Duration.between(clock.instant(), when);
+        Duration maximumDelay = Duration.ofNanos(Long.MAX_VALUE);
+        long delay = remaining.isNegative() ? 0L
+            : remaining.compareTo(maximumDelay) > 0 ? Long.MAX_VALUE : remaining.toNanos();
         try {
             scheduler.schedule(() -> {
                 try {
@@ -339,7 +359,7 @@ public final class TileFetchCoordinator implements AutoCloseable {
                 } finally {
                     scheduledCallbacks.decrementAndGet();
                 }
-            }, delay, TimeUnit.MILLISECONDS);
+            }, delay, TimeUnit.NANOSECONDS);
         } catch (RejectedExecutionException ex) {
             scheduledCallbacks.decrementAndGet();
         }
@@ -540,6 +560,7 @@ public final class TileFetchCoordinator implements AutoCloseable {
             if (flight.subscribers.remove(consumer) != null && flight.subscribers.isEmpty() && !flight.terminal) {
                 flight.accepting = false;
                 cancel = true;
+                if (flight.scheduledRetry != null) retire(flight);
             }
         }
         if (cancel) flight.request.cancellation().cancel();
@@ -585,7 +606,7 @@ public final class TileFetchCoordinator implements AutoCloseable {
             return failure(request, TileFetchStatus.STALE_GENERATION, "stale-generation",
                 "Tile settings changed before acquisition started.", null);
         }
-        if (request.cachePolicy().reads()) {
+        if (flight.firstResponse == null && request.cachePolicy().reads()) {
             Optional<TileFetchResult> disk = diskCache.read(request);
             if (disk.isPresent()) {
                 synchronized (publicationFence) {
@@ -602,27 +623,27 @@ public final class TileFetchCoordinator implements AutoCloseable {
                 }
             }
         }
-        TileFetchResult blocked = blockedResult(request, cacheKey);
-        if (blocked != null) {
-            return blocked;
+        TransportResponse previous = flight.firstResponse;
+        TileFetchResult refused = beginTransport(flight);
+        if (refused != null) {
+            if (previous == null || refused.status() == TileFetchStatus.CANCELLED
+                    || refused.status() == TileFetchStatus.STALE_GENERATION) return refused;
+            return new TileFetchResult(request.address(), request.generation(), request.purpose(), refused.status(),
+                null, null, refused.httpStatus(), refused.sanitizedContentType(), previous.elapsed(), 1,
+                refused.retryNotBefore(), refused.quality(), refused.safeReasonCode(), refused.safeMessage(),
+                refused.confirmedSpatialAbsence());
         }
-        transportExecutions.incrementAndGet();
         TransportResponse response = transport.execute(request, credentials);
-        int attempts = 1;
-        Duration elapsed = response.elapsed();
-        boolean retryRequest;
-        synchronized (publicationFence) { retryRequest = unavailable(flight) == null && shouldRetryRequired(flight, response.status()); }
-        if (retryRequest) {
-            transportExecutions.incrementAndGet();
-            TransportResponse retried = transport.execute(request, credentials);
-            attempts = 2;
-            elapsed = elapsed.plus(retried.elapsed());
-            response = retried;
-        }
+        // An HTTP response already observed at this origin applies even if its consumer detached or
+        // switched settings while the request was in flight.
         synchronized (publicationFence) {
+            recordProviderDeadline(response);
             TileFetchResult invalid = unavailable(flight);
             if (invalid != null) return invalid;
+            if (previous == null && scheduleRequiredRetry(flight, response, credentials)) return null;
         }
+        int attempts = previous == null ? 1 : 2;
+        Duration elapsed = previous == null ? response.elapsed() : previous.elapsed().plus(response.elapsed());
         TileFetchResult result;
         if (response.status() == TileFetchStatus.SUCCESS_NETWORK) {
             byte[] body = response.body();
@@ -650,6 +671,8 @@ public final class TileFetchCoordinator implements AutoCloseable {
             }
         } else {
             Instant retry = response.retryNotBefore();
+            if (response.status() == TileFetchStatus.RATE_LIMITED || response.httpStatus() == 503 && retry != null)
+                retry = providerRetryNotBefore().orElse(retry);
             result = new TileFetchResult(request.address(), request.generation(), request.purpose(), response.status(),
                 null, null, response.httpStatus(), response.contentType(), elapsed, attempts, retry,
                 TileQuality.unavailable(response.reasonCode()), response.reasonCode(), safeMessage(response.status()),
@@ -663,13 +686,75 @@ public final class TileFetchCoordinator implements AutoCloseable {
         return result;
     }
 
-    private boolean shouldRetryRequired(Flight flight, TileFetchStatus status) {
-        if (status != TileFetchStatus.HTTP_SERVER_ERROR && status != TileFetchStatus.NETWORK_ERROR
-            && status != TileFetchStatus.CONNECT_TIMEOUT && status != TileFetchStatus.READ_TIMEOUT) return false;
-        Instant now = clock.instant();
-        return flight.request.deadline().isAfter(now) && flight.subscribers.values().stream().anyMatch(request ->
-            request.purpose() == TilePurpose.ALIGNMENT_REQUIRED && request.deadline().isAfter(now)
-                && !request.cancellation().isCancelled());
+    /** Linearizes each remote attempt with newly observed provider pauses and flight ownership. */
+    private TileFetchResult beginTransport(Flight flight) {
+        synchronized (publicationFence) {
+            TileFetchResult invalid = unavailable(flight);
+            if (invalid != null) return invalid;
+            if (!flight.request.deadline().isAfter(clock.instant())) {
+                return failure(flight.request, TileFetchStatus.OFFLINE, "deadline",
+                    "The tile acquisition deadline expired before transport started.", null);
+            }
+            TileFetchResult blocked = blockedResult(flight.request, flight.key.key());
+            if (blocked != null) return blocked;
+            transportExecutions.incrementAndGet();
+            return null;
+        }
+    }
+
+    /** Requires the publication fence and retains the existing admission for the single deferred retry. */
+    private boolean scheduleRequiredRetry(Flight flight, TransportResponse response, CredentialSnapshot credentials) {
+        TileFetchStatus status = response.status();
+        if (response.retryNotBefore() != null || (status != TileFetchStatus.HTTP_SERVER_ERROR
+            && status != TileFetchStatus.NETWORK_ERROR && status != TileFetchStatus.CONNECT_TIMEOUT
+            && status != TileFetchStatus.READ_TIMEOUT)) return false;
+        Duration delay = policy.transientFailureTtl();
+        Instant eligibleAt = clock.instant().plus(delay);
+        if (!flight.request.deadline().isAfter(eligibleAt)
+            || blockedResult(flight.request, flight.key.key()) != null
+            || flight.subscribers.values().stream().noneMatch(request -> request.purpose() == TilePurpose.ALIGNMENT_REQUIRED
+                && request.deadline().isAfter(eligibleAt) && !request.cancellation().isCancelled())) return false;
+        flight.firstResponse = response;
+        try {
+            flight.scheduledRetry = scheduler.schedule(() -> queueRequiredRetry(flight, credentials),
+                delay.toNanos(), TimeUnit.NANOSECONDS);
+            return true;
+        } catch (RejectedExecutionException closedScheduler) {
+            return false;
+        }
+    }
+
+    private void queueRequiredRetry(Flight flight, CredentialSnapshot credentials) {
+        TileFetchResult refused;
+        synchronized (publicationFence) {
+            if (flight.terminal) return;
+            flight.scheduledRetry = null;
+            refused = unavailable(flight);
+            if (refused == null) {
+                var retry = new PrioritizedTask(flight.priority, sequence.getAndIncrement(),
+                    () -> runFlight(flight, credentials));
+                flight.queuedTask = retry;
+                try {
+                    workers.execute(retry);
+                } catch (RejectedExecutionException closedWorker) {
+                    refused = failure(flight.request, TileFetchStatus.CANCELLED, "closed",
+                        "Tile acquisition is closed.", null);
+                }
+            }
+        }
+        if (refused != null) finish(flight, refused);
+    }
+
+    private void recordProviderDeadline(TransportResponse response) {
+        Instant retry = response.retryNotBefore();
+        if (retry == null && response.status() == TileFetchStatus.RATE_LIMITED) {
+            retry = clock.instant().plus(policy.rateLimitFallback());
+        }
+        if (retry != null && (response.httpStatus() == 429 || response.httpStatus() == 503
+                || response.status() == TileFetchStatus.RATE_LIMITED)
+            && (providerRetryNotBefore == null || retry.isAfter(providerRetryNotBefore))) {
+            providerRetryNotBefore = retry;
+        }
     }
 
     private TileFetchResult blockedResult(TileRequest request, CacheKey cacheKey) {
@@ -678,8 +763,8 @@ public final class TileFetchCoordinator implements AutoCloseable {
             return failure(request, TileFetchStatus.AUTH_FAILURE, "auth-circuit",
                 "Managed tile authentication is blocked until settings change.", null);
         }
-        Instant rate = rateLimited.get(request.generation().value());
-        if (rate != null && rate.isAfter(clock.instant())) {
+        Instant rate = providerRetryNotBefore().orElse(null);
+        if (rate != null) {
             retrySuppressed.incrementAndGet();
             return failure(request, TileFetchStatus.RATE_LIMITED, "rate-circuit",
                 "Managed tile requests are rate limited.", rate);
@@ -708,12 +793,8 @@ public final class TileFetchCoordinator implements AutoCloseable {
             authBlocked.put(key.generation().value(), result.status());
             return;
         }
-        if (result.status() == TileFetchStatus.RATE_LIMITED) {
-            Instant retry = result.retryNotBefore() == null
-                ? clock.instant().plus(policy.rateLimitFallback()) : result.retryNotBefore();
-            rateLimited.put(key.generation().value(), retry);
-            return;
-        }
+        if (result.status() == TileFetchStatus.RATE_LIMITED
+            || (result.httpStatus() == 503 && result.retryNotBefore() != null)) return;
         Instant retry = clock.instant().plus(ttl(result.status()));
         if (negatives.size() >= policy.negativeCacheEntries()) {
             negatives.keys().asIterator().forEachRemaining(candidate -> {
@@ -761,6 +842,8 @@ public final class TileFetchCoordinator implements AutoCloseable {
         final Map<CompletableFuture<TileFetchResult>, TileRequest> subscribers = new java.util.IdentityHashMap<>();
         int priority;
         PrioritizedTask queuedTask;
+        ScheduledFuture<?> scheduledRetry;
+        TransportResponse firstResponse;
         boolean accepting = true, started, terminal, admitted;
         Flight(FlightKey key, TileRequest source) {
             this.key = key;

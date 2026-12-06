@@ -6,6 +6,7 @@ import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.SocketTimeoutException;
 import java.net.URI;
+import java.time.DateTimeException;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZonedDateTime;
@@ -72,8 +73,10 @@ public final class HttpUrlConnectionTileTransport implements ManagedTileTranspor
                     null, started, "http-no-tile");
             }
             if (status >= 500) {
+                Instant retry = status == 503
+                    ? parseServerDeadline(connection.getHeaderField("Retry-After"), Instant.now()) : null;
                 return response(TileFetchStatus.HTTP_SERVER_ERROR, status, connection.getContentType(), null,
-                    null, started, "http-server");
+                    retry, started, "http-server");
             }
             if (status < 200 || status >= 300) {
                 return response(TileFetchStatus.HTTP_CLIENT_ERROR, status, connection.getContentType(), null,
@@ -107,23 +110,26 @@ public final class HttpUrlConnectionTileTransport implements ManagedTileTranspor
     }
 
     static Instant parseRetryAfter(String value, Instant now, TileReliabilityPolicy policy) {
-        Instant fallback = now.plus(policy.rateLimitFallback());
-        if (value == null || value.isBlank()) {
-            return fallback;
-        }
-        Instant parsed;
-        try {
-            long seconds = Long.parseLong(value.trim());
-            parsed = now.plusSeconds(Math.max(0L, seconds));
-        } catch (NumberFormatException ex) {
+        Instant parsed = parseServerDeadline(value, now);
+        return parsed != null ? parsed : now.plus(policy.rateLimitFallback());
+    }
+
+    private static Instant parseServerDeadline(String value, Instant now) {
+        if (value == null || value.isBlank()) return null;
+        String header = value.trim();
+        if (header.chars().allMatch(character -> character >= '0' && character <= '9')) {
             try {
-                parsed = ZonedDateTime.parse(value.trim(), DateTimeFormatter.RFC_1123_DATE_TIME).toInstant();
-            } catch (DateTimeParseException invalid) {
-                return fallback;
+                return now.plusSeconds(Long.parseLong(header));
+            } catch (DateTimeException | ArithmeticException | NumberFormatException excessive) {
+                return Instant.MAX;
             }
         }
-        Instant maximum = now.plus(policy.rateLimitMaximum());
-        return parsed.isAfter(maximum) ? maximum : parsed;
+        try {
+            Instant parsed = ZonedDateTime.parse(header, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant();
+            return parsed.isBefore(now) ? now : parsed;
+        } catch (DateTimeParseException invalid) {
+            return null;
+        }
     }
 
     private int boundedTimeout(TileRequest request, int configuredMillis) {

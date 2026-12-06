@@ -148,7 +148,7 @@ class PreparedTileSourceTest {
         var singleWorker = new TileReliabilityPolicy(1, defaults.maximumQueueSize(), defaults.connectTimeoutMillis(),
             defaults.readTimeoutMillis(), defaults.maximumBodyBytes(), defaults.memoryCacheBytes(),
             defaults.negativeCacheEntries(), defaults.noTileTtl(), defaults.contentFailureTtl(),
-            defaults.transientFailureTtl(), defaults.rateLimitFallback(), defaults.rateLimitMaximum());
+            defaults.transientFailureTtl(), defaults.rateLimitFallback());
         var started = new LinkedBlockingQueue<Integer>();
         var release = new CountDownLatch(1);
         try (var coordinator = new TileFetchCoordinator((request, credentials) -> {
@@ -191,7 +191,7 @@ class PreparedTileSourceTest {
         var singleWorker = new TileReliabilityPolicy(1, 3, defaults.connectTimeoutMillis(),
             defaults.readTimeoutMillis(), defaults.maximumBodyBytes(), defaults.memoryCacheBytes(),
             defaults.negativeCacheEntries(), defaults.noTileTtl(), defaults.contentFailureTtl(),
-            defaults.transientFailureTtl(), defaults.rateLimitFallback(), defaults.rateLimitMaximum());
+            defaults.transientFailureTtl(), defaults.rateLimitFallback());
         var started = new LinkedBlockingQueue<Integer>();
         var release = new CountDownLatch(1);
         try (var coordinator = new TileFetchCoordinator((request, credentials) -> {

@@ -180,7 +180,7 @@ public final class ReviewScanSnapshot {
         long n = 1L << zoom; double r = Math.toRadians(lat);
         return (int)Math.max(0, Math.min(n - 1, Math.floor((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2 * n)));
     }
-    private static Rectangle2D tileBounds(ManagedTileAddress address) {
+    static Rectangle2D tileBounds(ManagedTileAddress address) {
         double n = (double)(1L << address.zoom());
         double x0 = address.x() / n * 360 - 180, x1 = (address.x() + 1) / n * 360 - 180;
         double y0 = Math.toDegrees(Math.atan(Math.sinh(Math.PI * (1 - 2 * address.y() / n))));

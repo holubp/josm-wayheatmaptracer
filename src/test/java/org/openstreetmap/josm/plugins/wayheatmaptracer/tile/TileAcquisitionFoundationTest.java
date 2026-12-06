@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -437,15 +438,136 @@ class TileAcquisitionFoundationTest {
     }
 
     @Test
-    void retryAfterSupportsDeltaDateAndBoundedFallback() {
+    void retryAfterSupportsFullDeltaDateAndFallback() {
         TileReliabilityPolicy policy = TileReliabilityPolicy.defaults();
         Instant now = Instant.parse("2026-08-31T00:00:00Z");
         assertEquals(now.plusSeconds(30), HttpUrlConnectionTileTransport.parseRetryAfter("30", now, policy));
         assertEquals(now.plusSeconds(60), HttpUrlConnectionTileTransport.parseRetryAfter("invalid", now, policy));
-        assertEquals(now.plus(Duration.ofMinutes(15)),
+        assertEquals(now.plusSeconds(999999),
             HttpUrlConnectionTileTransport.parseRetryAfter("999999", now, policy));
         assertEquals(now.plusSeconds(120), HttpUrlConnectionTileTransport.parseRetryAfter(
             "Mon, 31 Aug 2026 00:02:00 GMT", now, policy));
+    }
+
+    @Test
+    void transportPreservesLong429And503HeadersAndOptional503Backoff() throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/identified/globalheat/all/hot/15/", exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            if (!path.contains("/3/")) exchange.getResponseHeaders().set("Retry-After", "3600");
+            exchange.sendResponseHeaders(path.contains("/1/") && !path.contains("/2/") && !path.contains("/3/")
+                ? 429 : 503, -1);
+            exchange.close();
+        });
+        server.start();
+        try {
+            URI origin = URI.create("http://127.0.0.1:" + server.getAddress().getPort());
+            var transport = new HttpUrlConnectionTileTransport(new ManagedTileUrlBuilder(origin, true),
+                TileReliabilityPolicy.defaults());
+            Instant started = Instant.now();
+            TransportResponse limited = transport.execute(request(address("hot", 1), 8, TilePurpose.ACCESS_PROBE),
+                credentials());
+            assertEquals(429, limited.httpStatus());
+            assertFalse(limited.retryNotBefore().isBefore(started.plusSeconds(3600)));
+            TransportResponse deferred = transport.execute(request(address("hot", 2), 8, TilePurpose.ACCESS_PROBE),
+                credentials());
+            assertEquals(503, deferred.httpStatus());
+            assertNotNull(deferred.retryNotBefore());
+            assertFalse(deferred.retryNotBefore().isBefore(started.plusSeconds(3600)));
+            TransportResponse temporary = transport.execute(request(address("hot", 3), 8, TilePurpose.ACCESS_PROBE),
+                credentials());
+            assertEquals(503, temporary.httpStatus());
+            assertNull(temporary.retryNotBefore());
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void lateShorterRetryAfterCannotWin() throws Exception {
+        assertProviderDeadlineAcrossGeneration(false);
+        assertProviderDeadlineAcrossGeneration(true);
+    }
+
+    private void assertProviderDeadlineAcrossGeneration(boolean longResponseArrivesLast) throws Exception {
+        Instant now = Instant.parse("2026-08-31T00:00:00Z");
+        MutableClock clock = new MutableClock(now);
+        Instant longDeadline = now.plus(Duration.ofHours(3));
+        Instant shortDeadline = now.plus(Duration.ofMinutes(2));
+        CountDownLatch entered = new CountDownLatch(2);
+        CountDownLatch releaseLong = new CountDownLatch(1);
+        CountDownLatch releaseShort = new CountDownLatch(1);
+        byte[] body = png(tile(new Color(255, 120, 0, 255)));
+        AtomicInteger executions = new AtomicInteger();
+        ManagedTileTransport transport = (tileRequest, credential) -> {
+            executions.incrementAndGet();
+            int x = tileRequest.address().x();
+            if (x > 2) return success(body);
+            entered.countDown();
+            await(x == 1 ? releaseLong : releaseShort);
+            return new TransportResponse(x == 1 ? TileFetchStatus.HTTP_SERVER_ERROR : TileFetchStatus.RATE_LIMITED,
+                x == 1 ? 503 : 429, "", null, x == 1 ? longDeadline : shortDeadline, Duration.ZERO, "http-limit");
+        };
+        long generation = longResponseArrivesLast ? 73 : 71;
+        try (TileFetchCoordinator coordinator = coordinator(transport, clock)) {
+            coordinator.updateActiveGeneration(new ManagedTileGeneration(generation));
+            assertTrue(coordinator.fetch(request(address("hot", 3), generation, TilePurpose.MANAGED_DISPLAY), credentials())
+                .toCompletableFuture().get(2, TimeUnit.SECONDS).usable());
+            var longFlight = coordinator.fetch(request(address("hot", 1), generation, TilePurpose.ALIGNMENT_REQUIRED),
+                credentials()).toCompletableFuture();
+            var shortFlight = coordinator.fetch(request(address("hot", 2), generation, TilePurpose.MANAGED_DISPLAY),
+                credentials()).toCompletableFuture();
+            assertTrue(entered.await(2, TimeUnit.SECONDS));
+            (longResponseArrivesLast ? releaseShort : releaseLong).countDown();
+            (longResponseArrivesLast ? shortFlight : longFlight).get(2, TimeUnit.SECONDS);
+            assertTrue(coordinator.fetch(request(address("hot", 3), generation, TilePurpose.ALIGNMENT_REQUIRED),
+                credentials()).toCompletableFuture().get(2, TimeUnit.SECONDS).usable());
+            coordinator.updateActiveGeneration(new ManagedTileGeneration(generation + 1));
+            (longResponseArrivesLast ? releaseLong : releaseShort).countDown();
+            assertEquals(TileFetchStatus.STALE_GENERATION, (longResponseArrivesLast ? longFlight : shortFlight)
+                .get(2, TimeUnit.SECONDS).status());
+            clock.advance(Duration.ofMinutes(3));
+            TileFetchResult blocked = coordinator.fetch(request(address("hot", 4), generation + 1, TilePurpose.MANAGED_DISPLAY),
+                credentials()).toCompletableFuture().get(2, TimeUnit.SECONDS);
+            assertEquals(longDeadline, blocked.retryNotBefore());
+            assertEquals(3, executions.get());
+            clock.advance(Duration.ofMinutes(177));
+            TileRequest eligible = new TileRequest(address("hot", 4), new ManagedTileGeneration(generation + 1),
+                TilePurpose.MANAGED_DISPLAY, TileCachePolicy.USE_CACHE, clock.instant().plusSeconds(10),
+                new CancellationToken());
+            assertTrue(coordinator.fetch(eligible, credentials()).toCompletableFuture().get(2, TimeUnit.SECONDS).usable());
+            assertEquals(4, executions.get());
+        } finally {
+            releaseLong.countDown();
+            releaseShort.countDown();
+        }
+    }
+
+    @Test
+    void queuedRequiredRetryHonoursPauseBeforeNetworkDispatch() throws Exception {
+        CountDownLatch firstAttempt = new CountDownLatch(1);
+        AtomicInteger requiredExecutions = new AtomicInteger();
+        Instant pause = Instant.now().plusSeconds(120);
+        ManagedTileTransport transport = (tileRequest, credential) -> {
+            if (tileRequest.address().x() == 1) {
+                requiredExecutions.incrementAndGet();
+                firstAttempt.countDown();
+                return new TransportResponse(TileFetchStatus.HTTP_SERVER_ERROR, 503, "", null, null,
+                    Duration.ZERO, "http-server");
+            }
+            return new TransportResponse(TileFetchStatus.RATE_LIMITED, 429, "", null, pause,
+                Duration.ZERO, "http-rate-limit");
+        };
+        try (TileFetchCoordinator coordinator = coordinator(transport, Clock.systemUTC())) {
+            coordinator.updateActiveGeneration(new ManagedTileGeneration(75));
+            var required = coordinator.fetch(request(address("hot", 1), 75, TilePurpose.ALIGNMENT_REQUIRED),
+                credentials()).toCompletableFuture();
+            assertTrue(firstAttempt.await(2, TimeUnit.SECONDS));
+            assertEquals(pause, coordinator.fetch(request(address("hot", 2), 75, TilePurpose.MANAGED_DISPLAY),
+                credentials()).toCompletableFuture().get(2, TimeUnit.SECONDS).retryNotBefore());
+            assertEquals(pause, required.get(5, TimeUnit.SECONDS).retryNotBefore());
+            assertEquals(1, requiredExecutions.get());
+        }
     }
 
     private TileFetchCoordinator coordinator(ManagedTileTransport transport, Clock clock) {
@@ -511,7 +633,7 @@ class TileAcquisitionFoundationTest {
     }
 
     private static final class MutableClock extends Clock {
-        private Instant now;
+        private volatile Instant now;
         MutableClock(Instant now) { this.now = now; }
         void advance(Duration duration) { now = now.plus(duration); }
         @Override public ZoneId getZone() { return ZoneId.of("UTC"); }

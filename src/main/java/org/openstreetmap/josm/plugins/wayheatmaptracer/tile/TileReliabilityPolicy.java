@@ -16,7 +16,6 @@ import java.time.Duration;
  * @param contentFailureTtl invalid-content suppression duration
  * @param transientFailureTtl transient failure suppression duration
  * @param rateLimitFallback fallback rate-limit pause
- * @param rateLimitMaximum maximum operational rate-limit pause
  */
 public record TileReliabilityPolicy(
     int workerConcurrency,
@@ -29,8 +28,7 @@ public record TileReliabilityPolicy(
     Duration noTileTtl,
     Duration contentFailureTtl,
     Duration transientFailureTtl,
-    Duration rateLimitFallback,
-    Duration rateLimitMaximum
+    Duration rateLimitFallback
 ) {
     /** Validates policy bounds. */
     public TileReliabilityPolicy {
@@ -49,6 +47,6 @@ public record TileReliabilityPolicy(
     public static TileReliabilityPolicy defaults() {
         return new TileReliabilityPolicy(3, 512, 10_000, 20_000, 8 * 1024 * 1024,
             96L * 1024L * 1024L, 2048, Duration.ofMinutes(5), Duration.ofMinutes(5),
-            Duration.ofSeconds(1), Duration.ofSeconds(60), Duration.ofMinutes(15));
+            Duration.ofSeconds(1), Duration.ofSeconds(60));
     }
 }

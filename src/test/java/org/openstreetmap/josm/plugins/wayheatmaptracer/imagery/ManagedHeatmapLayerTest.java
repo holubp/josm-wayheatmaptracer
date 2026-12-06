@@ -362,7 +362,7 @@ class ManagedHeatmapLayerTest {
         var single = new TileReliabilityPolicy(1, defaults.maximumQueueSize(), defaults.connectTimeoutMillis(),
             defaults.readTimeoutMillis(), defaults.maximumBodyBytes(), defaults.memoryCacheBytes(),
             defaults.negativeCacheEntries(), defaults.noTileTtl(), defaults.contentFailureTtl(),
-            defaults.transientFailureTtl(), defaults.rateLimitFallback(), defaults.rateLimitMaximum());
+            defaults.transientFailureTtl(), defaults.rateLimitFallback());
         var classifier = new TileDecoderClassifier();
         var coordinator = new TileFetchCoordinator(transport, new ManagedTileCache(root, classifier), classifier, single);
         coordinator.updateActiveGeneration(GENERATION);
