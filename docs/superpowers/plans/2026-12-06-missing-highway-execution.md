@@ -9,12 +9,13 @@
 - **Planning baseline:** RC23 `96497d2a8a3f7a96cfffe4edc56a77fc6d154a8c`
 - **Integration revision / worktrees:** `codex/g011-integration` at `6eb1baa5` for the plan and design checkpoint. Task 1 uses `codex/g011-tiles` at RC23 with Sol high. Task 2 uses `codex/g011-snapshot` at RC23 with Terra medium. All three are under `build/worktrees/`. The managed worktree operation failed to populate; native Git populated the isolated worktrees.
 - **Evidence:** Astra xhigh reviewed the plan against RC23. The corrections
-  are in the linked plan. Implementation tests and live source readiness
-  have no evidence yet.
+  are in the linked plan. The isolated Gradle 9.4.1 wrapper runs offline on Termux with Java 21.
+  Task 2 RED reproduced the absent scan contract at compileTestJava.
+  Task 1 commit `65011eb4` passed 106 focused/public regression tests in seven suites (zero failures, errors or skips). Independent review is running. Task 2 still needs its full focused run. Live source readiness is open.
 
 | Task | Status | Depends on | Next evidence |
 | --- | --- | --- | --- |
-| 1. Shared tiles and local-only reads | In progress | Confirmed base | One original PNG shared across display and preparation. Zero scan transport. |
+| 1. Shared tiles and local-only reads | Tested, review pending | Confirmed base | One original PNG shared across display and preparation. Zero scan transport. |
 | 2. Coverage and immutable snapshot | In progress | Confirmed base | True download union, holes and bound tile content with a fake local reader. |
 | 3. Detector and area grouping | Pending | Task 2 contract | Supported outside length, both labels and seam and switchback controls. |
 | 4. Geographic status and resets | Pending | Task 2 contract | Hand-built footprint tests for overlap, restart and both reset scopes. |
