@@ -216,19 +216,30 @@ def test_public_artifact_upload_is_exactly_allowlisted_and_gated() -> None:
 
 def test_missing_highway_smoke_consumes_same_run_candidate_and_host() -> None:
     smoke = _workflow()["jobs"]["missing-highway-gui-smoke"]
-    assert smoke["needs"] == ["qualification-route", "public-validation"]
+    assert smoke["needs"] == ["qualification-route", "public-validation", "rc-package"]
     assert smoke["if"] == (
-        "needs.qualification-route.outputs.mode == 'ordinary' && "
-        "(github.event_name == 'pull_request' || github.ref_type == 'branch')"
+        "always() && !cancelled() && needs.qualification-route.result == 'success' && "
+        "((needs.qualification-route.outputs.mode == 'candidate' && needs.rc-package.result == 'success') || "
+        "(needs.qualification-route.outputs.mode == 'ordinary' && needs.public-validation.result == 'success' && "
+        "(github.event_name == 'pull_request' || github.ref_type == 'branch')))"
     )
     assert smoke.get("continue-on-error") in (None, "false")
     steps = smoke["steps"]
     assert all(step.get("continue-on-error") in (None, "false") for step in steps)
-    downloads = [step["with"] for step in steps if step.get("uses") == "actions/download-artifact@v4"]
-    assert downloads == [
+    downloads = [step for step in steps if step.get("uses") == "actions/download-artifact@v4"]
+    assert [step["with"] for step in downloads] == [
         {"name": "public-validated-wayheatmaptracer", "path": "${{ runner.temp }}/missing-highway-candidate"},
         {"name": "public-validation-josm19555-host", "path": HOST_OUTPUT},
+        {"artifact-ids": "${{ needs.rc-package.outputs.package-artifact-id }}", "merge-multiple": "true",
+         "path": "${{ runner.temp }}/missing-highway-candidate"},
     ]
+    assert [step["if"] for step in downloads] == [
+        "needs.public-validation.result == 'success'", "needs.public-validation.result == 'success'",
+        "needs.rc-package.result == 'success'",
+    ]
+    package = next(step for step in steps if step.get("name") == "Verify the exact release candidate package")
+    assert package["if"] == "needs.rc-package.result == 'success'"
+    assert package["run"] == 'python3 scripts/ci/rc-qualification.py verify-package "$RUNNER_TEMP/missing-highway-candidate"'
     host_verify = next(step for step in steps if step.get("name") == "Reverify the original pinned host and receipt")
     assert host_verify["run"] == (
         'python3 scripts/prepare-ci-josm19555.py --output-dir "$RUNNER_TEMP/josm19555-host"'
@@ -239,7 +250,7 @@ def test_missing_highway_smoke_consumes_same_run_candidate_and_host() -> None:
         "xvfb-run -a -s '-screen 0 1920x1080x24' sh gradlew missingHighwayGuiSmoke \\",
         '  -PpublicCandidateJar="$RUNNER_TEMP/missing-highway-candidate/wayheatmaptracer.jar"',
     ]
-    assert steps.index(host_verify) < steps.index(run)
+    assert steps.index(package) < steps.index(host_verify) < steps.index(run)
 
 
 def test_public_gui_smoke_is_xvfb_gated_and_failure_remains_a_job_failure() -> None:
@@ -367,7 +378,7 @@ def test_rc_package_is_promoted_only_after_every_release_gate():
         assert exact_package["with"]["artifact-ids"] == "${{ needs.rc-package.outputs.package-artifact-id }}"
         assert exact_package["with"]["merge-multiple"] == "true"
     assert jobs["rc-junit"]["strategy"] == {"fail-fast": "false", "matrix": {"shard": ["0", "1", "2", "3"]}}
-    qualification_gates = ["rc-package", "rc-junit", "public-gui-smoke",
+    qualification_gates = ["rc-package", "rc-junit", "public-gui-smoke", "missing-highway-gui-smoke",
                            "legacy-normal-performance", "legacy-tracker-performance"]
     assert jobs["rc-qualified"]["needs"] == ["qualification-route", *qualification_gates]
     assert jobs["rc-qualified"]["if"] == " && ".join([

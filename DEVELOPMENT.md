@@ -130,10 +130,12 @@ The validator covers zooms 10-16, 256/512-pixel tiles, representative latitudes,
 ### Missing Highway Review host qualification
 
 Ordinary branch and pull-request CI runs `missingHighwayGuiSmoke` after
-public validation. The smoke compiles its tools entry point against the
-original validated plugin JAR and runs against that JAR and the same pinned
-JOSM 19555 host. It verifies the loaded code sources, reports the SHA-256
-digests of both JARs and the host receipt, and requires a headed display.
+public validation, using its validated plugin JAR and pinned JOSM 19555 host.
+Release qualification gives the smoke the same verified package as the
+JUnit shards and the other GUI scenarios. A passing smoke is required before
+that package can be promoted. The smoke requires a headed display, verifies
+the loaded code sources, and reports the SHA-256 digests of both JARs and of
+the host receipt.
 Two isolated JOSM launches share only the synthetic fixture's persisted
 decisions and cache. The smoke receipt is
 `build/reports/missing-highway-gui-smoke/summary.json`.

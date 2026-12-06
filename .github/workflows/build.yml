@@ -170,13 +170,14 @@ jobs:
           retention-days: 5
 
   rc-qualified:
-    needs: [qualification-route, rc-package, rc-junit, public-gui-smoke, legacy-normal-performance, legacy-tracker-performance]
+    needs: [qualification-route, rc-package, rc-junit, public-gui-smoke, missing-highway-gui-smoke, legacy-normal-performance, legacy-tracker-performance]
     if: >-
       always() && !cancelled() && needs.qualification-route.result == 'success' &&
       needs.qualification-route.outputs.mode == 'candidate' &&
       needs.rc-package.result == 'success' &&
       needs.rc-junit.result == 'success' &&
       needs.public-gui-smoke.result == 'success' &&
+      needs.missing-highway-gui-smoke.result == 'success' &&
       needs.legacy-normal-performance.result == 'success' &&
       needs.legacy-tracker-performance.result == 'success'
     runs-on: ubuntu-24.04
@@ -283,8 +284,12 @@ jobs:
           retention-days: 5
 
   missing-highway-gui-smoke:
-    needs: [qualification-route, public-validation]
-    if: needs.qualification-route.outputs.mode == 'ordinary' && (github.event_name == 'pull_request' || github.ref_type == 'branch')
+    needs: [qualification-route, public-validation, rc-package]
+    if: >-
+      always() && !cancelled() && needs.qualification-route.result == 'success' &&
+      ((needs.qualification-route.outputs.mode == 'candidate' && needs.rc-package.result == 'success') ||
+      (needs.qualification-route.outputs.mode == 'ordinary' && needs.public-validation.result == 'success' &&
+      (github.event_name == 'pull_request' || github.ref_type == 'branch')))
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -296,13 +301,24 @@ jobs:
           distribution: temurin
           java-version: "17"
       - uses: actions/download-artifact@v4
+        if: needs.public-validation.result == 'success'
         with:
           name: public-validated-wayheatmaptracer
           path: ${{ runner.temp }}/missing-highway-candidate
       - uses: actions/download-artifact@v4
+        if: needs.public-validation.result == 'success'
         with:
           name: public-validation-josm19555-host
           path: ${{ runner.temp }}/josm19555-host
+      - uses: actions/download-artifact@v4
+        if: needs.rc-package.result == 'success'
+        with:
+          artifact-ids: ${{ needs.rc-package.outputs.package-artifact-id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/missing-highway-candidate
+      - name: Verify the exact release candidate package
+        if: needs.rc-package.result == 'success'
+        run: python3 scripts/ci/rc-qualification.py verify-package "$RUNNER_TEMP/missing-highway-candidate"
       - name: Reverify the original pinned host and receipt
         run: python3 scripts/prepare-ci-josm19555.py --output-dir "$RUNNER_TEMP/josm19555-host"
       - name: Run Missing Highway Review in headed JOSM on the validated JAR
