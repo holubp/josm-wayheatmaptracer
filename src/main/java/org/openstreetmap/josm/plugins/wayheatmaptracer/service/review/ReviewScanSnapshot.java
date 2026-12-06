@@ -60,28 +60,9 @@ public final class ReviewScanSnapshot {
         List<Bounds> bounds = copy.bounds();
         List<ReviewScanInput.HighwaySegment> highways = copy.highways();
         boolean incomplete = copy.incomplete();
-        Area downloaded = new Area();
-        for (Bounds b : bounds) {
-            if (b.crosses180thMeridian() || b.getMinLat() < -MAX_LAT || b.getMaxLat() > MAX_LAT) throw new CoordinateSupportException();
-            downloaded.add(new Area(b.asRect()));
-        }
-        Set<ManagedTileAddress> addresses = new LinkedHashSet<>();
-        long visits = 0;
-        for (Bounds b : bounds) {
-            int x0 = tileX(b.getMinLon(), source.zoom()), x1 = tileX(b.getMaxLon(), source.zoom());
-            int y0 = tileY(b.getMaxLat(), source.zoom()), y1 = tileY(b.getMinLat(), source.zoom());
-            long candidates = ((long)x1 - x0 + 1) * ((long)y1 - y0 + 1);
-            visits += candidates;
-            if (candidates < 0 || visits > 200_000) throw new CapacityException();
-            for (int x = x0; x <= x1; x++) for (int y = y0; y <= y1; y++) {
-                check(token);
-                ManagedTileAddress address = new ManagedTileAddress(source.scope().activity(), source.palette(), source.zoom(), x, y);
-                if (downloaded.intersects(tileBounds(address))) {
-                    addresses.add(address);
-                    if (addresses.size() > MAX_ADDRESSES) throw new CapacityException();
-                }
-            }
-        }
+        Scope scope = scopeFromBounds(bounds, source, token);
+        Area downloaded = scope.downloaded().area();
+        Set<ManagedTileAddress> addresses = scope.eligibleAddresses();
         Map<ManagedTileAddress, ReviewScanInput.TileIdentity> manifest = new LinkedHashMap<>();
         Area missing = new Area();
         for (ManagedTileAddress address : addresses) {
@@ -120,6 +101,54 @@ public final class ReviewScanSnapshot {
                 new ReviewScanInput.Footprint(unknownOsm), new ReviewScanInput.Footprint(margin),
                 new ReviewScanInput.Footprint(unknownSupport), java.util.Optional.ofNullable(support), highways,
                 addresses, manifest, revision(layer, bounds, highways, copy.incompleteWitness(), provenance));
+    }
+    /** Detached downloaded coverage and eligible source tiles; no imagery or road geometry is read. */
+    public record Scope(ReviewScanInput.Footprint downloaded, Set<ManagedTileAddress> eligibleAddresses) {
+        public Scope {
+            java.util.Objects.requireNonNull(downloaded);
+            eligibleAddresses = java.util.Collections.unmodifiableSet(new LinkedHashSet<>(eligibleAddresses));
+        }
+    }
+
+    /** Capture recorded download bounds under the dataset lock, then enumerate tiles off-thread. */
+    public static Scope captureScope(OsmDataLayer layer, ReviewScanInput.ScanSource source, CancellationToken token) {
+        check(token);
+        DataSet data = layer.getDataSet();
+        List<Bounds> bounds;
+        Lock lock = data.getReadLock(); lock.lock();
+        try {
+            check(token);
+            bounds = data.getDataSourceBounds().stream().map(Bounds::new).toList();
+        } finally { lock.unlock(); }
+        return scopeFromBounds(bounds, source, token);
+    }
+
+    private static Scope scopeFromBounds(List<Bounds> bounds, ReviewScanInput.ScanSource source, CancellationToken token) {
+        check(token);
+        Area downloaded = new Area();
+        for (Bounds b : bounds) {
+            if (b.crosses180thMeridian() || b.getMinLat() < -MAX_LAT || b.getMaxLat() > MAX_LAT) throw new CoordinateSupportException();
+            downloaded.add(new Area(b.asRect()));
+        }
+        Set<ManagedTileAddress> addresses = new LinkedHashSet<>();
+        long visits = 0;
+        for (Bounds b : bounds) {
+            int x0 = tileX(b.getMinLon(), source.zoom()), x1 = tileX(b.getMaxLon(), source.zoom());
+            int y0 = tileY(b.getMaxLat(), source.zoom()), y1 = tileY(b.getMinLat(), source.zoom());
+            long candidates = ((long)x1 - x0 + 1) * ((long)y1 - y0 + 1);
+            visits += candidates;
+            if (candidates < 0 || visits > 200_000) throw new CapacityException();
+            for (int x = x0; x <= x1; x++) for (int y = y0; y <= y1; y++) {
+                check(token);
+                ManagedTileAddress address = new ManagedTileAddress(source.scope().activity(), source.palette(), source.zoom(), x, y);
+                if (downloaded.intersects(tileBounds(address))) {
+                    addresses.add(address);
+                    if (addresses.size() > MAX_ADDRESSES) throw new CapacityException();
+                }
+            }
+        }
+        check(token);
+        return new Scope(new ReviewScanInput.Footprint(downloaded), addresses);
     }
     private record OsmCopy(List<Bounds> bounds, List<ReviewScanInput.HighwaySegment> highways, List<ReviewScanInput.HighwaySegment> locatedIncomplete, boolean incomplete, String incompleteWitness) { }
     private static OsmCopy copyOsm(OsmDataLayer layer, OsmProvenance provenance, CancellationToken token) {

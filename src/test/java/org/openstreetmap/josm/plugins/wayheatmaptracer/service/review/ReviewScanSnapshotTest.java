@@ -81,6 +81,31 @@ class ReviewScanSnapshotTest {
         var data = new org.openstreetmap.josm.data.osm.DataSet(); addBounds(data, 0, 0, .001, .001); addBounds(data, 30, 100, 30.001, 100.001);
         assertTrue(capture(data, new BlankReader(), ReviewScanSnapshot.OsmProvenance.COMPLETE_DOWNLOAD).eligibleAddresses().size() < 20);
     }
+    @Test void detachedScopeMatchesCaptureForHolesAndIslands() {
+        var data = new org.openstreetmap.josm.data.osm.DataSet();
+        addBounds(data, 0, 0, .01, .04); addBounds(data, .03, 0, .04, .04);
+        addBounds(data, .01, 0, .03, .01); addBounds(data, .01, .03, .03, .04);
+        addBounds(data, .1, .1, .11, .11);
+        var layer = new org.openstreetmap.josm.gui.layer.OsmDataLayer(data, "test", null);
+        var source = new ReviewScanInput.ScanSource(new ReviewScanInput.FeatureScope("test", "heatmap", "all"), new org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileGeneration(1), "hot", 15);
+        var token = new org.openstreetmap.josm.plugins.wayheatmaptracer.tile.CancellationToken();
+        var scope = ReviewScanSnapshot.captureScope(layer, source, token);
+        var captured = ReviewScanSnapshot.capture(layer, source, new ReviewScanOptions(20,10), new BlankReader(), token);
+        var difference = scope.downloaded().area(); difference.exclusiveOr(captured.downloaded().area());
+        assertTrue(difference.isEmpty());
+        assertFalse(scope.downloaded().area().contains(.02, .02));
+        assertTrue(scope.downloaded().area().contains(.105, .105));
+        assertEquals(captured.eligibleAddresses(), scope.eligibleAddresses());
+        assertThrows(UnsupportedOperationException.class, () -> scope.eligibleAddresses().clear());
+        scope.downloaded().area().reset();
+        assertTrue(scope.downloaded().area().contains(.105, .105));
+    }
+    @Test void cancelledEmptyScopeDoesNotPublish() {
+        var layer = new org.openstreetmap.josm.gui.layer.OsmDataLayer(new org.openstreetmap.josm.data.osm.DataSet(), "test", null);
+        var source = new ReviewScanInput.ScanSource(new ReviewScanInput.FeatureScope("test", "heatmap", "all"), new org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileGeneration(1), "hot", 15);
+        var token = new org.openstreetmap.josm.plugins.wayheatmaptracer.tile.CancellationToken(); token.cancel();
+        assertThrows(java.util.concurrent.CancellationException.class, () -> ReviewScanSnapshot.captureScope(layer, source, token));
+    }
     private static void addBounds(org.openstreetmap.josm.data.osm.DataSet d, double south, double west, double north, double east) {
         d.addDataSource(new org.openstreetmap.josm.data.DataSource(new org.openstreetmap.josm.data.Bounds(south,west,north,east), "test"));
     }
@@ -96,6 +121,9 @@ class ReviewScanSnapshotTest {
     @Test void refusesHugeFootprintWithoutUnboundedEnumeration() {
         var data = new org.openstreetmap.josm.data.osm.DataSet(); addBounds(data, -40, -100, 40, 100);
         assertThrows(ReviewScanSnapshot.CapacityException.class, () -> capture(data, new BlankReader(), ReviewScanSnapshot.OsmProvenance.COMPLETE_DOWNLOAD));
+        var source = new ReviewScanInput.ScanSource(new ReviewScanInput.FeatureScope("test", "heatmap", "all"), new org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileGeneration(1), "hot", 15);
+        var layer = new org.openstreetmap.josm.gui.layer.OsmDataLayer(data, "test", null);
+        assertThrows(ReviewScanSnapshot.CapacityException.class, () -> ReviewScanSnapshot.captureScope(layer, source, new org.openstreetmap.josm.plugins.wayheatmaptracer.tile.CancellationToken()));
     }
     @Test void missingImageryIsNotAssessable() {
         var data = new org.openstreetmap.josm.data.osm.DataSet(); addBounds(data, 0, 0, .01, .03);
