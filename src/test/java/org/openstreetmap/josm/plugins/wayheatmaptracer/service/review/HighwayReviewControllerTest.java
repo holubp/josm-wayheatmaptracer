@@ -1,0 +1,506 @@
+package org.openstreetmap.josm.plugins.wayheatmaptracer.service.review;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+import java.awt.geom.Area;
+import java.awt.geom.Rectangle2D;
+import java.awt.image.BufferedImage;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayDeque;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.HighwayReviewController.Context;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.HighwayReviewController.Failure;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.HighwayReviewController.ResetScope;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.HighwayReviewController.ScanMode;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.HighwayReviewController.ScanState;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewArea.GeographicPoint;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewArea.Reason;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewArea.SupportedPortion;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanInput.FeatureScope;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanInput.Footprint;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanInput.ScanSource;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanInput.TileIdentity;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewTilePreparation.PreparationInput;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewTilePreparation.PreparationSnapshot;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewTilePreparation.State;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.CancellationToken;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileAddress;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileGeneration;
+
+class HighwayReviewControllerTest {
+    private static final ScanSource SOURCE = new ScanSource(new FeatureScope("fixture", "heatmap", "ride"),
+            new ManagedTileGeneration(10), "hot", 16);
+    private static final ManagedTileAddress LEFT = new ManagedTileAddress("ride", "hot", 16, 32768, 32768);
+    private static final ManagedTileAddress RIGHT = new ManagedTileAddress("ride", "hot", 16, 32769, 32768);
+    private static final Footprint LEFT_AREA = new Footprint(new Area(ReviewScanSnapshot.tileBounds(LEFT)));
+    private static final Footprint RIGHT_AREA = new Footprint(new Area(ReviewScanSnapshot.tileBounds(RIGHT)));
+    private static final Footprint DOWNLOAD = union(LEFT_AREA, RIGHT_AREA);
+    private static final TileIdentity LEFT_ID = new TileIdentity(SOURCE, LEFT, "0".repeat(64));
+    private static final TileIdentity RIGHT_ID = new TileIdentity(SOURCE, RIGHT, "1".repeat(64));
+    private static final Map<ManagedTileAddress, TileIdentity> BOTH = Map.of(LEFT, LEFT_ID, RIGHT, RIGHT_ID);
+    private static final ReviewSourceCapabilities ALLOWED = new ReviewSourceCapabilities(
+            ReviewSourceCapabilities.Permission.allow(), ReviewSourceCapabilities.Permission.allow(),
+            ReviewSourceCapabilities.Permission.allow());
+
+    @TempDir Path directory;
+    private ReviewAreaStore store;
+    private HighwayReviewController controller;
+    private final FakePreparation preparation = new FakePreparation();
+    private final ArrayDeque<Runnable> workers = new ArrayDeque<>();
+    private final BlockingQueue<Runnable> ownerEvents = new LinkedBlockingQueue<>();
+    private final Map<ManagedTileAddress, TileIdentity> identities = new java.util.HashMap<>();
+    private final Object layer = new Object();
+    private int detections;
+    private int captures;
+    private int storeOpens;
+    private int notifications;
+    private ReviewArea finding = finding();
+    private RuntimeException captureFailure;
+    private ReviewScanResult.Coverage exclusion;
+    private ReviewSourceCapabilities resolvedCapabilities;
+
+    @AfterEach void close() {
+        if (controller != null) controller.close();
+        if (store != null) store.drain().join();
+    }
+
+    @Test void readyImageryDoesNotStartScanWithoutManualRequest() throws Exception {
+        open(ALLOWED);
+        prepare(State.READY, BOTH);
+        assertTrue(workers.isEmpty());
+        assertEquals(0, captures);
+        assertEquals(ScanState.IDLE, controller.view().scanState());
+        assertMask(DOWNLOAD, controller.view().preparationCovered());
+        assertMask(empty(), controller.view().preparationUncovered());
+    }
+
+    @Test void manualWaitStartsOnceOrEndsAtTerminalPreparationFailure() throws Exception {
+        open(ALLOWED);
+        prepare(State.PREPARING, Map.of());
+        controller.requestScan(ScanMode.FULL);
+        controller.requestScan(ScanMode.FULL);
+        assertEquals(ScanState.WAITING_FOR_IMAGERY, controller.view().scanState());
+        assertTrue(workers.isEmpty());
+        notifyPreparation(State.READY, BOTH);
+        notifyPreparation(State.READY, BOTH);
+        assertEquals(1, workers.size());
+        runWorker();
+        assertEquals(1, detections);
+        assertEquals(ScanState.COMPLETE, controller.view().scanState());
+
+        prepare(State.PREPARING, Map.of(LEFT, LEFT_ID));
+        controller.requestScan(ScanMode.FULL);
+        notifyPreparation(State.INCOMPLETE, Map.of(LEFT, LEFT_ID));
+        assertEquals(ScanState.PREPARATION_INCOMPLETE, controller.view().scanState());
+        assertMask(LEFT_AREA, controller.view().preparationCovered());
+        assertMask(RIGHT_AREA, controller.view().preparationUncovered());
+        assertTrue(workers.isEmpty());
+        assertTrue(controller.view().actions().canScanCoveredOnly());
+        controller.requestScan(ScanMode.FULL);
+        assertTrue(workers.isEmpty());
+        notifyPreparation(State.READY, BOTH);
+        assertTrue(workers.isEmpty(), "The terminal failure must consume the pending request");
+    }
+
+    @Test void coveredOnlyIsExplicitAndUsesTheExactTerminalManifest() throws Exception {
+        open(ALLOWED);
+        prepare(State.PREPARING, Map.of(LEFT, LEFT_ID));
+        controller.requestScan(ScanMode.FULL);
+        notifyPreparation(State.INCOMPLETE, Map.of(LEFT, LEFT_ID));
+        assertTrue(workers.isEmpty());
+        controller.requestScan(ScanMode.COVERED_ONLY);
+        runWorker();
+        assertEquals(ScanState.PARTIAL, controller.view().scanState());
+        assertMask(RIGHT_AREA, controller.view().coverage().get(ReviewScanResult.Coverage.UNKNOWN_IMAGERY));
+        assertMask(LEFT_AREA, controller.view().coverage().get(ReviewScanResult.Coverage.ASSESSED));
+        assertEquals(1, detections);
+    }
+
+    @Test void pendingRunUsesExactPreparationIdentityAndUndoDoesNotRestoreIt() throws Exception {
+        open(ALLOWED);
+        prepare(State.PREPARING, Map.of());
+        controller.requestScan(ScanMode.FULL);
+        controller.setContext(context(layer, SOURCE, DOWNLOAD, 2));
+        controller.setContext(context(layer, SOURCE, DOWNLOAD, 3));
+        notifyPreparation(State.READY, BOTH);
+        assertTrue(workers.isEmpty());
+        controller.requestScan(ScanMode.FULL);
+        identities.put(LEFT, new TileIdentity(SOURCE, LEFT, "2".repeat(64)));
+        runWorker();
+        assertEquals(Failure.CHANGED_IMAGERY, controller.view().failure());
+        assertEquals(0, detections);
+    }
+
+    @Test void sourceAndAddressBindingRejectQueuedEventsFromAnotherPreparation() throws Exception {
+        open(ALLOWED);
+        prepare(State.PREPARING, Map.of());
+        var previous = preparation.current;
+        controller.requestScan(ScanMode.FULL);
+        var newSource = new ScanSource(new FeatureScope("fixture", "heatmap", "run"), SOURCE.generation(), "blue", 16);
+        controller.setContext(new Context(layer, Optional.of(newSource), DOWNLOAD, 1, options(), Set.of(),
+                ReviewScanSnapshot.OsmProvenance.COMPLETE_DOWNLOAD));
+        preparation.publish(snapshot(previous.runId(), previous.input(), State.READY, BOTH));
+        pump();
+        assertTrue(workers.isEmpty());
+        assertEquals(0, detections);
+    }
+
+    @Test void staleOrCanceledResultCannotRestoreClearedMarks() throws Exception {
+        open(ALLOWED);
+        store.mark(SOURCE.scope(), finding.footprint(), ReviewStatus.IGNORED).join();
+        controller.requestScan(ScanMode.FULL);
+        runWorker();
+        assertTrue(controller.view().rows().isEmpty());
+        controller.requestScan(ScanMode.FULL);
+        var reset = controller.previewReset(ResetScope.ALL).orElseThrow();
+        controller.confirmReset(reset);
+        pumpUntil(() -> controller.view().savedAreas().isEmpty());
+        runWorker();
+        assertEquals(ReviewStatus.TO_REVIEW, controller.view().rows().get(0).status());
+
+        controller.requestScan(ScanMode.FULL);
+        workers.removeFirst().run();
+        controller.cancelScan();
+        pump();
+        assertEquals(ScanState.CANCELLED, controller.view().scanState());
+        assertEquals(ReviewStatus.TO_REVIEW, controller.view().rows().get(0).status());
+    }
+
+    @Test void qualifiedFindingLeavesItsShortNewTipAfterGeographicStatusCut() throws Exception {
+        open(ALLOWED);
+        Rectangle2D full = finding.footprint().area().getBounds2D();
+        Rectangle2D marked = new Rectangle2D.Double(full.getX(), full.getY(), full.getWidth() * .9, full.getHeight());
+        store.mark(SOURCE.scope(), new Footprint(new Area(marked)), ReviewStatus.DONE).join();
+        controller.requestScan(ScanMode.FULL);
+        runWorker();
+        var row = controller.view().rows().get(0);
+        assertEquals(Set.of(Reason.MISSING_WAY, Reason.SUSPICIOUS_DEVIATION), row.reasons());
+        assertEquals(2, row.portions().size());
+        assertTrue(row.portions().stream().allMatch(portion ->
+                Math.abs(portion.points().get(0).lon() - marked.getMaxX()) < 1e-12));
+        Area expected = finding.footprint().area();
+        expected.subtract(new Area(marked));
+        assertMask(new Footprint(expected), row.footprint());
+        assertMask(new Footprint(new Area(marked)), controller.view().savedAreas().get(0).footprint());
+    }
+
+    @Test void selectedAreaCanBeMarkedAfterAnEditEvenWhenFilterHidesIt() throws Exception {
+        open(ALLOWED);
+        controller.requestScan(ScanMode.FULL);
+        runWorker();
+        var area = controller.view().rows().get(0);
+        controller.select(area.key());
+        controller.markSelected(ReviewStatus.IGNORED);
+        pumpUntil(() -> controller.view().rows().isEmpty());
+        assertEquals(ReviewStatus.IGNORED, controller.view().selectedArea().orElseThrow().status());
+        controller.setContext(context(layer, SOURCE, DOWNLOAD, 2));
+        assertTrue(controller.view().stale());
+        assertTrue(controller.view().actions().canMarkSelected());
+        controller.markSelected(ReviewStatus.DONE);
+        pumpUntil(() -> controller.view().selectedArea().orElseThrow().status() == ReviewStatus.DONE);
+        assertMask(area.footprint(), store.view().marks().get(0).footprint());
+
+        controller.setContext(context(new Object(), SOURCE, DOWNLOAD, 2));
+        assertFalse(controller.view().actions().canMarkSelected());
+        controller.markSelected(ReviewStatus.IGNORED);
+        assertEquals(ReviewStatus.DONE, store.view().marks().get(0).status());
+    }
+
+    @Test void resetConfirmsScopeAndCountAndRejectsChangedFootprintOrStoreView() throws Exception {
+        open(ALLOWED);
+        store.mark(SOURCE.scope(), DOWNLOAD, ReviewStatus.DONE).join();
+        var reset = controller.previewReset(ResetScope.DOWNLOADED_AREA).orElseThrow();
+        assertEquals(1, reset.affectedCount());
+        assertMask(DOWNLOAD, reset.footprint().orElseThrow());
+        controller.setContext(new Context(layer, Optional.of(SOURCE), LEFT_AREA, 1, options(), Set.of(LEFT),
+                ReviewScanSnapshot.OsmProvenance.COMPLETE_DOWNLOAD));
+        controller.confirmReset(reset);
+        assertEquals(Failure.STALE_RESET, controller.view().failure());
+
+        var staleView = controller.previewReset(ResetScope.DOWNLOADED_AREA).orElseThrow();
+        store.mark(new FeatureScope("fixture", "heatmap", "run"), RIGHT_AREA, ReviewStatus.IGNORED).join();
+        controller.confirmReset(staleView);
+        assertEquals(Failure.STALE_RESET, controller.view().failure());
+        var current = controller.previewReset(ResetScope.DOWNLOADED_AREA).orElseThrow();
+        controller.confirmReset(current);
+        pumpUntil(() -> store.view().revision() == 3 && controller.view().failure() == Failure.NONE);
+        assertMask(RIGHT_AREA, store.view().marks().get(0).footprint());
+        assertEquals(2, store.view().marks().size());
+    }
+
+    @Test void deniedRetentionNeverOpensANewStoreAndExistingMarksStillClear() throws Exception {
+        store = new ReviewAreaStore(directory.resolve("review"));
+        store.mark(SOURCE.scope(), DOWNLOAD, ReviewStatus.DONE).join();
+        var denied = ReviewSourceCapabilities.Permission.deny("Provider permission is unknown.");
+        open(new ReviewSourceCapabilities(denied, denied, denied));
+        assertEquals(1, storeOpens);
+        assertFalse(controller.view().actions().canPrepare());
+        assertFalse(controller.view().actions().canScan());
+        assertTrue(controller.view().actions().canClearAll());
+        controller.requestScan(ScanMode.FULL);
+        controller.prepare(new ReviewTilePreparation.ViewportPriority(0, 0));
+        assertEquals(0, preparation.starts);
+        assertEquals(0, captures);
+        assertTrue(workers.isEmpty());
+        assertEquals("Provider permission is unknown.", controller.view().capabilities().orElseThrow().localAnalysis().reason());
+        controller.confirmReset(controller.previewReset(ResetScope.ALL).orElseThrow());
+        pumpUntil(() -> controller.view().savedAreas().isEmpty());
+        assertTrue(store.view().marks().isEmpty());
+    }
+
+    @Test void unknownOsmCoverageStaysSeparateFromImageryAndTypedFailuresRetainResults() throws Exception {
+        open(ALLOWED);
+        exclusion = ReviewScanResult.Coverage.UNKNOWN_OSM;
+        finding = null;
+        controller.requestScan(ScanMode.FULL);
+        runWorker();
+        assertMask(DOWNLOAD, controller.view().coverage().get(ReviewScanResult.Coverage.UNKNOWN_OSM));
+        assertMask(empty(), controller.view().scanUncovered());
+        captureFailure = new ReviewScanSnapshot.CoordinateSupportException();
+        controller.requestScan(ScanMode.FULL);
+        runWorker();
+        assertEquals(Failure.UNSUPPORTED_COORDINATES, controller.view().failure());
+        assertMask(DOWNLOAD, controller.view().coverage().get(ReviewScanResult.Coverage.UNKNOWN_OSM));
+    }
+
+    @Test void localOnlyScanReportsTheLocallyVerifiedCoverageWithoutBackgroundAcquisition() throws Exception {
+        open(new ReviewSourceCapabilities(ReviewSourceCapabilities.Permission.allow(),
+                ReviewSourceCapabilities.Permission.allow(),
+                ReviewSourceCapabilities.Permission.deny("Background acquisition unavailable.")));
+        assertFalse(controller.view().actions().canPrepare());
+        controller.prepare(new ReviewTilePreparation.ViewportPriority(0, 0));
+        assertEquals(0, preparation.starts);
+        controller.requestScan(ScanMode.FULL);
+        runWorker();
+        assertEquals(State.READY, controller.view().preparationState());
+        assertMask(DOWNLOAD, controller.view().preparationCovered());
+        assertMask(empty(), controller.view().preparationUncovered());
+        identities.put(LEFT, new TileIdentity(SOURCE, LEFT, "3".repeat(64)));
+        controller.requestScan(ScanMode.FULL);
+        runWorker();
+        assertEquals(ScanState.COMPLETE, controller.view().scanState(), "Another manual local scan takes a fresh binding");
+    }
+
+    @Test void savedAreaSelectionWithoutScanCannotCarryAStatusActionAcrossLayers() throws Exception {
+        open(ALLOWED);
+        store.mark(SOURCE.scope(), finding.footprint(), ReviewStatus.DONE).join();
+        controller.setFilter(Optional.empty());
+        controller.select(controller.view().savedAreas().get(0).key());
+        assertTrue(controller.view().actions().canMarkSelected());
+        controller.setContext(context(new Object(), SOURCE, DOWNLOAD, 2));
+        assertFalse(controller.view().actions().canMarkSelected());
+        controller.markSelected(ReviewStatus.TO_REVIEW);
+        assertEquals(ReviewStatus.DONE, store.view().marks().get(0).status());
+    }
+
+    @Test void capturedPartialWithoutPreparationCanBeExplicitlyScannedButCanNeverPassAsComplete() throws Exception {
+        open(ALLOWED);
+        identities.remove(RIGHT);
+        controller.requestScan(ScanMode.FULL);
+        runWorker();
+        assertEquals(0, detections);
+        assertMask(LEFT_AREA, controller.view().preparationCovered());
+        assertMask(RIGHT_AREA, controller.view().preparationUncovered());
+        controller.requestScan(ScanMode.COVERED_ONLY);
+        runWorker();
+        assertMask(RIGHT_AREA, controller.view().scanUncovered());
+        assertEquals(ScanState.PARTIAL, controller.view().scanState());
+    }
+
+    @Test void incompletePreparationWithoutReadableOriginalsCannotBeUsedForCoveredOnly() throws Exception {
+        open(ALLOWED);
+        prepare(State.INCOMPLETE, Map.of());
+        controller.requestScan(ScanMode.COVERED_ONLY);
+        assertTrue(workers.isEmpty());
+        assertFalse(controller.view().actions().canScanCoveredOnly());
+        assertMask(DOWNLOAD, controller.view().preparationUncovered());
+    }
+
+    @Test void clearingWithoutSavedDecisionsCannotCreateAStoreAfterRetentionIsRevoked() throws Exception {
+        open(ALLOWED);
+        var denied = ReviewSourceCapabilities.Permission.deny("Retention unavailable.");
+        resolvedCapabilities = new ReviewSourceCapabilities(ReviewSourceCapabilities.Permission.allow(), denied, denied);
+        controller.setContext(context(layer, SOURCE, DOWNLOAD, 1));
+        assertFalse(controller.view().actions().canClearAll());
+        assertTrue(controller.previewReset(ResetScope.ALL).isEmpty());
+        assertFalse(Files.exists(directory.resolve("review")));
+    }
+
+    @Test void queuedResultIsDiscardedAfterRelevantEdit() throws Exception {
+        open(ALLOWED);
+        controller.requestScan(ScanMode.FULL);
+        runWorker();
+        assertEquals(1, controller.view().rows().size());
+        finding = null;
+        controller.requestScan(ScanMode.FULL);
+        workers.removeFirst().run();
+        controller.setContext(context(layer, SOURCE, DOWNLOAD, 2));
+        pump();
+        assertTrue(controller.view().stale());
+        assertEquals(Failure.CONTEXT_CHANGED, controller.view().failure());
+        assertEquals(1, controller.view().rows().size());
+    }
+
+    @Test void closeUnsubscribesAndDiscardsQueuedCallbacks() throws Exception {
+        open(ALLOWED);
+        controller.requestScan(ScanMode.FULL);
+        workers.removeFirst().run();
+        int beforeClose = notifications;
+        controller.close();
+        assertNull(preparation.listener);
+        pump();
+        assertEquals(beforeClose, notifications);
+    }
+
+    private void open(ReviewSourceCapabilities capabilities) throws Exception {
+        boolean existing = store != null;
+        if (!existing) store = new ReviewAreaStore(directory.resolve("review"));
+        identities.putAll(BOTH);
+        PreparedRasterReader reader = new PreparedRasterReader() {
+            @Override public Optional<TileIdentity> identify(ScanSource source, ManagedTileAddress address,
+                    CancellationToken token) {
+                return Optional.ofNullable(identities.get(address));
+            }
+            @Override public Optional<BufferedImage> read(TileIdentity identity, CancellationToken token) {
+                throw new AssertionError("The fake detector owns no raster");
+            }
+        };
+        resolvedCapabilities = capabilities;
+        controller = new HighwayReviewController(preparation, source -> resolvedCapabilities, reader,
+                (context, selectedReader, token) -> {
+                    captures++;
+                    if (captureFailure != null) throw captureFailure;
+                    Map<ManagedTileAddress, TileIdentity> manifest = new java.util.HashMap<>();
+                    for (var address : context.requiredAddresses())
+                        selectedReader.identify(context.source().orElseThrow(), address, token)
+                                .ifPresent(identity -> manifest.put(address, identity));
+                    Area missing = context.downloaded().area();
+                    for (var address : manifest.keySet()) missing.subtract(new Area(ReviewScanSnapshot.tileBounds(address)));
+                    Area covered = context.downloaded().area();
+                    covered.subtract(missing);
+                    return new ReviewScanInput(context.source().orElseThrow(), options(), context.downloaded(),
+                            new Footprint(covered), new Footprint(missing), empty(), empty(), empty(),
+                            Optional.of(HighwayGapDetector.comparisonSupport(options())), List.of(),
+                            context.requiredAddresses(), manifest, "detached-revision");
+                }, (input, selectedReader, token) -> {
+                    detections++;
+                    var coverage = new java.util.EnumMap<ReviewScanResult.Coverage, Footprint>(ReviewScanResult.Coverage.class);
+                    coverage.put(ReviewScanResult.Coverage.ASSESSED, exclusion == null ? input.assessable() : empty());
+                    if (exclusion != null) coverage.put(exclusion, input.downloaded());
+                    coverage.put(ReviewScanResult.Coverage.UNKNOWN_IMAGERY, input.unknownImagery());
+                    return new ReviewScanResult(finding == null ? List.of() : List.of(finding), coverage);
+                }, allowCreation -> {
+                    storeOpens++;
+                    assertEquals(!existing, allowCreation);
+                    assertTrue(allowCreation || Files.exists(directory.resolve("review")));
+                    return Optional.of(store);
+                }, workers::add, ownerEvents::add, view -> notifications++);
+        controller.setContext(context(layer, SOURCE, DOWNLOAD, 1));
+        runWorker();
+    }
+
+    private void prepare(State state, Map<ManagedTileAddress, TileIdentity> manifest) {
+        controller.prepare(new ReviewTilePreparation.ViewportPriority(0, 0));
+        notifyPreparation(state, manifest);
+    }
+
+    private void notifyPreparation(State state, Map<ManagedTileAddress, TileIdentity> manifest) {
+        preparation.publish(snapshot(preparation.current.runId(), preparation.current.input(), state, manifest));
+        pump();
+    }
+
+    private void runWorker() {
+        workers.removeFirst().run();
+        pump();
+    }
+
+    private void pump() {
+        Runnable event;
+        while ((event = ownerEvents.poll()) != null) event.run();
+    }
+
+    private void pumpUntil(java.util.function.BooleanSupplier condition) throws Exception {
+        while (!condition.getAsBoolean()) {
+            var event = ownerEvents.poll(5, TimeUnit.SECONDS);
+            assertNotNull(event, "No owner event advanced the test");
+            event.run();
+        }
+        pump();
+    }
+
+    private static Context context(Object layer, ScanSource source, Footprint footprint, long osmRevision) {
+        return new Context(layer, Optional.of(source), footprint, osmRevision, options(), Set.of(LEFT, RIGHT),
+                ReviewScanSnapshot.OsmProvenance.COMPLETE_DOWNLOAD);
+    }
+
+    private static ReviewScanOptions options() { return new ReviewScanOptions(50, 8); }
+
+    private static ReviewArea finding() {
+        Rectangle2D rectangle = DOWNLOAD.area().getBounds2D();
+        double x = rectangle.getX(), y = rectangle.getY(), w = rectangle.getWidth(), h = rectangle.getHeight();
+        Footprint footprint = new Footprint(new Area(new Rectangle2D.Double(x + w / 4, y + h / 4, w / 2, h / 2)));
+        return new ReviewArea(footprint, List.of(
+                new SupportedPortion(Reason.MISSING_WAY, 100,
+                        List.of(new GeographicPoint(x + w / 4, y + h / 3), new GeographicPoint(x + 3 * w / 4, y + h / 3)), footprint),
+                new SupportedPortion(Reason.SUSPICIOUS_DEVIATION, 100,
+                        List.of(new GeographicPoint(x + w / 4, y + 2 * h / 3), new GeographicPoint(x + 3 * w / 4, y + 2 * h / 3)), footprint)));
+    }
+
+    private static Footprint empty() { return new Footprint(new Area()); }
+
+    private static Footprint union(Footprint left, Footprint right) {
+        Area result = left.area();
+        result.add(right.area());
+        return new Footprint(result);
+    }
+
+    private static void assertMask(Footprint expected, Footprint actual) {
+        assertNotNull(actual);
+        assertTrue(expected.area().equals(actual.area()), "The geographic mask differs");
+    }
+
+    private static PreparationSnapshot snapshot(long run, Optional<PreparationInput> input,
+            State state, Map<ManagedTileAddress, TileIdentity> manifest) {
+        var missing = new java.util.HashSet<>(input.map(PreparationInput::eligibleAddresses).orElse(Set.of()));
+        missing.removeAll(manifest.keySet());
+        return new PreparationSnapshot(run, input, state,
+                state == State.INCOMPLETE ? ReviewTilePreparation.Reason.IMAGERY_UNAVAILABLE
+                        : ReviewTilePreparation.Reason.NONE,
+                manifest, missing, Optional.empty());
+    }
+
+    private static final class FakePreparation implements HighwayReviewController.Preparation {
+        private PreparationSnapshot current = HighwayReviewControllerTest.snapshot(0, Optional.empty(), State.IDLE, Map.of());
+        private Consumer<PreparationSnapshot> listener;
+        private int starts;
+
+        @Override public PreparationSnapshot snapshot() { return current; }
+        @Override public AutoCloseable subscribe(Consumer<PreparationSnapshot> callback) {
+            listener = callback;
+            return () -> listener = null;
+        }
+        @Override public void start(PreparationInput input) {
+            starts++;
+            publish(HighwayReviewControllerTest.snapshot(starts, Optional.of(input), State.CHECKING_LOCAL, Map.of()));
+        }
+        @Override public void viewportChanged(ReviewTilePreparation.ViewportPriority viewport) { }
+        @Override public void cancel() {
+            publish(HighwayReviewControllerTest.snapshot(current.runId(), current.input(), State.CANCELLED, current.readable()));
+        }
+        void publish(PreparationSnapshot update) {
+            current = update;
+            if (listener != null) listener.accept(update);
+        }
+    }
+}
