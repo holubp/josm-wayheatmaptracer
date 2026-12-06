@@ -33,7 +33,7 @@ import org.openstreetmap.josm.spi.preferences.MemoryPreferences;
 
 class WayHeatmapTracerPluginTest {
     @Test
-    void pluginMenuContainsFiveEntriesAndUnloadsThem() throws Exception {
+    void pluginMenuContainsReviewEntryAndUnloadsIt() throws Exception {
         Field menuField = MainApplication.class.getDeclaredField("menu");
         menuField.setAccessible(true);
         Object previous = menuField.get(null);
@@ -50,8 +50,12 @@ class WayHeatmapTracerPluginTest {
         WayHeatmapTracerPlugin plugin = null;
         try {
             plugin = new WayHeatmapTracerPlugin(info);
-            assertEquals(5, menu.moreToolsMenu.getMenuComponentCount() - before);
-            JMenu diagnostics = (JMenu) menu.moreToolsMenu.getMenuComponent(before + 4);
+            assertEquals(6, menu.moreToolsMenu.getMenuComponentCount() - before);
+            assertEquals("Missing Highway Review", ((javax.swing.JMenuItem)
+                    menu.moreToolsMenu.getMenuComponent(before + 4)).getText());
+            assertFalse(menu.moreToolsMenu.getMenuComponent(before + 4).isEnabled(),
+                    "Review menu waits for a native map frame");
+            JMenu diagnostics = (JMenu) menu.moreToolsMenu.getMenuComponent(before + 5);
             assertEquals("Diagnostics", diagnostics.getText());
             assertEquals(List.of("Export Last Alignment Diagnostics", "Export Heatmap Calibration Tiles"),
                 java.util.Arrays.stream(diagnostics.getMenuComponents())
@@ -103,7 +107,7 @@ class WayHeatmapTracerPluginTest {
             plugin.destroy();
             assertEquals(before, menu.moreToolsMenu.getMenuComponentCount());
             plugin = new WayHeatmapTracerPlugin(info);
-            assertEquals(5, menu.moreToolsMenu.getMenuComponentCount() - before);
+            assertEquals(6, menu.moreToolsMenu.getMenuComponentCount() - before);
         } finally {
             if (plugin != null) plugin.destroy();
             menuField.set(null, previous);

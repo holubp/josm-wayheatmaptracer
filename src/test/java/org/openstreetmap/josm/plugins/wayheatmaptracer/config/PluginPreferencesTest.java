@@ -17,6 +17,7 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.model.AlignmentConfig;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.ModernAlignmentInvocation;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.TracingSettings;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.TrackerMode;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanOptions;
 import org.openstreetmap.josm.spi.preferences.Config;
 import org.openstreetmap.josm.spi.preferences.MemoryPreferences;
 
@@ -26,6 +27,27 @@ class PluginPreferencesTest {
     @BeforeEach
     void resetPreferences() {
         Config.setPreferencesInstance(new MemoryPreferences());
+    }
+
+    @Test
+    void missingOrInvalidReviewDistancesUseIndependentMetreDefaults() {
+        assertEquals(new ReviewScanOptions(25.0, 7.0), PluginPreferences.loadReviewOptions());
+        Config.getPref().putDouble(PREFIX + "review.minimumOutsideLengthMetres", Double.NaN);
+        Config.getPref().putDouble(PREFIX + "review.highwayToleranceMetres", -1);
+
+        assertEquals(new ReviewScanOptions(25.0, 7.0), PluginPreferences.loadReviewOptions());
+    }
+
+    @Test
+    void reviewDistancesRoundTripWithoutChangingTracingPreferences() {
+        var before = PluginPreferences.loadTracingSettings();
+        var options = new ReviewScanOptions(42.5, 9.25);
+        PluginPreferences.saveReviewOptions(options);
+
+        assertEquals(options, PluginPreferences.loadReviewOptions());
+        assertEquals(before, PluginPreferences.loadTracingSettings());
+        PluginPreferences.save(PluginPreferences.load());
+        assertEquals(options, PluginPreferences.loadReviewOptions());
     }
 
     @Test

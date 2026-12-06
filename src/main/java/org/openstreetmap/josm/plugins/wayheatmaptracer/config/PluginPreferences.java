@@ -15,6 +15,7 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.model.ManagedHeatmapConfi
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.RecoverySettings;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.TrackerMode;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.TracingSettings;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanOptions;
 import org.openstreetmap.josm.spi.preferences.Config;
 import org.openstreetmap.josm.spi.preferences.IPreferences;
 
@@ -56,6 +57,9 @@ public final class PluginPreferences {
     private static final String SAMPLE_STEP_METERS = PREFIX + "sampleStepMeters";
     private static final String INTENSITY_SAMPLING_MODE = PREFIX + "intensitySamplingMode";
     private static final String CACHE_BUSTER = PREFIX + "cacheBuster";
+    private static final String REVIEW_MINIMUM_LENGTH = PREFIX + "review.minimumOutsideLengthMetres";
+    private static final String REVIEW_HIGHWAY_TOLERANCE = PREFIX + "review.highwayToleranceMetres";
+    private static final ReviewScanOptions DEFAULT_REVIEW_OPTIONS = new ReviewScanOptions(25.0, 7.0);
     private static final String TRACING_SCHEMA_VERSION = PREFIX + "tracing.schemaVersion";
     private static final String TRACING_ENGINE = PREFIX + "tracing.engine";
     private static final String TRACING_DIAGNOSTIC_COMPARISONS = PREFIX + "tracing.diagnosticComparisons";
@@ -80,6 +84,37 @@ public final class PluginPreferences {
     private static final int CURRENT_CLEANUP_SCHEMA_VERSION = 2;
 
     private PluginPreferences() {
+    }
+
+    /** Loads the two independent review distances in ground metres. */
+    public static ReviewScanOptions loadReviewOptions() {
+        IPreferences preferences = Config.getPref();
+        if (preferences == null) return DEFAULT_REVIEW_OPTIONS;
+        double minimum = DEFAULT_REVIEW_OPTIONS.minimumOutsideLengthMetres();
+        double tolerance = DEFAULT_REVIEW_OPTIONS.highwayToleranceMetres();
+        return new ReviewScanOptions(
+                positiveOrDefault(preferences.getDouble(REVIEW_MINIMUM_LENGTH, minimum), minimum),
+                positiveOrDefault(preferences.getDouble(REVIEW_HIGHWAY_TOLERANCE, tolerance), tolerance));
+    }
+
+    /** Saves review distances without changing tracing or managed imagery settings. */
+    public static void saveReviewOptions(ReviewScanOptions options) {
+        Objects.requireNonNull(options);
+        IPreferences preferences = Config.getPref();
+        if (preferences == null) return;
+        preferences.putDouble(REVIEW_MINIMUM_LENGTH, options.minimumOutsideLengthMetres());
+        preferences.putDouble(REVIEW_HIGHWAY_TOLERANCE, options.highwayToleranceMetres());
+    }
+
+    /** Identifies preference changes affecting review scope or calculation. */
+    public static boolean isReviewContextPreference(String key) {
+        return ACTIVITY.equals(key) || COLOR.equals(key) || INFERENCE_ZOOM.equals(key)
+                || CACHE_BUSTER.equals(key) || REVIEW_MINIMUM_LENGTH.equals(key)
+                || REVIEW_HIGHWAY_TOLERANCE.equals(key);
+    }
+
+    private static double positiveOrDefault(double value, double fallback) {
+        return Double.isFinite(value) && value > 0 ? value : fallback;
     }
 
     /**

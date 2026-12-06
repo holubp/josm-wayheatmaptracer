@@ -22,6 +22,8 @@ import javax.swing.Timer;
 import org.openstreetmap.josm.actions.JosmAction;
 import org.openstreetmap.josm.gui.MainApplication;
 import org.openstreetmap.josm.gui.MainMenu;
+import org.openstreetmap.josm.gui.MapFrame;
+import org.openstreetmap.josm.gui.util.GuiHelper;
 import org.openstreetmap.josm.plugins.Plugin;
 import org.openstreetmap.josm.plugins.PluginInformation;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.actions.AlignWayAction;
@@ -29,6 +31,7 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.actions.ExportCalibration
 import org.openstreetmap.josm.plugins.wayheatmaptracer.actions.ExportDiagnosticsAction;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.actions.GeometryCleanupSettingsAction;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.actions.HeatmapLayerSettingsAction;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.actions.OpenHighwayReviewAction;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.actions.SelectLongestSegmentAction;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.config.PluginPreferences;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.imagery.AggregateIntensityLayer;
@@ -36,6 +39,7 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.model.AlignmentMode;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.LiveBPreviewService;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.PreviewSessionController;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileRuntime;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.TileFetchCoordinator;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.ui.PreviewOverlay;
 
 /**
@@ -60,8 +64,14 @@ public class WayHeatmapTracerPlugin extends Plugin {
     private final AlignWayAction alignMoveNodesAction;
     private final PreviewSessionController<LiveBPreviewService.Computed> modernPreviewSession;
     private final JMenu diagnosticsMenu = new JMenu(tr("Diagnostics"));
+    private final OpenHighwayReviewAction reviewAction;
+    private final JMenuItem reviewMenuItem;
+    private final TileFetchCoordinator tileCoordinator;
+    private final ReviewHostServices reviewServices;
+    private MapFrame reviewFrame;
+    private HighwayReviewHost reviewHost;
     private Timer shortcutInstallRetryTimer;
-    private boolean destroyed;
+    private volatile boolean destroyed;
 
     /**
      * Creates the plugin and installs menu actions.
@@ -69,8 +79,13 @@ public class WayHeatmapTracerPlugin extends Plugin {
      * @param info JOSM plugin metadata
      */
     public WayHeatmapTracerPlugin(PluginInformation info) {
+        this(info, null);
+    }
+
+    WayHeatmapTracerPlugin(PluginInformation info, ReviewHostServices reviewServices) {
         super(info);
-        ManagedTileRuntime.initialize(PluginPreferences.load());
+        this.reviewServices = reviewServices;
+        tileCoordinator = ManagedTileRuntime.initialize(PluginPreferences.load());
         this.modernPreviewSession = new PreviewSessionController<>(javax.swing.SwingUtilities::invokeLater);
         this.actions = createRegisteredActions(modernPreviewSession);
         this.alignWayAction = (AlignWayAction) actions.get(0);
@@ -79,10 +94,41 @@ public class WayHeatmapTracerPlugin extends Plugin {
 
         JMenu menu = MainApplication.getMenu().moreToolsMenu;
         for (int index : new int[] {0, 3, 4, 5}) MainMenu.add(menu, actions.get(index));
+        reviewAction = new OpenHighwayReviewAction(() -> {
+            if (reviewHost != null) reviewHost.open();
+        });
+        reviewAction.setEnabled(false);
+        reviewMenuItem = MainMenu.add(menu, reviewAction);
         MainMenu.add(diagnosticsMenu, actions.get(7));
         MainMenu.add(diagnosticsMenu, actions.get(6));
         menu.add(diagnosticsMenu);
         scheduleShortcutInstall();
+        MapFrame map = MainApplication.getMap();
+        if (map != null) mapFrameInitialized(null, map);
+    }
+
+    @Override public void mapFrameInitialized(MapFrame oldFrame, MapFrame newFrame) {
+        // JOSM announces frame creation on the EDT. Keep direct/headed use on the same owner.
+        GuiHelper.runInEDTAndWait(() -> attachReviewHost(newFrame));
+    }
+
+    private void attachReviewHost(MapFrame frame) {
+        if (destroyed || frame == reviewFrame) return;
+        detachReviewHost();
+        if (frame != null) {
+            ReviewHostServices services = reviewServices == null
+                    ? ReviewHostServices.production(tileCoordinator) : reviewServices;
+            reviewHost = new HighwayReviewHost(frame, services);
+            reviewFrame = frame;
+            reviewAction.setEnabled(true);
+        }
+    }
+
+    private void detachReviewHost() {
+        reviewAction.setEnabled(false);
+        if (reviewHost != null) reviewHost.close();
+        reviewHost = null;
+        reviewFrame = null;
     }
 
     static List<JosmAction> createRegisteredActions(
@@ -105,11 +151,15 @@ public class WayHeatmapTracerPlugin extends Plugin {
     public void destroy() {
         if (destroyed) return;
         destroyed = true;
+        MainApplication.removeMapFrameListener(this);
+        GuiHelper.runInEDTAndWait(this::detachReviewHost);
         org.openstreetmap.josm.plugins.wayheatmaptracer.diagnostics.DiagnosticsRegistry.clearPlugin(diagnosticOwner);
         AggregateIntensityLayer.removeExisting();
         closeModernPreviewRuntime(modernPreviewSession,
                 () -> PreviewOverlay.getInstance().hide(), ManagedTileRuntime::close);
         JMenu menu = MainApplication.getMenu().moreToolsMenu;
+        menu.remove(reviewMenuItem);
+        reviewAction.destroy();
         menu.remove(diagnosticsMenu);
         diagnosticsMenu.removeAll();
         Map<Action, Component> byAction = Arrays.stream(menu.getMenuComponents())
