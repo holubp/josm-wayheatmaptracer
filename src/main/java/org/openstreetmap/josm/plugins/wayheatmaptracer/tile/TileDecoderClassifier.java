@@ -5,6 +5,7 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.BitSet;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.Locale;
@@ -18,6 +19,7 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.service.RenderedHeatmapSa
 public final class TileDecoderClassifier {
     /** Native source tile dimension preserved from v0.20.0. */
     public static final int TILE_SIZE = 512;
+    private static final int MIN_NATIVE_HEAT_EXTENT = 4;
     private static final byte[] PNG_MAGIC = {(byte) 0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a};
 
     /** Creates the stateless v0.20-compatible classifier. */
@@ -93,12 +95,12 @@ public final class TileDecoderClassifier {
         boolean possiblePlaceholder = opaqueRatio > 0.92 && heatCoverage < 0.003 && sampledColors.size() <= 24;
         boolean placeholder = false;
         if (heatPixels == 0 || possiblePlaceholder) {
-            // The sampled grid can miss a ridge between columns. An isolated hot pixel is insufficient
-            // to disprove a low-colour opaque placeholder, so look for adjoining pixels as well.
-            NativeHeat heat = inspectNativeHeat(image, address.color());
+            // The sampled grid can miss a narrow ridge. On opaque low-colour tiles, require a connected
+            // native feature long enough to distinguish it from a compact hot marker.
+            NativeHeat heat = inspectNativeHeat(image, address.color(), possiblePlaceholder);
             heatPixels = heat.count();
             heatCoverage = heatPixels / (double) (image.getWidth() * image.getHeight());
-            placeholder = possiblePlaceholder && !heat.adjoining();
+            placeholder = possiblePlaceholder && !heat.hasCoherentFeature();
         }
         String label = placeholder ? "placeholder-suspected" : heatPixels == 0 ? "empty-valid" : "valid";
         TileQuality quality = new TileQuality(label, image.getWidth(), image.getHeight(), opaqueRatio,
@@ -110,29 +112,61 @@ public final class TileDecoderClassifier {
         return new DecodedTile(TileFetchStatus.SUCCESS_NETWORK, image, quality, "", "");
     }
 
-    private record NativeHeat(int count, boolean adjoining) { }
+    private record NativeHeat(int count, boolean hasCoherentFeature) { }
 
-    private static NativeHeat inspectNativeHeat(BufferedImage image, String color) {
+    private static NativeHeat inspectNativeHeat(BufferedImage image, String color, boolean checkCoherence) {
+        int width = image.getWidth();
+        int height = image.getHeight();
         int count = 0;
-        boolean adjoining = false;
-        int[] row = new int[image.getWidth()];
-        boolean[] previousHeat = new boolean[row.length + 2];
-        boolean[] currentHeat = new boolean[row.length + 2];
-        for (int y = 0; y < image.getHeight(); y++) {
-            image.getRGB(0, y, row.length, 1, row, 0, row.length);
-            for (int x = 0; x < row.length; x++) {
-                boolean heat = hasVisibleHeat(row[x], color);
-                currentHeat[x + 1] = heat;
-                if (heat) {
+        int[] row = new int[width];
+        BitSet heat = checkCoherence ? new BitSet(width * height) : null;
+        for (int y = 0; y < height; y++) {
+            image.getRGB(0, y, width, 1, row, 0, width);
+            for (int x = 0; x < width; x++) {
+                if (hasVisibleHeat(row[x], color)) {
                     count++;
-                    adjoining |= currentHeat[x] || previousHeat[x] || previousHeat[x + 1] || previousHeat[x + 2];
+                    if (heat != null) heat.set(y * width + x);
                 }
             }
-            boolean[] swap = previousHeat;
-            previousHeat = currentHeat;
-            currentHeat = swap;
         }
-        return new NativeHeat(count, adjoining);
+        return new NativeHeat(count, heat != null && count >= MIN_NATIVE_HEAT_EXTENT
+            && hasCoherentFeature(heat, width, height, count));
+    }
+
+    /** Looks for one eight-connected component with extent on a native image axis. */
+    private static boolean hasCoherentFeature(BitSet remaining, int width, int height, int heatCount) {
+        int[] component = new int[heatCount];
+        for (int seed = remaining.nextSetBit(0); seed >= 0; seed = remaining.nextSetBit(seed + 1)) {
+            int minX = seed % width;
+            int maxX = minX;
+            int minY = seed / width;
+            int maxY = minY;
+            int size = 1;
+            component[0] = seed;
+            remaining.clear(seed);
+            for (int index = 0; index < size; index++) {
+                int cell = component[index];
+                int x = cell % width;
+                int y = cell / width;
+                minX = Math.min(minX, x);
+                maxX = Math.max(maxX, x);
+                minY = Math.min(minY, y);
+                maxY = Math.max(maxY, y);
+                if (maxX - minX + 1 >= MIN_NATIVE_HEAT_EXTENT || maxY - minY + 1 >= MIN_NATIVE_HEAT_EXTENT) {
+                    return true;
+                }
+                for (int adjacentY = Math.max(0, y - 1); adjacentY <= Math.min(height - 1, y + 1); adjacentY++) {
+                    for (int adjacentX = Math.max(0, x - 1); adjacentX <= Math.min(width - 1, x + 1); adjacentX++) {
+                        int adjacent = adjacentY * width + adjacentX;
+                        if (remaining.get(adjacent)) {
+                            remaining.clear(adjacent);
+                            component[size++] = adjacent;
+                        }
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     private static boolean hasVisibleHeat(int argb, String color) {

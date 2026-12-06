@@ -269,10 +269,19 @@ class PreparedTileSourceTest {
         assertEquals(TileFetchStatus.PLACEHOLDER_SUSPECTED, placeholder.status());
         var image = ImageIO.read(new java.io.ByteArrayInputStream(linePng(-1, true)));
         image.setRGB(9, 9, 0xffff7800);
-        var encoded = new ByteArrayOutputStream();
-        assertTrue(ImageIO.write(image, "png", encoded));
         assertEquals(TileFetchStatus.PLACEHOLDER_SUSPECTED,
-            classifier.decodeAndClassify(address(1), "image/png", encoded.toByteArray()).status());
+            classifier.decodeAndClassify(address(1), "image/png", png(image)).status());
+
+        image.setRGB(10, 9, 0xffff7800);
+        image.setRGB(9, 10, 0xffff7800);
+        image.setRGB(10, 10, 0xffff7800);
+        image.setRGB(21, 21, 0xffff7800);
+        assertEquals(TileFetchStatus.PLACEHOLDER_SUSPECTED,
+            classifier.decodeAndClassify(address(1), "image/png", png(image)).status());
+
+        for (int y = 25; y < 29; y++) image.setRGB(13 + y % 2, y, 0xffff7800);
+        assertEquals(TileFetchStatus.SUCCESS_NETWORK,
+            classifier.decodeAndClassify(address(1), "image/png", png(image)).status());
     }
 
     private TileFetchCoordinator coordinator(Path directory, ManagedTileTransport transport) {
@@ -307,6 +316,10 @@ class PreparedTileSourceTest {
             }
             if (x >= 0) image.setRGB(x, y, 0xffff7800);
         }
+        return png(image);
+    }
+
+    private static byte[] png(BufferedImage image) throws Exception {
         var encoded = new ByteArrayOutputStream();
         assertTrue(ImageIO.write(image, "png", encoded));
         return encoded.toByteArray();
