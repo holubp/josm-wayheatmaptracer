@@ -154,6 +154,7 @@ public final class HighwayReviewController implements AutoCloseable {
     private final Detector detector;
     private final StoreAccess stores;
     private final Executor worker;
+    private final Executor presentationWorker;
     private final Executor owner;
     private final Consumer<View> listener;
     private final AutoCloseable preparationSubscription;
@@ -171,16 +172,20 @@ public final class HighwayReviewController implements AutoCloseable {
     private PreparationSnapshot localPreparation;
     private Attempt current;
     private Published published;
+    private PendingPublication pendingPublication;
     private ScanState scanState = ScanState.IDLE;
     private Failure failure = Failure.NONE;
+    private Failure scopeFailure = Failure.NONE;
     private Optional<ReviewStatus> filter = Optional.of(ReviewStatus.TO_REVIEW);
     private AreaKey selection;
     private ResetConfirmation heldReset;
-    private List<Row> openRows = List.of();
-    private List<Row> savedRows = List.of();
-    private Published composedResult;
-    private ReviewAreaStore.View composedStatus;
-    private Optional<ScanSource> composedSource = Optional.empty();
+    private Rows rows = new Rows(List.of(), List.of());
+    private RowsInput renderedRows;
+    private RowsInput computingRows;
+    private RowsInput failedRows;
+    private PreparedMasks preparedMasks;
+    private PreparationSnapshot computingMasks;
+    private PreparationSnapshot failedMasks;
     private volatile View view;
 
     public HighwayReviewController(ReviewTilePreparation preparation, ReviewSourceCapabilities.Resolver resolver,
@@ -195,6 +200,12 @@ public final class HighwayReviewController implements AutoCloseable {
     public HighwayReviewController(Preparation preparation, ReviewSourceCapabilities.Resolver resolver,
             PreparedRasterReader reader, Snapshotter snapshotter, Detector detector, StoreAccess stores,
             Executor worker, Executor owner, Consumer<View> listener) {
+        this(preparation, resolver, reader, snapshotter, detector, stores, worker, worker, owner, listener);
+    }
+
+    HighwayReviewController(Preparation preparation, ReviewSourceCapabilities.Resolver resolver,
+            PreparedRasterReader reader, Snapshotter snapshotter, Detector detector, StoreAccess stores,
+            Executor worker, Executor presentationWorker, Executor owner, Consumer<View> listener) {
         this.preparation = Objects.requireNonNull(preparation);
         this.capabilityResolver = Objects.requireNonNull(resolver);
         this.reader = Objects.requireNonNull(reader);
@@ -202,6 +213,7 @@ public final class HighwayReviewController implements AutoCloseable {
         this.detector = Objects.requireNonNull(detector);
         this.stores = Objects.requireNonNull(stores);
         this.worker = Objects.requireNonNull(worker);
+        this.presentationWorker = Objects.requireNonNull(presentationWorker);
         this.owner = Objects.requireNonNull(owner);
         this.listener = Objects.requireNonNull(listener);
         view = composeView();
@@ -244,12 +256,23 @@ public final class HighwayReviewController implements AutoCloseable {
             if (published != null) stale = true;
         }
         if (!samePreparedArea) {
+            scopeFailure = Failure.NONE;
             preparationView = null;
             localPreparation = null;
             minimumPreparationRun = preparation.snapshot().runId() + 1;
             preparation.cancel();
         }
         ensureStore();
+        emit();
+    }
+
+    /** Reports a failure to bind the current scope's addresses while retaining its known download footprint. */
+    public void scopeUnavailable(Failure reason) {
+        if (reason != Failure.NONE && reason != Failure.CAPACITY && reason != Failure.UNSUPPORTED_COORDINATES
+                && reason != Failure.SNAPSHOT_FAILED) throw new IllegalArgumentException("Invalid scope failure");
+        if (closed || context == null || reason != Failure.NONE && !context.requiredAddresses().isEmpty()) return;
+        if (scopeFailure == reason) return;
+        scopeFailure = reason;
         emit();
     }
 
@@ -275,6 +298,9 @@ public final class HighwayReviewController implements AutoCloseable {
     /** Cancels acquisition and lets a waiting scan observe its terminal preparation state. */
     public void cancelPreparation() {
         if (closed || preparationView == null || !preparationView.state().active()) return;
+        if (current != null && scanState == ScanState.WAITING_FOR_IMAGERY
+                && current.preparationRun() == preparationView.runId())
+            stopScan(ScanState.CANCELLED, Failure.NONE);
         preparation.cancel();
         onPreparationChanged();
     }
@@ -428,15 +454,18 @@ public final class HighwayReviewController implements AutoCloseable {
 
     private void finishScan(Attempt attempt, Outcome outcome) {
         if (closed || current != attempt || attempt.token().isCancelled()) return;
-        current = null;
-        scanState = outcome.state();
-        failure = outcome.failure();
+        if (outcome.result() == null) {
+            current = null;
+            scanState = outcome.state();
+            failure = outcome.failure();
+        }
         if (failure == Failure.CHANGED_IMAGERY) {
+            if (published != null) stale = true;
             if (preparationView != null) minimumPreparationRun = preparationView.runId() + 1;
             preparationView = null;
             localPreparation = null;
         }
-        if (outcome.input() != null && (preparationView == null || scanState == ScanState.PREPARATION_INCOMPLETE)) {
+        if (outcome.input() != null && (preparationView == null || outcome.state() == ScanState.PREPARATION_INCOMPLETE)) {
             var input = outcome.input();
             var missing = new java.util.HashSet<>(input.eligibleAddresses());
             missing.removeAll(input.tileManifest().keySet());
@@ -446,16 +475,15 @@ public final class HighwayReviewController implements AutoCloseable {
                     missing.isEmpty() ? State.READY : State.INCOMPLETE, reason,
                     input.tileManifest(), missing, Optional.empty());
         }
-        if (outcome.result() != null) {
-            published = new Published(attempt.context(), outcome.result());
-            stale = false;
-        }
+        if (outcome.result() != null)
+            pendingPublication = new PendingPublication(new Published(attempt, outcome.result()), outcome.state());
         emit();
     }
 
     private void stopScan(ScanState next, Failure reason) {
         if (current != null) current.token().cancel();
         current = null;
+        pendingPublication = null;
         scanState = next;
         failure = reason;
     }
@@ -468,7 +496,8 @@ public final class HighwayReviewController implements AutoCloseable {
 
     public void select(AreaKey key) {
         if (closed) return;
-        if (key == null || row(key).isPresent()) {
+        if (key == null || java.util.stream.Stream.concat(view.rows().stream(), view.savedAreas().stream())
+                .anyMatch(row -> row.key().equals(key))) {
             selection = key;
             emit();
         }
@@ -594,82 +623,195 @@ public final class HighwayReviewController implements AutoCloseable {
     }
 
     private void emit() {
+        refreshRows();
+        refreshMasks();
         view = composeView();
         listener.accept(view);
     }
 
     private View composeView() {
-        recomposeRows();
-        Optional<Row> selected = row(selection);
         PreparationSnapshot prepared = effectivePreparation();
-        boolean hasStore = store != null;
-        boolean hasSavedMarks = composedStatus != null && !composedStatus.marks().isEmpty();
-        boolean mark = hasStore && capabilities != null && capabilities.retention().allowed()
+        Optional<ScanSource> source = activeSource();
+        List<Row> saved = renderedRows == null || !renderedRows.activeSource().equals(source) ? List.of() : rows.saved();
+        Optional<Row> selected = row(selection).filter(row -> rows.open().contains(row) || saved.contains(row));
+        boolean hasSavedMarks = store != null && !store.view().marks().isEmpty();
+        boolean mark = store != null && capabilities != null && capabilities.retention().allowed()
                 && capabilities.localAnalysis().allowed() && selected.isPresent()
-                && context != null && context.source().map(ScanSource::scope).filter(selected.get().scope()::equals).isPresent()
-                && (published == null || sameLayerSource(published.context(), context));
-        Actions actions = new Actions(hasFootprint() && capabilities != null && capabilities.localAnalysis().allowed()
-                && capabilities.retention().allowed() && capabilities.backgroundAcquisition().allowed(),
-                scanPermitted() && !stoppedPreparation(prepared), scanPermitted() && allowsPartial(prepared),
+                && source.map(ScanSource::scope).filter(selected.get().scope()::equals).isPresent()
+                && Objects.equals(renderedRows, rowsFor(published))
+                && (saved.contains(selected.get()) || published != null && sameLayerSource(published.context(), context));
+        boolean canAnalyze = scanPermitted();
+        Actions actions = new Actions(canAnalyze && capabilities.backgroundAcquisition().allowed(),
+                canAnalyze && !stoppedPreparation(prepared), canAnalyze && allowsPartial(prepared),
                 current != null, mark, hasSavedMarks && hasFootprint(), hasSavedMarks);
         List<Row> visible = new ArrayList<>();
-        openRows.stream().filter(this::matchesFilter).forEach(visible::add);
-        savedRows.stream().filter(this::matchesFilter).forEach(visible::add);
+        rows.open().stream().filter(this::matchesFilter).forEach(visible::add);
+        saved.stream().filter(this::matchesFilter).forEach(visible::add);
         Map<Coverage, Footprint> coverage = published == null ? Map.of() : published.result().coverage();
         Footprint downloaded = context == null ? EMPTY : context.downloaded();
-        return new View(Optional.ofNullable(capabilities), scanState, failure, prepared == null ? State.IDLE : prepared.state(),
+        boolean masksReady = preparedMasks != null && preparedMasks.snapshot() == prepared;
+        Failure visibleFailure = scopeFailure == Failure.NONE ? failure : scopeFailure;
+        return new View(Optional.ofNullable(capabilities), scanState, visibleFailure, prepared == null ? State.IDLE : prepared.state(),
                 prepared == null ? ReviewTilePreparation.Reason.NONE : prepared.reason(), downloaded,
-                prepared == null ? EMPTY : prepared.covered(), prepared == null ? downloaded : prepared.uncovered(),
+                masksReady ? preparedMasks.covered() : EMPTY, masksReady ? preparedMasks.uncovered() : downloaded,
                 published == null ? EMPTY : published.context().downloaded(),
-                coverage.getOrDefault(Coverage.UNKNOWN_IMAGERY, EMPTY), coverage, stale, visible, savedRows, selected, actions);
+                coverage.getOrDefault(Coverage.UNKNOWN_IMAGERY, EMPTY), coverage, stale, visible, saved, selected, actions);
     }
 
-    private void recomposeRows() {
-        ReviewAreaStore.View status = store == null ? null : store.view();
-        Optional<ScanSource> source = published != null ? published.context().source()
-                : context == null ? Optional.empty() : context.source();
-        if (published == composedResult && status == composedStatus && source.equals(composedSource)) return;
-        List<ReviewArea> findings = published == null ? List.of() : published.result().areas();
+    private Optional<ScanSource> activeSource() {
+        return context == null ? Optional.empty() : context.source();
+    }
+
+    private RowsInput desiredRows() {
+        return rowsFor(pendingPublication == null ? published : pendingPublication.evidence());
+    }
+
+    private RowsInput rowsFor(Published evidence) {
+        return new RowsInput(evidence, store == null ? null : store.view(), activeSource(),
+                evidence != null && context != null && sameLayerSource(evidence.context(), context));
+    }
+
+    private void refreshRows() {
+        RowsInput input = desiredRows();
+        if (input.equals(renderedRows) || input.equals(failedRows) || computingRows != null) return;
+        if (input.evidence() == null && (input.status() == null || input.status().marks().isEmpty())) {
+            installRows(input, new Rows(List.of(), List.of()), selection, null);
+            return;
+        }
+        computingRows = input;
+        Optional<Row> previous = row(selection);
+        AreaKey previousKey = selection;
+        try {
+            presentationWorker.execute(() -> {
+                try {
+                    Rows composed = composeRows(input);
+                    AreaKey suggested = previous.map(prior -> survivingSelection(prior, composed)).orElse(null);
+                    post(() -> finishRows(input, composed, previousKey, suggested, Failure.NONE));
+                } catch (RuntimeException exception) {
+                    post(() -> finishRows(input, null, previousKey, null, Failure.DETECTION_FAILED));
+                }
+            });
+        } catch (RejectedExecutionException exception) {
+            completeRows(input, null, previousKey, null, Failure.WORKER_UNAVAILABLE);
+        }
+    }
+
+    private void finishRows(RowsInput input, Rows composed, AreaKey previous, AreaKey suggested, Failure error) {
+        if (closed) return;
+        completeRows(input, composed, previous, suggested, error);
+        emit();
+    }
+
+    private void completeRows(RowsInput input, Rows composed, AreaKey previous, AreaKey suggested, Failure error) {
+        computingRows = null;
+        if (!input.equals(desiredRows())) return;
+        if (error != Failure.NONE) {
+            if (pendingPublication != null) stopScan(ScanState.FAILED, error);
+            else failure = error;
+            failedRows = input;
+            return;
+        }
+        installRows(input, composed, previous, suggested);
+    }
+
+    private void installRows(RowsInput input, Rows composed, AreaKey previous, AreaKey suggested) {
+        rows = composed;
+        renderedRows = input;
+        failedRows = null;
+        if (Objects.equals(selection, previous)) selection = suggested;
+        if (pendingPublication != null && pendingPublication.evidence() == input.evidence()) {
+            published = pendingPublication.evidence();
+            scanState = pendingPublication.state();
+            current = null;
+            pendingPublication = null;
+            stale = false;
+        }
+    }
+
+    private static Rows composeRows(RowsInput input) {
+        List<ReviewArea> findings = input.evidence() == null ? List.of() : input.evidence().result().areas();
         List<Row> open = new ArrayList<>();
         List<Row> marked = new ArrayList<>();
-        if (source.isPresent()) {
-            FeatureScope scope = source.get().scope();
+        var status = input.status();
+        if (input.evidence() != null) {
+            FeatureScope scope = input.evidence().context().source().orElseThrow().scope();
             for (ReviewArea area : findings) {
-                if (status == null) open.add(row(scope, ReviewStatus.TO_REVIEW, area.footprint(), area.portions()));
-                else for (var segment : status.segments(scope, area.footprint())) {
+                if (status == null) {
+                    open.add(wholeArea(scope, area));
+                    continue;
+                }
+                for (var segment : status.segments(scope, area.footprint())) {
                     if (segment.status() != ReviewStatus.TO_REVIEW) continue;
-                    Row cut = row(scope, ReviewStatus.TO_REVIEW, segment.footprint(), area.portions());
-                    if (!cut.portions().isEmpty()) open.add(cut);
+                    if (sameFootprint(area.footprint(), segment.footprint())) open.add(wholeArea(scope, area));
+                    else {
+                        Row cut = clippedRow(scope, ReviewStatus.TO_REVIEW, segment.footprint(), area.portions());
+                        if (!cut.portions().isEmpty()) open.add(cut);
+                    }
                 }
             }
         }
         if (status != null) for (var mark : status.marks()) {
-            if (source.isPresent() && !mark.scope().equals(source.get().scope())) continue;
+            if (input.activeSource().isPresent() && !mark.scope().equals(input.activeSource().get().scope())) continue;
             List<SupportedPortion> overlap = new ArrayList<>();
-            for (ReviewArea area : findings) {
-                if (area.footprint().area().intersects(mark.footprint().area().getBounds2D())) overlap.addAll(area.portions());
+            if (input.attachSavedEvidence()) for (ReviewArea area : findings) {
+                if (intersects(area.footprint().area(), mark.footprint())) overlap.addAll(area.portions());
             }
-            marked.add(row(mark.scope(), mark.status(), mark.footprint(), overlap));
+            marked.add(clippedRow(mark.scope(), mark.status(), mark.footprint(), overlap));
         }
-        keepSelection(open, marked);
-        openRows = List.copyOf(open);
-        savedRows = List.copyOf(marked);
-        composedResult = published;
-        composedStatus = status;
-        composedSource = source;
+        return new Rows(List.copyOf(open), List.copyOf(marked));
     }
 
-    private void keepSelection(List<Row> open, List<Row> marked) {
-        Optional<Row> previous = row(selection);
-        if (previous.isEmpty()) return;
-        List<Row> updated = new ArrayList<>(open);
-        updated.addAll(marked);
-        if (updated.stream().anyMatch(value -> value.key().equals(selection))) return;
-        Row prior = previous.get();
-        Area former = prior.footprint().area();
-        List<Row> overlaps = updated.stream().filter(row -> row.scope().equals(prior.scope())
-                && intersects(former, row.footprint())).toList();
-        selection = overlaps.size() == 1 ? overlaps.get(0).key() : null;
+    private static Row wholeArea(FeatureScope scope, ReviewArea area) {
+        List<DisplayPortion> display = area.portions().stream()
+                .map(portion -> new DisplayPortion(portion.reason(), portion.points())).toList();
+        return new Row(key(scope, area.footprint().area()), scope, ReviewStatus.TO_REVIEW,
+                area.footprint(), area.reasons(), display);
+    }
+
+    private static AreaKey survivingSelection(Row former, Rows composed) {
+        if (row(former.key(), composed).isPresent()) return former.key();
+        Area footprint = former.footprint().area();
+        List<Row> overlaps = java.util.stream.Stream.concat(composed.open().stream(), composed.saved().stream())
+                .filter(row -> row.scope().equals(former.scope()) && intersects(footprint, row.footprint()))
+                .limit(2).toList();
+        return overlaps.size() == 1 ? overlaps.get(0).key() : null;
+    }
+
+    private void refreshMasks() {
+        var input = effectivePreparation();
+        if (input == null || computingMasks != null || input == failedMasks
+                || preparedMasks != null && preparedMasks.snapshot() == input) return;
+        computingMasks = input;
+        try {
+            presentationWorker.execute(() -> {
+                try {
+                    Footprint covered = input.covered();
+                    Area uncovered = input.input().map(PreparationInput::downloaded).orElse(EMPTY).area();
+                    uncovered.subtract(covered.area());
+                    PreparedMasks result = new PreparedMasks(input, covered, new Footprint(uncovered));
+                    post(() -> finishMasks(input, result));
+                } catch (RuntimeException exception) {
+                    post(() -> finishMasks(input, null));
+                }
+            });
+        } catch (RejectedExecutionException exception) {
+            computingMasks = null;
+            failedMasks = input;
+            failure = Failure.WORKER_UNAVAILABLE;
+        }
+    }
+
+    private void finishMasks(PreparationSnapshot input, PreparedMasks result) {
+        if (closed) return;
+        computingMasks = null;
+        if (input == effectivePreparation()) {
+            preparedMasks = result;
+            if (result == null) {
+                failedMasks = input;
+                failure = Failure.PREPARATION_FAILED;
+            }
+        }
+        emit();
     }
 
     private static boolean intersects(Area area, Footprint footprint) {
@@ -678,17 +820,19 @@ public final class HighwayReviewController implements AutoCloseable {
         return !intersection.isEmpty();
     }
 
-    private Optional<Row> row(AreaKey key) {
+    private Optional<Row> row(AreaKey key) { return row(key, rows); }
+
+    private static Optional<Row> row(AreaKey key, Rows data) {
         if (key == null) return Optional.empty();
-        return java.util.stream.Stream.concat(openRows.stream(), savedRows.stream())
+        return java.util.stream.Stream.concat(data.open().stream(), data.saved().stream())
                 .filter(row -> row.key().equals(key)).findFirst();
     }
 
     private boolean matchesFilter(Row row) { return filter.isEmpty() || filter.get() == row.status(); }
 
     private boolean scanPermitted() {
-        return hasFootprint() && capabilities != null && capabilities.localAnalysis().allowed()
-                && capabilities.retention().allowed();
+        return hasFootprint() && !context.requiredAddresses().isEmpty() && capabilities != null
+                && capabilities.localAnalysis().allowed() && capabilities.retention().allowed();
     }
 
     private boolean hasFootprint() { return context != null && !context.downloaded().area().isEmpty(); }
@@ -714,11 +858,11 @@ public final class HighwayReviewController implements AutoCloseable {
         return first == second || first.area().equals(second.area());
     }
 
-    private static Row row(FeatureScope scope, ReviewStatus status, Footprint footprint, List<SupportedPortion> portions) {
+    private static Row clippedRow(FeatureScope scope, ReviewStatus status, Footprint footprint, List<SupportedPortion> portions) {
         Area area = footprint.area();
         List<DisplayPortion> displayed = new ArrayList<>();
         EnumSet<Reason> reasons = EnumSet.noneOf(Reason.class);
-        List<Line> boundary = lines(area);
+        List<Line> boundary = portions.isEmpty() ? List.of() : lines(area);
         for (SupportedPortion portion : portions) {
             for (List<GeographicPoint> cut : clip(portion.points(), area, boundary)) {
                 reasons.add(portion.reason());
@@ -823,7 +967,14 @@ public final class HighwayReviewController implements AutoCloseable {
     }
 
     private record Attempt(Context context, ScanMode mode, long preparationRun, CancellationToken token) { }
-    private record Published(Context context, ReviewScanResult result) { }
+    private record Published(Attempt attempt, ReviewScanResult result) {
+        Context context() { return attempt.context(); }
+    }
+    private record PendingPublication(Published evidence, ScanState state) { }
+    private record RowsInput(Published evidence, ReviewAreaStore.View status, Optional<ScanSource> activeSource,
+                             boolean attachSavedEvidence) { }
+    private record Rows(List<Row> open, List<Row> saved) { }
+    private record PreparedMasks(PreparationSnapshot snapshot, Footprint covered, Footprint uncovered) { }
     private record Outcome(ScanState state, Failure failure, ReviewScanInput input, ReviewScanResult result) {
         static Outcome failed(Failure failure) { return new Outcome(ScanState.FAILED, failure, null, null); }
         static Outcome cancelled() { return new Outcome(ScanState.CANCELLED, Failure.NONE, null, null); }

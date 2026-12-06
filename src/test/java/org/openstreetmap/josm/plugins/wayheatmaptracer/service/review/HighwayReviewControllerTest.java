@@ -58,6 +58,7 @@ class HighwayReviewControllerTest {
     private HighwayReviewController controller;
     private final FakePreparation preparation = new FakePreparation();
     private final ArrayDeque<Runnable> workers = new ArrayDeque<>();
+    private final ArrayDeque<Runnable> presentation = new ArrayDeque<>();
     private final BlockingQueue<Runnable> ownerEvents = new LinkedBlockingQueue<>();
     private final Map<ManagedTileAddress, TileIdentity> identities = new java.util.HashMap<>();
     private final Object layer = new Object();
@@ -66,6 +67,7 @@ class HighwayReviewControllerTest {
     private int storeOpens;
     private int notifications;
     private ReviewArea finding = finding();
+    private ReviewScanResult fixedResult;
     private RuntimeException captureFailure;
     private ReviewScanResult.Coverage exclusion;
     private ReviewSourceCapabilities resolvedCapabilities;
@@ -296,6 +298,7 @@ class HighwayReviewControllerTest {
         open(ALLOWED);
         store.mark(SOURCE.scope(), finding.footprint(), ReviewStatus.DONE).join();
         controller.setFilter(Optional.empty());
+        settlePresentation();
         controller.select(controller.view().savedAreas().get(0).key());
         assertTrue(controller.view().actions().canMarkSelected());
         controller.setContext(context(new Object(), SOURCE, DOWNLOAD, 2));
@@ -370,6 +373,124 @@ class HighwayReviewControllerTest {
         assertEquals(1, controller.view().rows().size());
     }
 
+    @Test void cancellingPreparationConsumesTheManualRequestBeforeAnAlreadyQueuedReadyNotice() throws Exception {
+        open(ALLOWED);
+        prepare(State.PREPARING, Map.of());
+        controller.requestScan(ScanMode.FULL);
+        preparation.publish(snapshot(preparation.current.runId(), preparation.current.input(), State.READY, BOTH));
+        controller.cancelPreparation();
+        pump();
+        assertTrue(workers.isEmpty());
+        assertEquals(0, detections);
+    }
+
+    @Test void savedAreasFollowCurrentSourceWhileStaleFindingsKeepTheirSource() throws Exception {
+        open(ALLOWED);
+        controller.requestScan(ScanMode.FULL);
+        runWorker();
+        var oldRow = controller.view().rows().get(0);
+        var nextSource = new ScanSource(new FeatureScope("fixture", "heatmap", "run"),
+                SOURCE.generation(), "blue", 16);
+        store.mark(nextSource.scope(), RIGHT_AREA, ReviewStatus.DONE).join();
+        controller.setContext(new Context(layer, Optional.of(nextSource), DOWNLOAD, 2, options(), Set.of(),
+                ReviewScanSnapshot.OsmProvenance.COMPLETE_DOWNLOAD));
+        settlePresentation();
+        assertTrue(controller.view().stale());
+        assertEquals(SOURCE.scope(), controller.view().rows().get(0).scope());
+        assertEquals(nextSource.scope(), controller.view().savedAreas().get(0).scope());
+        assertMask(RIGHT_AREA, controller.view().savedAreas().get(0).footprint());
+        controller.select(oldRow.key());
+        assertFalse(controller.view().actions().canMarkSelected());
+    }
+
+    @Test void geographicRowsRequireDetachedCompositionBeforePublication() throws Exception {
+        open(ALLOWED);
+        controller.requestScan(ScanMode.FULL);
+        workers.removeFirst().run();
+        pump();
+        assertEquals(ScanState.SCANNING, controller.view().scanState());
+        assertTrue(controller.view().rows().isEmpty());
+        assertFalse(presentation.isEmpty(), "Publication composition was not dispatched off the owner");
+        settlePresentation();
+        assertEquals(ScanState.COMPLETE, controller.view().scanState());
+        assertEquals(1, controller.view().rows().size());
+    }
+
+    @Test void staleDetachedRowsCannotPublishAfterTheStatusRevisionChanges() throws Exception {
+        open(ALLOWED);
+        store.mark(SOURCE.scope(), finding.footprint(), ReviewStatus.IGNORED).join();
+        controller.requestScan(ScanMode.FULL);
+        workers.removeFirst().run();
+        pump();
+        presentation.removeFirst().run();
+        pump();
+        assertEquals(ScanState.SCANNING, controller.view().scanState());
+        var reset = controller.previewReset(ResetScope.ALL).orElseThrow();
+        controller.confirmReset(reset);
+        // Hold the older geometry callback until the actual store write completed.
+        Runnable statusCallback = ownerEvents.poll(5, TimeUnit.SECONDS);
+        assertNotNull(statusCallback);
+        statusCallback.run();
+        settlePresentation();
+        assertEquals(ScanState.COMPLETE, controller.view().scanState());
+        assertEquals(ReviewStatus.TO_REVIEW, controller.view().rows().get(0).status());
+        assertTrue(controller.view().savedAreas().isEmpty());
+    }
+
+    @Test void preparationCoverageIsDetachedAndLateMasksCannotCrossLayers() throws Exception {
+        open(ALLOWED);
+        controller.prepare(new ReviewTilePreparation.ViewportPriority(0, 0));
+        settlePresentation();
+        preparation.publish(snapshot(preparation.current.runId(), preparation.current.input(), State.READY, BOTH));
+        pump();
+        assertMask(empty(), controller.view().preparationCovered());
+        assertFalse(presentation.isEmpty());
+        controller.setContext(context(new Object(), SOURCE, DOWNLOAD, 2));
+        settlePresentation();
+        assertEquals(State.IDLE, controller.view().preparationState());
+        assertMask(empty(), controller.view().preparationCovered());
+        assertMask(DOWNLOAD, controller.view().preparationUncovered());
+    }
+
+    @Test void unknownRequiredAddressesCannotStartCaptureOrPreparation() throws Exception {
+        open(ALLOWED);
+        controller.setContext(new Context(layer, Optional.of(SOURCE), DOWNLOAD, 2, options(), Set.of(),
+                ReviewScanSnapshot.OsmProvenance.COMPLETE_DOWNLOAD));
+        assertFalse(controller.view().actions().canPrepare());
+        assertFalse(controller.view().actions().canScan());
+        controller.prepare(new ReviewTilePreparation.ViewportPriority(0, 0));
+        controller.requestScan(ScanMode.FULL);
+        assertEquals(0, preparation.starts);
+        assertTrue(workers.isEmpty());
+    }
+
+    @Test void identicalDetachedFindingsStillCompleteEachManualAttempt() throws Exception {
+        open(ALLOWED);
+        fixedResult = new ReviewScanResult(List.of(finding), Map.of(ReviewScanResult.Coverage.ASSESSED, DOWNLOAD));
+        controller.requestScan(ScanMode.FULL);
+        runWorker();
+        controller.requestScan(ScanMode.FULL);
+        runWorker();
+        assertEquals(2, detections);
+        assertEquals(ScanState.COMPLETE, controller.view().scanState());
+        assertFalse(controller.view().actions().canCancelScan());
+    }
+
+    @Test void hostScopeFailureRetainsDownloadedFootprintForReset() throws Exception {
+        open(ALLOWED);
+        store.mark(SOURCE.scope(), RIGHT_AREA, ReviewStatus.DONE).join();
+        controller.setContext(new Context(layer, Optional.of(SOURCE), DOWNLOAD, 2, options(), Set.of(),
+                ReviewScanSnapshot.OsmProvenance.COMPLETE_DOWNLOAD));
+        controller.scopeUnavailable(Failure.CAPACITY);
+        assertEquals(Failure.CAPACITY, controller.view().failure());
+        assertFalse(controller.view().actions().canScan());
+        var reset = controller.previewReset(ResetScope.DOWNLOADED_AREA).orElseThrow();
+        assertEquals(1, reset.affectedCount());
+        assertMask(DOWNLOAD, reset.footprint().orElseThrow());
+        controller.scopeUnavailable(Failure.NONE);
+        assertEquals(Failure.NONE, controller.view().failure());
+    }
+
     @Test void closeUnsubscribesAndDiscardsQueuedCallbacks() throws Exception {
         open(ALLOWED);
         controller.requestScan(ScanMode.FULL);
@@ -413,6 +534,7 @@ class HighwayReviewControllerTest {
                             context.requiredAddresses(), manifest, "detached-revision");
                 }, (input, selectedReader, token) -> {
                     detections++;
+                    if (fixedResult != null) return fixedResult;
                     var coverage = new java.util.EnumMap<ReviewScanResult.Coverage, Footprint>(ReviewScanResult.Coverage.class);
                     coverage.put(ReviewScanResult.Coverage.ASSESSED, exclusion == null ? input.assessable() : empty());
                     if (exclusion != null) coverage.put(exclusion, input.downloaded());
@@ -423,7 +545,7 @@ class HighwayReviewControllerTest {
                     assertEquals(!existing, allowCreation);
                     assertTrue(allowCreation || Files.exists(directory.resolve("review")));
                     return Optional.of(store);
-                }, workers::add, ownerEvents::add, view -> notifications++);
+                }, workers::add, presentation::add, ownerEvents::add, view -> notifications++);
         controller.setContext(context(layer, SOURCE, DOWNLOAD, 1));
         runWorker();
     }
@@ -435,12 +557,20 @@ class HighwayReviewControllerTest {
 
     private void notifyPreparation(State state, Map<ManagedTileAddress, TileIdentity> manifest) {
         preparation.publish(snapshot(preparation.current.runId(), preparation.current.input(), state, manifest));
-        pump();
+        settlePresentation();
     }
 
     private void runWorker() {
         workers.removeFirst().run();
+        settlePresentation();
+    }
+
+    private void settlePresentation() {
         pump();
+        while (!presentation.isEmpty()) {
+            presentation.removeFirst().run();
+            pump();
+        }
     }
 
     private void pump() {
@@ -449,12 +579,13 @@ class HighwayReviewControllerTest {
     }
 
     private void pumpUntil(java.util.function.BooleanSupplier condition) throws Exception {
+        settlePresentation();
         while (!condition.getAsBoolean()) {
             var event = ownerEvents.poll(5, TimeUnit.SECONDS);
             assertNotNull(event, "No owner event advanced the test");
             event.run();
+            settlePresentation();
         }
-        pump();
     }
 
     private static Context context(Object layer, ScanSource source, Footprint footprint, long osmRevision) {
@@ -514,6 +645,7 @@ class HighwayReviewControllerTest {
         }
         @Override public void viewportChanged(ReviewTilePreparation.ViewportPriority viewport) { }
         @Override public void cancel() {
+            if (!current.state().active()) return;
             publish(HighwayReviewControllerTest.snapshot(current.runId(), current.input(), State.CANCELLED, current.readable()));
         }
         void publish(PreparationSnapshot update) {
