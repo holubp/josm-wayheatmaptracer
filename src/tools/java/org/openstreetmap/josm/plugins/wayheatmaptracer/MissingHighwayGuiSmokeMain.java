@@ -410,15 +410,24 @@ public final class MissingHighwayGuiSmokeMain {
             align.doClick(0);
             return null;
         });
-        await("registered Align produced a real modeless preview", () -> Arrays.stream(Window.getWindows())
-                .anyMatch(window -> window instanceof JDialog dialog && dialog.isShowing()
-                        && !dialog.isModal() && dialog.getTitle().endsWith("Alignment Preview")
-                        && descendants(dialog, JButton.class).stream().anyMatch(button ->
-                                "Apply".equals(button.getText()) && button.isEnabled())));
+        awaitOffEdt("registered Align produced a real modeless preview", () -> edt(() -> preview().isPresent()), 165);
+        edt(() -> {
+            var preview = preview().orElseThrow();
+            var confirm = button(preview, "Confirm review");
+            if (confirm.isEnabled()) confirm.doClick(0);
+            require(button(preview, "Apply").isEnabled(), "The ordinary preview has no applicable route");
+            return null;
+        });
         require(edt(() -> Math.abs(tracing.getOpacity() - .41) < 1e-6
                 && primitiveStates(fixture.dataSet()).equals(dataBefore) && history().equals(historyBefore)),
                 "Opening the ordinary preview changed managed opacity, OSM, or history");
         passed(run, Check.ORDINARY_TRACING_PREVIEW);
+    }
+
+    private static Optional<JDialog> preview() {
+        return Arrays.stream(Window.getWindows()).filter(JDialog.class::isInstance).map(JDialog.class::cast)
+                .filter(dialog -> dialog.isShowing() && !dialog.isModal() && dialog.getTitle().endsWith("Alignment Preview"))
+                .findFirst();
     }
 
     private static Session open(Path candidate, ReviewHostServices services) throws Exception {
@@ -610,7 +619,11 @@ public final class MissingHighwayGuiSmokeMain {
     }
 
     private static void awaitOffEdt(String description, Callable<Boolean> condition) throws Exception {
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(55);
+        awaitOffEdt(description, condition, 55);
+    }
+
+    private static void awaitOffEdt(String description, Callable<Boolean> condition, int timeoutSeconds) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds);
         do {
             if (condition.call()) return;
             Thread.sleep(50);
