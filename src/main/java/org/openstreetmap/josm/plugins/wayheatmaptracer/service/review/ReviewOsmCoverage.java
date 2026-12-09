@@ -18,6 +18,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.WeakHashMap;
@@ -205,37 +206,75 @@ public final class ReviewOsmCoverage {
         return new Result(plan, verified, issues);
     }
 
-    /** Publishes only into the captured dataset and matching revision, without touching editor state. */
-    public boolean accept(OsmDataLayer layer, Result result, CancellationToken token) {
+    /** A fully validated replacement for one revision of this coverage registry. */
+    public static final class ValidatedReceipt {
+        private final DataSet dataset;
+        private final Receipt previous;
+        private final Receipt next;
+
+        private ValidatedReceipt(DataSet dataset, Receipt previous, Receipt next) {
+            this.dataset = dataset;
+            this.previous = previous;
+            this.next = next;
+        }
+    }
+
+    /** Rechecks the complete content revision and composes the receipt on a worker. */
+    public Optional<ValidatedReceipt> validate(OsmDataLayer layer, Result result, CancellationToken token) {
         DataSet data = layer.getDataSet();
+        Snapshot current = snapshot(data, token);
+        check(token);
+        if (!current.dataset().equals(result.plan.local.dataset())
+                || !current.revision().equals(result.plan.local.revision())
+                || !Objects.equals(result.plan.server, currentServer())) return Optional.empty();
+        Receipt old;
+        synchronized (receipts) {
+            old = receipts.get(data);
+        }
+        var verified = result.coverage.verified().area();
+        var issues = new ArrayList<Issue>();
+        if (sameReceipt(old, current, result.plan.server)) {
+            Area next = verified;
+            verified = old.coverage.verified().area();
+            verified.add(next);
+            for (var issue : old.coverage.issues()) {
+                var unresolved = issue.footprint().area();
+                unresolved.subtract(next);
+                if (!unresolved.isEmpty()) issues.add(new Issue(issue.reason(), new Footprint(unresolved)));
+            }
+        }
+        issues.addAll(result.issues());
+        for (var issue : result.issues()) verified.subtract(issue.footprint().area());
+        check(token);
+        var next = new Receipt(result.plan.server, new Coverage(current.dataset(), current.revision(), verified, issues));
+        return Optional.of(new ValidatedReceipt(data, old, next));
+    }
+
+    /** Installs a validated receipt under the native owner's revision guard without waiting for a writer. */
+    public boolean publish(OsmDataLayer layer, ValidatedReceipt validated,
+            java.util.function.BooleanSupplier currentOwner, CancellationToken token) {
+        DataSet data = layer.getDataSet();
+        if (data != validated.dataset || token.isCancelled()) return false;
         Lock lock = data.getReadLock();
+        if (!lock.tryLock()) return false;
+        try {
+            synchronized (receipts) {
+                if (receipts.get(data) != validated.previous || !Objects.equals(validated.next.server, currentServer())
+                        || token.isCancelled() || !currentOwner.getAsBoolean()) return false;
+                receipts.put(data, validated.next);
+                return true;
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** Validates and publishes synchronously when the caller already runs on a worker. */
+    public boolean accept(OsmDataLayer layer, Result result, CancellationToken token) {
+        Lock lock = layer.getDataSet().getReadLock();
         lock.lock();
         try {
-            Snapshot current = snapshot(data, token);
-            check(token);
-            if (!current.dataset().equals(result.plan.local.dataset())
-                    || !current.revision().equals(result.plan.local.revision())
-                    || !Objects.equals(result.plan.server, currentServer())) return false;
-            synchronized (receipts) {
-                var old = receipts.get(data);
-                var verified = result.coverage.verified().area();
-                var issues = new ArrayList<Issue>();
-                if (sameReceipt(old, current, result.plan.server)) {
-                    Area next = verified;
-                    verified = old.coverage.verified().area();
-                    verified.add(next);
-                    for (var issue : old.coverage.issues()) {
-                        var unresolved = issue.footprint().area();
-                        unresolved.subtract(next);
-                        if (!unresolved.isEmpty()) issues.add(new Issue(issue.reason(), new Footprint(unresolved)));
-                    }
-                }
-                issues.addAll(result.issues());
-                for (var issue : result.issues()) verified.subtract(issue.footprint().area());
-                receipts.put(data, new Receipt(result.plan.server,
-                        new Coverage(current.dataset(), current.revision(), verified, issues)));
-            }
-            return true;
+            return validate(layer, result, token).map(receipt -> publish(layer, receipt, () -> true, token)).orElse(false);
         } finally {
             lock.unlock();
         }

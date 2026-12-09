@@ -9,7 +9,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.awt.event.InputEvent;
 import java.awt.event.KeyEvent;
 import java.lang.reflect.Field;
+import java.nio.file.Path;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.swing.Action;
@@ -18,6 +20,7 @@ import javax.swing.JMenu;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.io.TempDir;
 import org.openstreetmap.josm.actions.JosmAction;
 import org.openstreetmap.josm.gui.MainApplication;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.actions.AlignWayAction;
@@ -27,11 +30,31 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.actions.SelectLongestSegm
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.CenterlineCandidate;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.LiveBPreviewService;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.PreviewSessionController;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ManagedReviewRasterReader;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanSnapshot.OsmProvenance;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewSourceCapabilities;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileCache;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.TileDecoderClassifier;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.TileFetchCoordinator;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.TileReliabilityPolicy;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.ui.PreviewOverlay;
 import org.openstreetmap.josm.spi.preferences.Config;
 import org.openstreetmap.josm.spi.preferences.MemoryPreferences;
 
 class WayHeatmapTracerPluginTest {
+    @Test
+    void injectedReviewDenialStaysInThePreparedWorkflow(@TempDir Path path) {
+        var classifier = new TileDecoderClassifier();
+        try (var coordinator = new TileFetchCoordinator(
+                (request, credentials) -> { throw new AssertionError("Review policy test has no transport"); },
+                new ManagedTileCache(path.resolve("tiles"), classifier), classifier, TileReliabilityPolicy.defaults())) {
+            var denied = new ReviewHostServices(coordinator, ReviewSourceCapabilities::resolve,
+                    new ManagedReviewRasterReader(coordinator), source -> Optional.empty(),
+                    layer -> OsmProvenance.UNKNOWN, path.resolve("status"));
+            assertFalse(denied.liveViewReview());
+        }
+    }
+
     @Test
     void pluginMenuContainsReviewEntryAndUnloadsIt() throws Exception {
         Field menuField = MainApplication.class.getDeclaredField("menu");

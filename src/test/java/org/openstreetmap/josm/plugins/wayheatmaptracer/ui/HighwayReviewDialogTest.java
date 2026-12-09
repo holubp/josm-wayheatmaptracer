@@ -50,6 +50,32 @@ class HighwayReviewDialogTest {
         return null;
     }
 
+    @Test void liveBlankScanClearsThePreparationOverlayAndOffersOnlyScanCoverage() {
+        var area = new Footprint(new Area(new Rectangle2D.Double(14, 49, .01, .01)));
+        var operations = new Recording();
+        var panel = new HighwayReviewDialog.Panel(operations,
+                new org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanOptions(25, 7));
+        panel.update(new View(Optional.empty(), ScanState.COMPLETE, Failure.NONE, ReviewTilePreparation.State.IDLE,
+                ReviewTilePreparation.Reason.NONE, area, area, area, area, new Footprint(new Area()),
+                Map.of(Coverage.ASSESSED, area), false, List.of(), List.of(), Optional.empty(),
+                new Actions(false, true, false, false, false, false)));
+        panel.coverageMode.setSelectedItem("Preparation uncovered");
+        assertSame(area, operations.mask);
+
+        panel.liveControls(true, true, false, "");
+        assertNull(operations.mask);
+        assertEquals("No coverage overlay", panel.coverageMode.getSelectedItem());
+        for (int i = 0; i < panel.coverageMode.getItemCount(); i++)
+            assertFalse(panel.coverageMode.getItemAt(i).contains("Preparation"));
+        panel.coverageMode.setSelectedItem("Scan uncovered");
+        assertTrue(operations.mask.area().isEmpty());
+        panel.coverageMode.setSelectedItem("Scan: Area assessed");
+        assertSame(area, operations.mask);
+        panel.liveControls(false, true, false, "");
+        assertNull(operations.mask);
+        assertEquals("Preparation uncovered", panel.coverageMode.getItemAt(1));
+    }
+
     @Test void selectionCentersAndHighlightsExactAreaWithBothReasons() {
         var footprint = new Footprint(new Area(new Rectangle2D.Double(14, 49, .01, .01)));
         var row = new Row(new AreaKey("one"), new FeatureScope("test", "test", "ride"), ReviewStatus.TO_REVIEW,

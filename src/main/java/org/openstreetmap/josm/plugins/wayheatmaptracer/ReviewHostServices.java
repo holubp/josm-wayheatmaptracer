@@ -34,12 +34,19 @@ import org.openstreetmap.josm.spi.preferences.Config;
 /** Binds native review to the shared managed runtime. Tests can inject entirely local services. */
 record ReviewHostServices(TileFetchCoordinator coordinator, ReviewSourceCapabilities.Resolver capabilities,
         PreparedRasterReader reader, Function<ScanSource, Optional<CredentialSnapshot>> credentials,
-        Function<OsmDataLayer, OsmProvenance> provenance, Path statusFile, ReviewOsmCoverage coverage) {
+        Function<OsmDataLayer, OsmProvenance> provenance, Path statusFile, ReviewOsmCoverage coverage,
+        boolean liveViewReview) {
 
     ReviewHostServices(TileFetchCoordinator coordinator, ReviewSourceCapabilities.Resolver capabilities,
             PreparedRasterReader reader, Function<ScanSource, Optional<CredentialSnapshot>> credentials,
             Function<OsmDataLayer, OsmProvenance> provenance, Path statusFile) {
-        this(coordinator, capabilities, reader, credentials, provenance, statusFile, new ReviewOsmCoverage());
+        this(coordinator, capabilities, reader, credentials, provenance, statusFile, new ReviewOsmCoverage(), false);
+    }
+
+    ReviewHostServices(TileFetchCoordinator coordinator, ReviewSourceCapabilities.Resolver capabilities,
+            PreparedRasterReader reader, Function<ScanSource, Optional<CredentialSnapshot>> credentials,
+            Function<OsmDataLayer, OsmProvenance> provenance, Path statusFile, ReviewOsmCoverage coverage) {
+        this(coordinator, capabilities, reader, credentials, provenance, statusFile, coverage, false);
     }
 
     ReviewHostServices {
@@ -57,7 +64,7 @@ record ReviewHostServices(TileFetchCoordinator coordinator, ReviewSourceCapabili
                 .resolve("wayheatmaptracer").resolve("highway-review-status.bin");
         return new ReviewHostServices(coordinator, ReviewSourceCapabilities::resolve,
                 new ManagedReviewRasterReader(coordinator), ReviewHostServices::credentialsFor,
-                layer -> OsmProvenance.UNKNOWN, statusFile);
+                layer -> OsmProvenance.UNKNOWN, statusFile, new ReviewOsmCoverage(), true);
     }
 
     /** Owner-thread binding. Pass only the detached display snapshot to imagery workers. */
@@ -126,8 +133,14 @@ record ReviewHostServices(TileFetchCoordinator coordinator, ReviewSourceCapabili
         return coverage.verify(plan, token);
     }
 
-    boolean acceptVerification(LiveView captured, ReviewOsmCoverage.Result result, CancellationToken token) {
-        return coverage.accept(captured.editLayer(), result, token);
+    Optional<ReviewOsmCoverage.ValidatedReceipt> validateVerification(LiveView captured, ReviewOsmCoverage.Result result,
+            CancellationToken token) {
+        return coverage.validate(captured.editLayer(), result, token);
+    }
+
+    boolean publishVerification(LiveView captured, ReviewOsmCoverage.ValidatedReceipt validated,
+            java.util.function.BooleanSupplier currentOwner, CancellationToken token) {
+        return coverage.publish(captured.editLayer(), validated, currentOwner, token);
     }
 
     static final class LiveViewUnavailable extends IllegalStateException {

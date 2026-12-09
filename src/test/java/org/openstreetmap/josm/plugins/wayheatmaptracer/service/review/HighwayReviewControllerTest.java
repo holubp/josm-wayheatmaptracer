@@ -595,6 +595,42 @@ class HighwayReviewControllerTest {
         }
     }
 
+    @Test void livePublicationRechecksTheOsmRevisionInsideTheRasterLease() {
+        var current = new java.util.concurrent.atomic.AtomicBoolean(true);
+        var released = new java.util.concurrent.atomic.AtomicBoolean();
+        var enteredPublication = new java.util.concurrent.atomic.AtomicBoolean();
+        PreparedRasterReader reader = new PreparedRasterReader.ScanLease() {
+            @Override public Optional<TileIdentity> identify(ScanSource source, ManagedTileAddress address,
+                    CancellationToken token) {
+                return Optional.of(LEFT_ID);
+            }
+
+            @Override public Optional<BufferedImage> read(TileIdentity identity, CancellationToken token) {
+                return Optional.of(new BufferedImage(512, 512, BufferedImage.TYPE_INT_ARGB));
+            }
+
+            @Override public ScanLease openScan(ScanSource source) { return this; }
+
+            @Override public boolean publishIfCurrent(Runnable commit) {
+                enteredPublication.set(true);
+                current.set(false); // The edit arrived while acquiring the imagery lease's publication lock.
+                commit.run();
+                return true;
+            }
+
+            @Override public void close() { released.set(true); }
+        };
+        startLiveController(reader);
+        var registration = new ReviewRasterRegistration("EPSG:3857", 0, 0);
+        requestLive(context(layer, SOURCE, LEFT_AREA, 1), registration, LEFT_AREA, Set.of(LEFT), Set.of(LEFT), current::get);
+        runWorker();
+        assertTrue(enteredPublication.get());
+        assertTrue(released.get());
+        assertEquals(ScanState.CANCELLED, controller.view().scanState());
+        assertEquals(Failure.CONTEXT_CHANGED, controller.view().failure());
+        assertTrue(controller.view().scanFootprint().area().isEmpty());
+    }
+
     @Test void closingLivePanelDuringAnOriginalReadReleasesTheLeaseAndDiscardsCompletion() throws Exception {
         var enteredRead = new java.util.concurrent.CountDownLatch(1);
         var continueRead = new java.util.concurrent.CountDownLatch(1);
@@ -682,7 +718,7 @@ class HighwayReviewControllerTest {
                     new Footprint(missing), empty(), empty(), empty(),
                     Optional.of(HighwayGapDetector.comparisonSupport(options())), List.of(),
                     eligible, manifest, "detached-live-revision");
-        }, current);
+        }, current, current);
     }
 
     private static byte[] blankPng() throws Exception {

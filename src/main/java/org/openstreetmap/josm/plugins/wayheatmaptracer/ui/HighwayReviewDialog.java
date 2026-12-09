@@ -230,11 +230,11 @@ public final class HighwayReviewDialog extends ToggleDialog {
         private void updateCoverage() {
             if (currentView == null) return;
             int index = coverageMode.getSelectedIndex();
-            Footprint mask = switch (index) {
-                case 1 -> currentView.preparationUncovered();
-                case 2 -> currentView.scanUncovered();
-                default -> index >= 3 ? currentView.coverage().get(Coverage.values()[index - 3]) : null;
-            };
+            int scanIndex = live ? 1 : 2;
+            Footprint mask = null;
+            if (!live && index == 1) mask = currentView.preparationUncovered();
+            else if (index == scanIndex) mask = currentView.scanUncovered();
+            else if (index > scanIndex) mask = currentView.coverage().get(Coverage.values()[index - scanIndex - 1]);
             operations.coverage(mask);
         }
         private static JSpinner distanceSpinner(double value) {
@@ -306,7 +306,12 @@ public final class HighwayReviewDialog extends ToggleDialog {
         }
 
         void liveControls(boolean mode, boolean layer, boolean verifyingCoverage, String notice) {
-            live = mode;
+            if (live != mode) {
+                coverageMode.setSelectedIndex(0);
+                live = mode;
+                if (live) coverageMode.removeItemAt(1);
+                else coverageMode.insertItemAt("Preparation uncovered", 1);
+            }
             hasLayer = layer;
             verifying = verifyingCoverage;
             prepare.setVisible(!live);

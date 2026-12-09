@@ -8,6 +8,7 @@ import java.awt.event.ActionEvent;
 import java.awt.event.InputEvent;
 import java.awt.event.KeyEvent;
 import java.awt.geom.Area;
+import java.beans.PropertyChangeListener;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -34,8 +35,12 @@ import org.openstreetmap.josm.data.osm.event.DataSetListenerAdapter;
 import org.openstreetmap.josm.gui.MainApplication;
 import org.openstreetmap.josm.gui.MapFrame;
 import org.openstreetmap.josm.gui.NavigatableComponent;
+import org.openstreetmap.josm.gui.layer.Layer;
+import org.openstreetmap.josm.gui.layer.LayerManager;
 import org.openstreetmap.josm.gui.layer.MainLayerManager;
 import org.openstreetmap.josm.gui.layer.OsmDataLayer;
+import org.openstreetmap.josm.gui.layer.imagery.TileSourceDisplaySettings.DisplaySettingsChangeListener;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.imagery.ManagedHeatmapLayer;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.config.PluginPreferences;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.HighwayGapDetector;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.HighwayReviewController;
@@ -88,14 +93,42 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
     private final Map<Shortcut, Action> shortcuts = new LinkedHashMap<>();
     private final AtomicBoolean refreshQueued = new AtomicBoolean();
     private final AtomicLong layerEvent = new AtomicLong();
+    private final AtomicLong apiEvent = new AtomicLong();
     private final MainLayerManager.ActiveLayerChangeListener layerChanges = event -> {
         if (event.getPreviousDataLayer() != event.getSource().getEditLayer()) {
             layerEvent.incrementAndGet();
             scheduleRefresh();
         }
     };
+    private final PropertyChangeListener imageryVisibilityChanges = event -> {
+        if (Layer.VISIBLE_PROP.equals(event.getPropertyName()) || Layer.OPACITY_PROP.equals(event.getPropertyName()))
+            scheduleRefresh();
+    };
+    private final DisplaySettingsChangeListener imageryRegistrationChanges = event -> {
+        if ("displacement".equals(event.getChangedSetting())) scheduleRefresh();
+    };
+    private final LayerManager.LayerChangeListener imageryChanges = new LayerManager.LayerChangeListener() {
+        @Override public void layerAdded(LayerManager.LayerAddEvent event) {
+            if (event.getAddedLayer() instanceof ManagedHeatmapLayer imagery) {
+                watchImagery(imagery);
+                scheduleRefresh();
+            }
+        }
+
+        @Override public void layerRemoving(LayerManager.LayerRemoveEvent event) {
+            if (event.getRemovedLayer() instanceof ManagedHeatmapLayer imagery) {
+                unwatchImagery(imagery);
+                scheduleRefresh();
+            }
+        }
+
+        @Override public void layerOrderChanged(LayerManager.LayerOrderChangeEvent event) { }
+    };
     private final PreferenceChangedListener preferenceChanges = event -> {
-        if (PluginPreferences.isReviewContextPreference(event.getKey())) scheduleRefresh();
+        if ("osm-server.url".equals(event.getKey())) {
+            apiEvent.incrementAndGet();
+            scheduleRefresh();
+        } else if (PluginPreferences.isReviewContextPreference(event.getKey())) scheduleRefresh();
     };
     private final NavigatableComponent.ZoomChangeListener viewportChanges = () -> postOwner(this::updatePriority);
 
@@ -111,7 +144,7 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
     private OsmProvenance provenance = OsmProvenance.UNKNOWN;
     private HostScope scope = EMPTY;
     private CancellationToken pendingScope;
-    private boolean liveMode;
+    private final boolean liveMode;
     private LiveBinding scanBinding;
     private Verification verification;
     private String liveNotice = "";
@@ -124,6 +157,7 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
         this.sample = sample;
         this.frame = frame;
         this.services = services;
+        liveMode = sample == null && services.liveViewReview();
         layers = frame.mapView.getLayerManager();
         options = sample == null ? PluginPreferences.loadReviewOptions() : new ReviewScanOptions(20, 6);
         highlight = new MapHighlight(frame.mapView);
@@ -140,6 +174,10 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
                 }, this::postOwner, dialog::update);
         frame.addToggleDialog(dialog);
         layers.addActiveLayerChangeListener(layerChanges);
+        if (liveMode) {
+            layers.addLayerChangeListener(imageryChanges);
+            layers.getLayersOfType(ManagedHeatmapLayer.class).forEach(this::watchImagery);
+        }
         preferences.addPreferenceChangeListener(preferenceChanges);
         NavigatableComponent.addZoomChangeListener(viewportChanges);
         installShortcuts();
@@ -152,6 +190,16 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
             frame.setDialogsPanelVisible(true);
             dialog.unfurlDialog();
         }
+    }
+
+    private void watchImagery(ManagedHeatmapLayer imagery) {
+        imagery.addPropertyChangeListener(imageryVisibilityChanges);
+        imagery.getDisplaySettings().addSettingsChangeListener(imageryRegistrationChanges);
+    }
+
+    private void unwatchImagery(ManagedHeatmapLayer imagery) {
+        imagery.removePropertyChangeListener(imageryVisibilityChanges);
+        imagery.getDisplaySettings().removeSettingsChangeListener(imageryRegistrationChanges);
     }
 
     private void scheduleRefresh() {
@@ -175,25 +223,16 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
     private void refreshContext() {
         long nextLayerVersion = layerEvent.get();
         OsmDataLayer nextLayer = sample == null ? layers.getEditLayer() : sample.layer();
-        Optional<ScanSource> nextSource = sample == null ? services.activeSource() : Optional.of(sample.source());
         ReviewScanOptions nextOptions = sample == null ? PluginPreferences.loadReviewOptions() : options;
-        boolean nextLive = sample == null && nextSource.filter(candidate -> {
-            var capabilities = services.capabilities().resolve(candidate);
-            return capabilities.localAnalysis().allowed() && capabilities.retention().allowed();
-        }).isEmpty();
-        boolean layerChanged = !initialized || nextLayerVersion != layerVersion || layer != nextLayer || liveMode != nextLive;
-        if (!nextLive && store == null) store = new ReviewStoreLease(services.statusFile(), sample != null);
+        boolean layerChanged = !initialized || nextLayerVersion != layerVersion || layer != nextLayer;
+        if (!liveMode && store == null) store = new ReviewStoreLease(services.statusFile(), sample != null);
         if (layerChanged) {
             if (watch != null) watch.close();
             cancelScope();
-            if (initialized && liveMode) controller.setLiveContext(null);
-            if (!nextLive) {
-                cancelVerification();
-                scanBinding = null;
-                liveNotice = "";
+            if (initialized) {
+                if (liveMode) controller.setLiveContext(null);
+                else controller.setContext(null);
             }
-            liveMode = nextLive;
-            if (initialized && !liveMode) controller.setContext(null);
             initialized = true;
             layerVersion = nextLayerVersion;
             layer = nextLayer;
@@ -218,6 +257,7 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
         boolean osmChanged = layerChanged || observed.osm() != stamp.osm();
         observed = stamp;
 
+        Optional<ScanSource> nextSource = sample == null ? services.activeSource() : Optional.of(sample.source());
         OsmProvenance nextProvenance = services.provenance().apply(layer);
         boolean sourceChanged = !source.equals(nextSource);
         boolean contextChanged = osmChanged || !options.equals(nextOptions) || provenance != nextProvenance;
@@ -262,12 +302,18 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
 
     private boolean stillCurrent(LiveBinding binding) {
         try {
-            return liveMode && watch != null && binding.watch() == watch
-                    && binding.stamp().equals(watch.stamp.get()) && binding.layerEvent() == layerEvent.get()
-                    && binding.api().equals(services.verificationApiIdentity()) && isLiveViewCurrent(binding.captured());
+            return isLiveViewCurrent(binding.captured())
+                    && binding.api().equals(services.verificationApiIdentity()) && revisionCurrent(binding);
         } catch (RuntimeException unavailable) {
             return false;
         }
+    }
+
+    /** Reads only revision counters and owner identity while the imagery lease holds its publication lock. */
+    private boolean revisionCurrent(LiveBinding binding) {
+        return !closed && watch != null && binding.watch() == watch
+                && binding.stamp().equals(watch.stamp.get()) && binding.layerEvent() == layerEvent.get()
+                && binding.apiEvent() == apiEvent.get();
     }
 
     private static Context liveScanContext(LiveBinding binding, long revision, ReviewScanOptions options) {
@@ -280,7 +326,9 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
         try {
             var stamp = watch == null ? DataStamp.INITIAL : watch.stamp.get();
             long editLayerEvent = layerEvent.get();
-            return new LiveBinding(captureLiveView(), watch, stamp, editLayerEvent, services.verificationApiIdentity());
+            long osmApiEvent = apiEvent.get();
+            return new LiveBinding(captureLiveView(), watch, stamp, editLayerEvent, osmApiEvent,
+                    services.verificationApiIdentity());
         } catch (ReviewHostServices.LiveViewUnavailable unavailable) {
             liveNotice = unavailable.getMessage();
         } catch (RuntimeException unavailable) {
@@ -384,7 +432,8 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
         controller.requestLiveScan(liveScanContext(binding, revision, options), captured.display().registration(),
                 (context, reader, token) -> services.captureLiveScan(captured, context.options(), reader, token,
                         HighwayGapDetector.comparisonSupport(context.options())),
-                () -> scanBinding == binding && stillCurrent(binding));
+                () -> scanBinding == binding && stillCurrent(binding),
+                () -> scanBinding == binding && revisionCurrent(binding));
     }
 
     @Override public void verifyOsmCoverage() {
@@ -400,7 +449,7 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
         try {
             worker.execute(() -> verifyCoverage(next));
         } catch (RejectedExecutionException unavailable) {
-            finishVerification(next, null);
+            verificationFailed(next);
         }
     }
 
@@ -409,16 +458,23 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
             var binding = attempt.binding();
             var plan = services.planVerification(binding.captured(), attempt.token());
             if (!binding.api().equals(plan.apiIdentity()) || !binding.api().equals(services.verificationApiIdentity())
-                    || !binding.stamp().equals(binding.watch().stamp.get()) || binding.layerEvent() != layerEvent.get()) {
+                    || !binding.stamp().equals(binding.watch().stamp.get()) || binding.layerEvent() != layerEvent.get()
+                    || binding.apiEvent() != apiEvent.get()) {
                 postOwner(() -> verificationContextChanged(attempt));
                 return;
             }
             var result = services.verify(plan, attempt.token());
-            postOwner(() -> finishVerification(attempt, result));
+            var validated = services.validateVerification(binding.captured(), result, attempt.token());
+            if (validated.isEmpty()) {
+                postOwner(() -> verificationContextChanged(attempt));
+                return;
+            }
+            String message = verificationMessage(result);
+            postOwner(() -> finishVerification(attempt, validated.get(), message));
         } catch (CancellationException ignored) {
             // The replacement action or closed panel owns the state.
         } catch (RuntimeException unavailable) {
-            postOwner(() -> finishVerification(attempt, null));
+            postOwner(() -> verificationFailed(attempt));
         }
     }
 
@@ -429,19 +485,26 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
         updateLiveControls();
     }
 
-    private void finishVerification(Verification attempt, ReviewOsmCoverage.Result result) {
+    private void verificationFailed(Verification attempt) {
         if (verification != attempt || attempt.token().isCancelled()) return;
         verification = null;
+        liveNotice = tr("OSM verification failed. Check the connection and try verification again.");
+        updateLiveControls();
+    }
+
+    private void finishVerification(Verification attempt, ReviewOsmCoverage.ValidatedReceipt receipt, String message) {
+        if (verification != attempt || attempt.token().isCancelled()) return;
+        var binding = attempt.binding();
         try {
-            if (result == null) {
-                liveNotice = tr("OSM verification failed. Check the connection and try verification again.");
-            } else if (!stillCurrent(attempt.binding())
-                    || !services.acceptVerification(attempt.binding().captured(), result, attempt.token())) {
-                liveNotice = tr("The verification context changed. Verify OSM coverage for this view again.");
-            } else {
-                liveNotice = verificationMessage(result);
+            if (!stillCurrent(binding) || !services.publishVerification(binding.captured(), receipt,
+                    () -> verification == attempt && revisionCurrent(binding), attempt.token())) {
+                verificationContextChanged(attempt);
+                return;
             }
+            verification = null;
+            liveNotice = message;
         } catch (RuntimeException unavailable) {
+            verification = null;
             liveNotice = tr("OSM verification could not be saved for this session. Try verification again.");
         }
         updateLiveControls();
@@ -500,7 +563,14 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
         refreshContext();
         controller.confirmReset(confirmation);
     }
-    @Override public void focus(Row row) { highlight.focus(row); }
+    @Override public void focus(Row row) {
+        if (!liveMode) {
+            highlight.focus(row);
+            return;
+        }
+        refreshContext();
+        controller.view().selectedArea().filter(current -> current.key().equals(row.key())).ifPresent(highlight::focus);
+    }
     @Override public void refreshHighlight(Row row) { highlight.refresh(row); }
     @Override public void clearHighlight() { highlight.clear(); }
     @Override public void coverage(Footprint footprint) { highlight.coverage(footprint); }
@@ -541,6 +611,10 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
         cancelScope();
         cancelVerification();
         layers.removeActiveLayerChangeListener(layerChanges);
+        if (liveMode) {
+            layers.removeLayerChangeListener(imageryChanges);
+            layers.getLayersOfType(ManagedHeatmapLayer.class).forEach(this::unwatchImagery);
+        }
         preferences.removePreferenceChangeListener(preferenceChanges);
         NavigatableComponent.removeZoomChangeListener(viewportChanges);
         if (watch != null) watch.close();
@@ -560,7 +634,7 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
     }
 
     private record LiveBinding(ReviewHostServices.LiveView captured, DataWatch watch, DataStamp stamp, long layerEvent,
-                               ReviewOsmCoverage.ApiIdentity api) { }
+                               long apiEvent, ReviewOsmCoverage.ApiIdentity api) { }
 
     private record Verification(LiveBinding binding, CancellationToken token) { }
 

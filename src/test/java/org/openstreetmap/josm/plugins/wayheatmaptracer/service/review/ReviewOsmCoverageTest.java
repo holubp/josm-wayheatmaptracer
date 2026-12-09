@@ -98,6 +98,55 @@ class ReviewOsmCoverageTest {
         assertTrue(verification.coverage(layer, token).verified().area().isEmpty());
     }
 
+    @Test void validatesTheDatasetOffEdtAndPublishesOnlyUnderTheCurrentOwnerGuard() throws Exception {
+        var bounds = new Bounds(0, 0, .01, .01);
+        var data = new DataSet();
+        data.addDataSource(new DataSource(bounds, API));
+        var road = addPath(data, 20, .006);
+        var remote = new DataSet();
+        remote.addDataSource(new DataSource(bounds, null));
+        addPath(remote, 20, .006);
+        var layer = new OsmDataLayer(data, "open map", null);
+        var api = new AtomicReference<>(API);
+        var verification = new ReviewOsmCoverage(api::get, (server, request, token) -> remote);
+        var token = new CancellationToken();
+        var view = new Footprint(new Area(bounds.asRect()));
+
+        var first = verification.verify(verification.plan(layer, view, token), token);
+        road.put("surface", "gravel");
+        assertTrue(verification.validate(layer, first, token).isEmpty());
+        road.remove("surface");
+
+        var result = verification.verify(verification.plan(layer, view, token), token);
+        var ready = verification.validate(layer, result, token).orElseThrow();
+        assertTrue(verification.coverage(layer, token).verified().area().isEmpty());
+        SwingUtilities.invokeAndWait(() -> assertFalse(verification.publish(layer, ready, () -> false, token)));
+        assertTrue(verification.coverage(layer, token).verified().area().isEmpty());
+
+        api.set("https://other.invalid");
+        SwingUtilities.invokeAndWait(() -> assertFalse(verification.publish(layer, ready, () -> true, token)));
+        api.set(API);
+
+        // With the dataset write lock held elsewhere, the EDT refuses rather than waiting.
+        var callback = new java.util.concurrent.CountDownLatch(1);
+        var published = new AtomicReference<Boolean>();
+        data.beginUpdate();
+        try {
+            SwingUtilities.invokeLater(() -> {
+                try { published.set(verification.publish(layer, ready, () -> true, token)); }
+                finally { callback.countDown(); }
+            });
+            assertTrue(callback.await(2, TimeUnit.SECONDS));
+            assertEquals(false, published.get());
+        } finally {
+            data.endUpdate();
+        }
+
+        SwingUtilities.invokeAndWait(() -> assertTrue(verification.publish(layer, ready, () -> true, token)));
+        assertFalse(verification.coverage(layer, token).verified().area().isEmpty());
+        SwingUtilities.invokeAndWait(() -> assertFalse(verification.publish(layer, ready, () -> true, token)));
+    }
+
     @Test void reconcilesExplicitLocalEditsButRejectsUnmarkedGeometryDifferencesAndConflicts() {
         var bounds = new Bounds(0, 0, .01, .01);
         var data = new DataSet();
