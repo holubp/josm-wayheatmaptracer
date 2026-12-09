@@ -123,6 +123,157 @@ public final class ReviewScanSnapshot {
         return scopeFromBounds(bounds, source, token);
     }
 
+    /** OSM bounds clipped to the clicked map, with eligible addresses in the native tile frame. */
+    public static Scope captureLiveScope(OsmDataLayer layer, ReviewScanInput.ScanSource source,
+            ReviewScanInput.Footprint viewport, ReviewRasterRegistration registration, CancellationToken token) {
+        var clips = clipBounds(recordedBounds(layer.getDataSet(), token), viewport);
+        var nativeScope = scopeFromBounds(rasterBounds(clips, registration), source, token);
+        return new Scope(new ReviewScanInput.Footprint(boundsArea(clips)), nativeScope.eligibleAddresses());
+    }
+
+    /** One exact displayed original and its visible footprint in geographic map coordinates. */
+    public record DisplayTile(ReviewScanInput.TileIdentity identity, ReviewScanInput.Footprint footprint) { }
+
+    /**
+     * Intersects clicked view, recorded downloads, verified OSM and displayed originals before scoring.
+     * The returned geometry is in the source-native frame. Register finding geometry back to the map
+     * before exposing it to navigation or session decisions.
+     */
+    public static ReviewScanInput captureLive(OsmDataLayer layer, ReviewScanInput.ScanSource source,
+            ReviewScanInput.Footprint viewport, ReviewRasterRegistration registration, List<DisplayTile> displayed,
+            ReviewScanOptions options, ReviewOsmCoverage.Coverage coverage, PreparedRasterReader reader,
+            CancellationToken token, ReviewScanInput.ComparisonSupport support) {
+        check(token);
+        DataSet data = layer.getDataSet();
+        OsmCopy local;
+        Area verified;
+        String revision;
+        Lock lock = data.getReadLock();
+        lock.lock();
+        try {
+            local = copyOsm(layer, OsmProvenance.COMPLETE_DOWNLOAD, token);
+            revision = ReviewOsmCoverage.revision(data, token);
+            verified = coverage.verifiedFor(data, revision);
+        } finally {
+            lock.unlock();
+        }
+        var clips = clipBounds(local.bounds(), viewport);
+        var nativeScope = scopeFromBounds(rasterBounds(clips, registration), source, token);
+        Area downloaded = boundsArea(clips);
+        Area imagery = new Area();
+        Map<ManagedTileAddress, ReviewScanInput.TileIdentity> manifest = new LinkedHashMap<>();
+        for (var tile : displayed) {
+            check(token);
+            var identity = tile.identity();
+            if (!source.equals(identity.source()) || !nativeScope.eligibleAddresses().contains(identity.address())) continue;
+            Area visible = tile.footprint().area();
+            visible.intersect(downloaded);
+            if (visible.isEmpty()) continue;
+            if (reader.identify(source, identity.address(), token).filter(identity::equals).isEmpty()) continue;
+            imagery.add(visible);
+            manifest.put(identity.address(), identity);
+        }
+        check(token);
+        Area missingImagery = new Area(downloaded);
+        missingImagery.subtract(imagery);
+        Area unknownOsm = new Area(downloaded);
+        if (!local.incomplete()) unknownOsm.subtract(verified);
+        Area comparable = new Area(imagery);
+        comparable.subtract(unknownOsm);
+        Area assessable = erodeByLatitudeBands(comparable, clips, support.requiredHaloMetres());
+        for (var segment : local.locatedIncomplete()) {
+            check(token);
+            Area unsafe = bufferSegment(segment, support.requiredHaloMetres());
+            unsafe.intersect(downloaded);
+            unknownOsm.add(unsafe);
+            assessable.subtract(unsafe);
+        }
+        Area margin = new Area(comparable);
+        margin.subtract(assessable);
+        margin.subtract(unknownOsm);
+        var context = new ArrayList<ReviewScanInput.HighwaySegment>();
+        if (!assessable.isEmpty()) {
+            // The comparison halo is inside the verified image region. Include crossing segments
+            // even if neither end was contained in the API map query.
+            Rectangle2D relevant = downloaded.getBounds2D();
+            for (var segment : local.highways()) {
+                check(token);
+                if (Math.max(segment.lon1(), segment.lon2()) < relevant.getMinX()
+                        || Math.min(segment.lon1(), segment.lon2()) > relevant.getMaxX()
+                        || Math.max(segment.lat1(), segment.lat2()) < relevant.getMinY()
+                        || Math.min(segment.lat1(), segment.lat2()) > relevant.getMaxY()) continue;
+                var first = registration.toRaster(new LatLon(segment.lat1(), segment.lon1()));
+                var second = registration.toRaster(new LatLon(segment.lat2(), segment.lon2()));
+                context.add(new ReviewScanInput.HighwaySegment(segment.wayId(), segment.index(),
+                        first.lon(), first.lat(), second.lon(), second.lat()));
+            }
+        }
+        return new ReviewScanInput(source, options, nativeScope.downloaded(),
+                new ReviewScanInput.Footprint(registration.toRaster(assessable)),
+                new ReviewScanInput.Footprint(registration.toRaster(missingImagery)),
+                new ReviewScanInput.Footprint(registration.toRaster(unknownOsm)),
+                new ReviewScanInput.Footprint(registration.toRaster(margin)), new ReviewScanInput.Footprint(new Area()),
+                java.util.Optional.of(support), context, nativeScope.eligibleAddresses(), manifest, revision);
+    }
+
+    static List<Bounds> recordedBounds(DataSet data, CancellationToken token) {
+        Lock lock = data.getReadLock();
+        lock.lock();
+        try {
+            check(token);
+            return data.getDataSourceBounds().stream().map(Bounds::new).toList();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    static List<Bounds> clipBounds(List<Bounds> bounds, ReviewScanInput.Footprint viewport) {
+        Area clicked = viewport.area();
+        if (clicked.isEmpty()) return List.of();
+        if (!clicked.isRectangular()) throw new CoordinateSupportException();
+        Rectangle2D view = clicked.getBounds2D();
+        var result = new LinkedHashSet<Bounds>();
+        for (var b : bounds) {
+            if (b.crosses180thMeridian()) {
+                clipBounds(new Bounds(b.getMinLat(), b.getMinLon(), b.getMaxLat(), 180), view, result);
+                clipBounds(new Bounds(b.getMinLat(), -180, b.getMaxLat(), b.getMaxLon()), view, result);
+            } else {
+                clipBounds(b, view, result);
+            }
+        }
+        return List.copyOf(result);
+    }
+
+    private static void clipBounds(Bounds bounds, Rectangle2D view, Set<Bounds> result) {
+        double minLat = Math.max(bounds.getMinLat(), view.getMinY());
+        double maxLat = Math.min(bounds.getMaxLat(), view.getMaxY());
+        double minLon = Math.max(bounds.getMinLon(), view.getMinX());
+        double maxLon = Math.min(bounds.getMaxLon(), view.getMaxX());
+        if (minLat < maxLat && minLon < maxLon) result.add(new Bounds(minLat, minLon, maxLat, maxLon));
+    }
+
+    private static Area boundsArea(List<Bounds> bounds) {
+        Area result = new Area();
+        for (var b : bounds) result.add(new Area(b.asRect()));
+        return result;
+    }
+
+    private static List<Bounds> rasterBounds(List<Bounds> bounds, ReviewRasterRegistration registration) {
+        var result = new ArrayList<Bounds>(bounds.size());
+        for (var b : bounds) {
+            var min = registration.toRaster(b.getMin());
+            var max = registration.toRaster(b.getMax());
+            if (!validTileCoordinate(min) || !validTileCoordinate(max) || max.lon() <= min.lon() || max.lat() <= min.lat())
+                throw new CoordinateSupportException();
+            result.add(new Bounds(min, max));
+        }
+        return result;
+    }
+
+    private static boolean validTileCoordinate(LatLon point) {
+        return point.isValid() && Math.abs(point.lat()) <= MAX_LAT;
+    }
+
     private static Scope scopeFromBounds(List<Bounds> bounds, ReviewScanInput.ScanSource source, CancellationToken token) {
         check(token);
         Area downloaded = new Area();

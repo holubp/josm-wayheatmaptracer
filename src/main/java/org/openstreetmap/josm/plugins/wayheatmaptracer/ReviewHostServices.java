@@ -16,11 +16,16 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.config.PluginPreferences;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.ManagedHeatmapConfig;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ManagedReviewRasterReader;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.PreparedRasterReader;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewOsmCoverage;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewRasterRegistration;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanInput;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanOptions;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanSnapshot;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanInput.FeatureScope;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanInput.ScanSource;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanSnapshot.OsmProvenance;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewSourceCapabilities;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.CancellationToken;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.CredentialSnapshot;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileGeneration;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.TileFetchCoordinator;
@@ -29,7 +34,13 @@ import org.openstreetmap.josm.spi.preferences.Config;
 /** Binds native review to the shared managed runtime. Tests can inject entirely local services. */
 record ReviewHostServices(TileFetchCoordinator coordinator, ReviewSourceCapabilities.Resolver capabilities,
         PreparedRasterReader reader, Function<ScanSource, Optional<CredentialSnapshot>> credentials,
-        Function<OsmDataLayer, OsmProvenance> provenance, Path statusFile) {
+        Function<OsmDataLayer, OsmProvenance> provenance, Path statusFile, ReviewOsmCoverage coverage) {
+
+    ReviewHostServices(TileFetchCoordinator coordinator, ReviewSourceCapabilities.Resolver capabilities,
+            PreparedRasterReader reader, Function<ScanSource, Optional<CredentialSnapshot>> credentials,
+            Function<OsmDataLayer, OsmProvenance> provenance, Path statusFile) {
+        this(coordinator, capabilities, reader, credentials, provenance, statusFile, new ReviewOsmCoverage());
+    }
 
     ReviewHostServices {
         Objects.requireNonNull(coordinator);
@@ -38,6 +49,7 @@ record ReviewHostServices(TileFetchCoordinator coordinator, ReviewSourceCapabili
         Objects.requireNonNull(credentials);
         Objects.requireNonNull(provenance);
         Objects.requireNonNull(statusFile);
+        Objects.requireNonNull(coverage);
     }
 
     static ReviewHostServices production(TileFetchCoordinator coordinator) {
@@ -81,6 +93,37 @@ record ReviewHostServices(TileFetchCoordinator coordinator, ReviewSourceCapabili
                 .filter(layer -> layer.isVisible() && layer.getOpacity() > 0).toList()
                 .equals(List.of(captured.imageryLayer()))
             && captured.imageryLayer().isReviewDisplayCurrent(captured.display(), view.getProjection());
+    }
+
+    ReviewScanSnapshot.Scope liveScope(LiveView captured, CancellationToken token) {
+        var display = captured.display();
+        return ReviewScanSnapshot.captureLiveScope(captured.editLayer(), display.source(),
+                display.viewport(), display.registration(), token);
+    }
+
+    ReviewScanInput captureLiveScan(LiveView captured, ReviewScanOptions options,
+            PreparedRasterReader scanReader, CancellationToken token, ReviewScanInput.ComparisonSupport support) {
+        var display = captured.display();
+        var tiles = display.tiles().values().stream()
+                .map(tile -> new ReviewScanSnapshot.DisplayTile(tile.identity(), tile.footprint())).toList();
+        return ReviewScanSnapshot.captureLive(captured.editLayer(), display.source(), display.viewport(),
+                display.registration(), tiles, options, liveCoverage(captured, token), scanReader, token, support);
+    }
+
+    ReviewOsmCoverage.Coverage liveCoverage(LiveView captured, CancellationToken token) {
+        return coverage.coverage(captured.editLayer(), token);
+    }
+
+    ReviewOsmCoverage.Plan planVerification(LiveView captured, CancellationToken token) {
+        return coverage.plan(captured.editLayer(), captured.display().viewport(), token);
+    }
+
+    ReviewOsmCoverage.Result verify(ReviewOsmCoverage.Plan plan, CancellationToken token) {
+        return coverage.verify(plan, token);
+    }
+
+    boolean acceptVerification(LiveView captured, ReviewOsmCoverage.Result result, CancellationToken token) {
+        return coverage.accept(captured.editLayer(), result, token);
     }
 
     static final class LiveViewUnavailable extends IllegalStateException {

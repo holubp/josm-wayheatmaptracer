@@ -118,6 +118,113 @@ class ReviewScanSnapshotTest {
         public java.util.Optional<ReviewScanInput.TileIdentity> identify(ReviewScanInput.ScanSource source, org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileAddress address, org.openstreetmap.josm.plugins.wayheatmaptracer.tile.CancellationToken token) { return java.util.Optional.of(new ReviewScanInput.TileIdentity(source,address,version)); }
         public java.util.Optional<java.awt.image.BufferedImage> read(ReviewScanInput.TileIdentity id, org.openstreetmap.josm.plugins.wayheatmaptracer.tile.CancellationToken token) { return version.equals(id.sha256()) ? java.util.Optional.of(new java.awt.image.BufferedImage(1,1,java.awt.image.BufferedImage.TYPE_INT_ARGB)) : java.util.Optional.empty(); }
     }
+    @Test void liveScopeClipsBeforeEnumerationAndKeepsDownloadHoles() {
+        var data = new org.openstreetmap.josm.data.osm.DataSet();
+        addBounds(data, -40, -100, 40, .004);
+        addBounds(data, -40, .006, 40, 100);
+        var layer = new org.openstreetmap.josm.gui.layer.OsmDataLayer(data, "test", null);
+        var source = new ReviewScanInput.ScanSource(new ReviewScanInput.FeatureScope("test", "heatmap", "all"),
+                new org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileGeneration(1), "hot", 15);
+        var view = new ReviewScanInput.Footprint(new Area(new Rectangle2D.Double(0, 0, .01, .01)));
+        var registration = new ReviewRasterRegistration("EPSG:3857", 0, 0);
+        var token = new org.openstreetmap.josm.plugins.wayheatmaptracer.tile.CancellationToken();
+        var scope = ReviewScanSnapshot.captureLiveScope(layer, source, view, registration, token);
+        assertEquals(1, scope.eligibleAddresses().size());
+        assertTrue(scope.downloaded().area().contains(.002, .005));
+        assertFalse(scope.downloaded().area().contains(.005, .005));
+        assertTrue(scope.downloaded().area().contains(.008, .005));
+        assertFalse(scope.downloaded().area().contains(.02, .005));
+        var oversized = new ReviewScanInput.Footprint(new Area(new Rectangle2D.Double(-50, -30, 100, 60)));
+        assertThrows(ReviewScanSnapshot.CapacityException.class,
+                () -> ReviewScanSnapshot.captureLiveScope(layer, source, oversized, registration, token));
+    }
+
+    @Test void liveDetectorUsesVerifiedImageAndFrameAndKeepsLocallyKnownCrossingRoads() {
+        var data = new org.openstreetmap.josm.data.osm.DataSet();
+        addBounds(data, .002, .001, .008, .004);
+        addBounds(data, .002, .006, .008, .009);
+        var layer = new org.openstreetmap.josm.gui.layer.OsmDataLayer(data, "test", null);
+        var source = new ReviewScanInput.ScanSource(new ReviewScanInput.FeatureScope("test", "heatmap", "all"),
+                new org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileGeneration(1), "hot", 15);
+        var address = new org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileAddress("all", "hot", 15, 16384, 16383);
+        var registration = new ReviewRasterRegistration("EPSG:3857", 25, -19);
+        var tileBounds = ReviewScanSnapshot.tileBounds(address);
+        var tileFootprint = new ReviewScanInput.Footprint(registration.toMap(new Area(tileBounds)));
+        var view = new ReviewScanInput.Footprint(new Area(new Rectangle2D.Double(.001, .002, .008, .006)));
+        var requests = new java.util.concurrent.atomic.AtomicInteger();
+        var coverage = new ReviewOsmCoverage(() -> "https://api.openstreetmap.org", (server, request, token) -> {
+            requests.incrementAndGet();
+            var response = new org.openstreetmap.josm.data.osm.DataSet();
+            // The western request succeeds, while the eastern answer covers no requested area.
+            if (request.getMinLon() < .005) response.addDataSource(new org.openstreetmap.josm.data.DataSource(request, null));
+            return response;
+        });
+        var token = new org.openstreetmap.josm.plugins.wayheatmaptracer.tile.CancellationToken();
+        var initial = coverage.verify(coverage.plan(layer, view, token), token);
+        assertTrue(coverage.accept(layer, initial, token));
+        var identity = new ReviewScanInput.TileIdentity(source, address, "a".repeat(64));
+        var tile = new ReviewScanSnapshot.DisplayTile(identity, tileFootprint);
+        var image = new java.awt.image.BufferedImage(512, 512, java.awt.image.BufferedImage.TYPE_INT_RGB);
+        for (int x = 70; x <= 370; x++) {
+            if (x > 132 && x < 296) continue;
+            image.setRGB(x, 300, 0xFFFFFF);
+            image.setRGB(x, 299, 0x404040);
+            image.setRGB(x, 301, 0x404040);
+        }
+        var reader = new BlankReader() {
+            @Override
+            public java.util.Optional<java.awt.image.BufferedImage> read(ReviewScanInput.TileIdentity id,
+                    org.openstreetmap.josm.plugins.wayheatmaptracer.tile.CancellationToken cancellation) {
+                return id.equals(identity) ? java.util.Optional.of(image) : java.util.Optional.empty();
+            }
+        };
+        var options = new ReviewScanOptions(20, 6);
+        var support = HighwayGapDetector.comparisonSupport(options);
+        var input = ReviewScanSnapshot.captureLive(layer, source, view, registration, java.util.List.of(tile),
+                options, coverage.coverage(layer, token), reader, token, support);
+        assertTrue(registration.toMap(input.unknownOsm().area()).contains(.007, .005));
+        var found = registration.toMap(new HighwayGapDetector().detect(input, reader, token));
+        assertEquals(1, found.areas().size());
+        var first = found.areas().get(0);
+        assertTrue(first.footprint().area().getBounds2D().getMaxX() < .004);
+        assertTrue(first.reasons().contains(ReviewArea.Reason.MISSING_WAY));
+        var point = first.portions().get(0).points().get(0);
+        double paintedLatitude = registration.toMap(new org.openstreetmap.josm.data.coor.LatLon(
+                tileBounds.getMaxY() - 300.5 * tileBounds.getHeight() / 512, .002)).lat();
+        assertEquals(paintedLatitude, point.lat(), .00004);
+        assertEquals(2, requests.get());
+
+        // Both existing nodes lie outside the verification query and the viewport. The ordinary
+        // map response can omit this crossing highway even though the editor already has it.
+        var start = new org.openstreetmap.josm.data.osm.Node(new org.openstreetmap.josm.data.coor.LatLon(paintedLatitude, 0));
+        var end = new org.openstreetmap.josm.data.osm.Node(new org.openstreetmap.josm.data.coor.LatLon(paintedLatitude, .010));
+        var crossing = new org.openstreetmap.josm.data.osm.Way(500, 1);
+        crossing.setNodes(java.util.List.of(start, end));
+        crossing.put("highway", "path");
+        crossing.setDisabledState(true);
+        data.addPrimitiveRecursive(crossing);
+
+        // A separate local incomplete highway near the edge invalidates just its known neighbourhood.
+        var partial = new org.openstreetmap.josm.data.osm.Node(900);
+        partial.setCoor(new org.openstreetmap.josm.data.coor.LatLon(.006, .0014));
+        var complete = new org.openstreetmap.josm.data.osm.Node(new org.openstreetmap.josm.data.coor.LatLon(.006, .0018));
+        var partialWay = new org.openstreetmap.josm.data.osm.Way();
+        partialWay.put("highway", "path");
+        partialWay.setNodes(java.util.List.of(partial, complete));
+        data.addPrimitiveRecursive(partialWay);
+
+        assertTrue(coverage.coverage(layer, token).verified().area().isEmpty());
+        assertTrue(coverage.accept(layer, coverage.verify(coverage.plan(layer, view, token), token), token));
+        var rescanned = ReviewScanSnapshot.captureLive(layer, source, view, registration, java.util.List.of(tile),
+                options, coverage.coverage(layer, token), reader, token, support);
+        assertEquals(java.util.List.of(crossing.getUniqueId()),
+                rescanned.highways().stream().map(ReviewScanInput.HighwaySegment::wayId).toList());
+        assertTrue(registration.toMap(rescanned.unknownOsm().area()).contains(.0016, .006));
+        assertTrue(registration.toMap(rescanned.assessable().area()).contains(.0025, .006));
+        assertTrue(new HighwayGapDetector().detect(rescanned, reader, token).areas().isEmpty());
+        assertEquals(4, requests.get());
+    }
+
     @Test void refusesHugeFootprintWithoutUnboundedEnumeration() {
         var data = new org.openstreetmap.josm.data.osm.DataSet(); addBounds(data, -40, -100, 40, 100);
         assertThrows(ReviewScanSnapshot.CapacityException.class, () -> capture(data, new BlankReader(), ReviewScanSnapshot.OsmProvenance.COMPLETE_DOWNLOAD));

@@ -1,5 +1,8 @@
 package org.openstreetmap.josm.plugins.wayheatmaptracer.service.review;
 
+import java.awt.geom.Area;
+import java.awt.geom.Path2D;
+import java.awt.geom.PathIterator;
 import org.openstreetmap.josm.data.coor.EastNorth;
 import org.openstreetmap.josm.data.coor.ILatLon;
 import org.openstreetmap.josm.data.coor.LatLon;
@@ -25,6 +28,59 @@ public record ReviewRasterRegistration(String projectionCode, double east, doubl
     /** Maps a geographic location on the map back to the original PNG's native coordinates. */
     public LatLon toRaster(ILatLon map) {
         return translate(map, -east, -north);
+    }
+
+    /** Maps the vertices of a geographic polygon back to map coordinates. */
+    public Area toMap(Area original) {
+        return translate(original, east, north);
+    }
+
+    /** Maps rectilinear geographic support, including every hole, to native coordinates. */
+    public Area toRaster(Area map) {
+        return translate(map, -east, -north);
+    }
+
+    /** Returns heatmap-native findings and every covered or excluded region to geographic map coordinates. */
+    public ReviewScanResult toMap(ReviewScanResult result) {
+        var areas = result.areas().stream().map(area -> new ReviewArea(toMap(area.footprint()),
+                area.portions().stream().map(this::toMap).toList())).toList();
+        var coverage = new java.util.EnumMap<ReviewScanResult.Coverage, ReviewScanInput.Footprint>(
+                ReviewScanResult.Coverage.class);
+        result.coverage().forEach((kind, footprint) -> coverage.put(kind, toMap(footprint)));
+        return new ReviewScanResult(areas, coverage);
+    }
+
+    private ReviewScanInput.Footprint toMap(ReviewScanInput.Footprint footprint) {
+        return new ReviewScanInput.Footprint(toMap(footprint.area()));
+    }
+
+    private ReviewArea.SupportedPortion toMap(ReviewArea.SupportedPortion portion) {
+        var points = portion.points().stream().map(point -> {
+            var mapped = toMap(new LatLon(point.lat(), point.lon()));
+            return new ReviewArea.GeographicPoint(mapped.lon(), mapped.lat());
+        }).toList();
+        return new ReviewArea.SupportedPortion(portion.reason(), portion.supportedLengthMetres(),
+                points, toMap(portion.footprint()));
+    }
+
+    private Area translate(Area geometry, double dx, double dy) {
+        if (dx == 0 && dy == 0) return new Area(geometry);
+        var iterator = geometry.getPathIterator(null, 1e-8);
+        var path = new Path2D.Double(iterator.getWindingRule());
+        double[] coordinates = new double[6];
+        while (!iterator.isDone()) {
+            int type = iterator.currentSegment(coordinates);
+            if (type == PathIterator.SEG_CLOSE) {
+                path.closePath();
+            } else {
+                var point = translate(new LatLon(coordinates[1], coordinates[0]), dx, dy);
+                if (!point.isValid()) throw new ReviewScanSnapshot.CoordinateSupportException();
+                if (type == PathIterator.SEG_MOVETO) path.moveTo(point.lon(), point.lat());
+                else path.lineTo(point.lon(), point.lat());
+            }
+            iterator.next();
+        }
+        return new Area(path);
     }
 
     private LatLon translate(ILatLon point, double dx, double dy) {
