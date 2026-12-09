@@ -106,7 +106,7 @@ public final class MissingHighwayGuiSmokeMain {
 
     private enum Check {
         PINNED_HOST_RECEIPT, HEADED_DISPLAY, FIRST_JOSM_EXACT_JAR, DENIED_CAPABILITY,
-        PREPARATION_IDLE_UNTIL_MANUAL_SCAN, WAITING_FOR_IMAGERY, TWO_REVIEW_CLASSIFICATIONS,
+        PREPARATION_IDLE_UNTIL_MANUAL_SCAN, LOCAL_SCAN_DURING_PREPARATION, TWO_REVIEW_CLASSIFICATIONS,
         OUTSIDE_VIEWPORT_CLICK_AND_HIGHLIGHT, ALREADY_SELECTED_ROW_RECENTRES, MAP_SHORTCUTS_AND_CONFLICT,
         OSM_UNCHANGED_BEFORE_RESTART, RESTARTED_JOSM_EXACT_JAR, GEOGRAPHIC_STATUS_RESTORED,
         DOWNLOADED_AREA_RESET, GLOBAL_RESET, NO_DOWNLOAD_FOOTPRINT,
@@ -296,13 +296,18 @@ public final class MissingHighwayGuiSmokeMain {
                 "Prepare started analysis without a manual request");
         passed(run, Check.PREPARATION_IDLE_UNTIL_MANUAL_SCAN);
         click(panel, "Scan for missing paths");
-        await("waiting for imagery", () -> hasLabel(panel, "WAITING_FOR_IMAGERY"));
-        passed(run, Check.WAITING_FOR_IMAGERY);
+        await("empty local scan while preparation is blocked", () -> hasLabel(panel, "Scan: No local imagery"));
+        require(rowTexts(panel).isEmpty(), "Empty local scan produced findings");
+        passed(run, Check.LOCAL_SCAN_DURING_PREPARATION);
 
         var map = edt(MissingHighwayGuiSmokeMain::map);
         edt(() -> { map.zoomTo(missing.viewport()); return null; });
         await("initial viewport excludes deviation", () -> visible(map, missing.ridge()) && !visible(map, deviation.ridge()));
         releaseTransport.countDown();
+        await("preparation completed", () -> hasLabel(panel, "Preparation: READY"));
+        require(edt(() -> hasLabel(panel, "Scan: No local imagery") && rowTexts(panel).isEmpty()),
+                "Tile arrival unexpectedly restarted the scan");
+        click(panel, "Scan for missing paths");
         await("complete scan with two classifications", () -> hasLabel(panel, "Scan: COMPLETE")
                 && matches(rowTexts(panel), "To review", "Missing way", SUSPICIOUS_DEVIATIONS));
         require(calls.get() == 2, "Expected one acquisition per downloaded tile");

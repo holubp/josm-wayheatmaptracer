@@ -62,11 +62,10 @@ public final class HighwayReviewController implements AutoCloseable {
         }
     }
 
-    public enum ScanMode { FULL, COVERED_ONLY }
-    public enum ScanState { IDLE, WAITING_FOR_IMAGERY, SCANNING, COMPLETE, PARTIAL, PREPARATION_INCOMPLETE, CANCELLED, FAILED }
+    public enum ScanState { IDLE, SCANNING, COMPLETE, PARTIAL, NO_LOCAL_IMAGERY, CANCELLED, FAILED }
     public enum Failure {
         NONE, CONTEXT_CHANGED, CHANGED_IMAGERY, UNSUPPORTED_COORDINATES, CAPACITY, SNAPSHOT_FAILED,
-        DETECTION_FAILED, WORKER_UNAVAILABLE, PREPARATION_FAILED, STATUS_STORE, STALE_RESET
+        DETECTION_FAILED, WORKER_UNAVAILABLE, STATUS_STORE, STALE_RESET
     }
     public enum ResetScope { DOWNLOADED_AREA, ALL }
 
@@ -87,7 +86,7 @@ public final class HighwayReviewController implements AutoCloseable {
         }
     }
 
-    public record Actions(boolean canPrepare, boolean canScan, boolean canScanCoveredOnly, boolean canCancelScan,
+    public record Actions(boolean canPrepare, boolean canScan, boolean canCancelScan,
                           boolean canMarkSelected, boolean canClearDownloaded, boolean canClearAll) { }
 
     /** Current view. An empty scan footprint indicates that no result has been published. */
@@ -169,7 +168,7 @@ public final class HighwayReviewController implements AutoCloseable {
     private long layerFootprintVersion;
     private long minimumPreparationRun;
     private PreparationSnapshot preparationView;
-    private PreparationSnapshot localPreparation;
+    private boolean preparationError;
     private Attempt current;
     private Published published;
     private PendingPublication pendingPublication;
@@ -258,7 +257,7 @@ public final class HighwayReviewController implements AutoCloseable {
         if (!samePreparedArea) {
             scopeFailure = Failure.NONE;
             preparationView = null;
-            localPreparation = null;
+            preparationError = false;
             minimumPreparationRun = preparation.snapshot().runId() + 1;
             preparation.cancel();
         }
@@ -279,14 +278,12 @@ public final class HighwayReviewController implements AutoCloseable {
     public void prepare(ViewportPriority viewport) {
         if (closed || !view.actions().canPrepare()) return;
         Objects.requireNonNull(viewport);
-        if (current != null && current.preparationRun() != 0 && scanState == ScanState.WAITING_FOR_IMAGERY)
-            stopScan(ScanState.CANCELLED, Failure.CONTEXT_CHANGED);
-        localPreparation = null;
         try {
             preparation.start(preparationInput(context, viewport));
+            preparationError = false;
             refreshPreparation();
         } catch (IllegalArgumentException | IllegalStateException exception) {
-            failure = Failure.PREPARATION_FAILED;
+            preparationError = true;
         }
         emit();
     }
@@ -295,38 +292,18 @@ public final class HighwayReviewController implements AutoCloseable {
         if (!closed && preparationView != null && preparationView.state().active()) preparation.viewportChanged(viewport);
     }
 
-    /** Cancels acquisition and lets a waiting scan observe its terminal preparation state. */
+    /** Cancels acquisition independently of any scan in progress. */
     public void cancelPreparation() {
         if (closed || preparationView == null || !preparationView.state().active()) return;
-        if (current != null && scanState == ScanState.WAITING_FOR_IMAGERY
-                && current.preparationRun() == preparationView.runId())
-            stopScan(ScanState.CANCELLED, Failure.NONE);
         preparation.cancel();
         onPreparationChanged();
     }
 
-    public void requestScan(ScanMode mode) {
-        Objects.requireNonNull(mode);
+    public void requestScan() {
         if (closed || !scanPermitted()) return;
-        refreshPreparation();
-        PreparationSnapshot ready = effectivePreparation();
-        if (mode == ScanMode.COVERED_ONLY && !allowsPartial(ready)) return;
-        if (mode == ScanMode.FULL && stoppedPreparation(ready)) {
-            stopScan(ScanState.PREPARATION_INCOMPLETE, Failure.NONE);
-            emit();
-            return;
-        }
         stopScan(ScanState.IDLE, Failure.NONE);
-        long run = ready == null ? 0 : ready.runId();
-        current = new Attempt(context, mode, run, new CancellationToken(),
-                reader.openScan(context.source().orElseThrow()));
-        if (mode == ScanMode.FULL && ready != null && ready.state().active()) {
-            scanState = ScanState.WAITING_FOR_IMAGERY;
-            emit();
-            return;
-        }
-        boolean usesPreparedManifest = ready != null && (ready.runId() != 0 || mode == ScanMode.COVERED_ONLY);
-        startScan(current, usesPreparedManifest ? ready.readable() : null);
+        current = new Attempt(context, new CancellationToken(), reader.openScan(context.source().orElseThrow()));
+        startScan(current);
     }
 
     public void cancelScan() {
@@ -338,16 +315,6 @@ public final class HighwayReviewController implements AutoCloseable {
     private void onPreparationChanged() {
         if (closed) return;
         refreshPreparation();
-        if (current != null && scanState == ScanState.WAITING_FOR_IMAGERY && preparationView != null) {
-            if (current.preparationRun() != preparationView.runId()) {
-                stopScan(ScanState.CANCELLED, Failure.CONTEXT_CHANGED);
-            } else if (preparationView.state() == State.READY) {
-                startScan(current, preparationView.readable());
-                return;
-            } else if (terminalIncomplete(preparationView)) {
-                stopScan(ScanState.PREPARATION_INCOMPLETE, Failure.NONE);
-            }
-        }
         emit();
     }
 
@@ -370,24 +337,7 @@ public final class HighwayReviewController implements AutoCloseable {
                 ReviewTilePreparation.Limits.defaults());
     }
 
-    private PreparationSnapshot effectivePreparation() {
-        return localPreparation == null ? preparationView : localPreparation;
-    }
-
-    private static boolean terminalIncomplete(PreparationSnapshot snapshot) {
-        return snapshot != null && (snapshot.state() == State.INCOMPLETE || snapshot.state() == State.CANCELLED);
-    }
-
-    private static boolean stoppedPreparation(PreparationSnapshot snapshot) {
-        // A local observation can always be rechecked by another explicit scan without starting acquisition.
-        return terminalIncomplete(snapshot) && snapshot.runId() != 0;
-    }
-
-    private static boolean allowsPartial(PreparationSnapshot snapshot) {
-        return terminalIncomplete(snapshot) && !snapshot.readable().isEmpty() && !snapshot.uncoveredAddresses().isEmpty();
-    }
-
-    private void startScan(Attempt attempt, Map<ManagedTileAddress, TileIdentity> expected) {
+    private void startScan(Attempt attempt) {
         scanState = ScanState.SCANNING;
         emit();
         try {
@@ -395,7 +345,7 @@ public final class HighwayReviewController implements AutoCloseable {
                 boolean queued = false;
                 try {
                     if (attempt.token().isCancelled()) return;
-                    Outcome outcome = runScan(attempt, expected);
+                    Outcome outcome = runScan(attempt);
                     queued = post(() -> finishScan(attempt, outcome));
                 } finally {
                     if (!queued) attempt.lease().close();
@@ -406,11 +356,10 @@ public final class HighwayReviewController implements AutoCloseable {
         }
     }
 
-    private Outcome runScan(Attempt attempt, Map<ManagedTileAddress, TileIdentity> expected) {
+    private Outcome runScan(Attempt attempt) {
         Context frozen = attempt.context();
         ScanSource source = frozen.source().orElseThrow();
         PreparedRasterReader inputReader = attempt.lease();
-        if (expected != null) inputReader = restrictAddresses(inputReader, expected.keySet());
         ReviewScanInput input;
         try {
             input = snapshotter.capture(frozen, inputReader, attempt.token());
@@ -430,15 +379,14 @@ public final class HighwayReviewController implements AutoCloseable {
         } catch (RuntimeException exception) {
             return Outcome.failed(Failure.SNAPSHOT_FAILED);
         }
-        if (expected != null && !expected.equals(input.tileManifest())) return Outcome.failed(Failure.CHANGED_IMAGERY);
-        if (attempt.mode() == ScanMode.FULL && !input.tileManifest().keySet().equals(input.eligibleAddresses())) {
-            return new Outcome(ScanState.PREPARATION_INCOMPLETE, Failure.NONE, input, null);
+        if (input.tileManifest().isEmpty()) {
+            return new Outcome(ScanState.NO_LOCAL_IMAGERY, Failure.NONE, input, null);
         }
         try {
             var result = detector.detect(input, inputReader, attempt.token());
             if (result.coverage().containsKey(Coverage.CHANGED_IMAGERY)) return Outcome.failed(Failure.CHANGED_IMAGERY);
             if (result.coverage().containsKey(Coverage.CAPACITY)) return Outcome.failed(Failure.CAPACITY);
-            return new Outcome(attempt.mode() == ScanMode.COVERED_ONLY ? ScanState.PARTIAL : ScanState.COMPLETE,
+            return new Outcome(input.tileManifest().keySet().equals(input.eligibleAddresses()) ? ScanState.COMPLETE : ScanState.PARTIAL,
                     Failure.NONE, input, result);
         } catch (CancellationException exception) {
             return Outcome.cancelled();
@@ -447,25 +395,26 @@ public final class HighwayReviewController implements AutoCloseable {
         }
     }
 
-    private static PreparedRasterReader restrictAddresses(PreparedRasterReader reader, Set<ManagedTileAddress> addresses) {
-        return new PreparedRasterReader() {
-            @Override public Optional<TileIdentity> identify(ScanSource source, ManagedTileAddress address,
-                    CancellationToken token) {
-                return addresses.contains(address) ? reader.identify(source, address, token) : Optional.empty();
-            }
-            @Override public Optional<java.awt.image.BufferedImage> read(TileIdentity identity, CancellationToken token) {
-                return addresses.contains(identity.address()) ? reader.read(identity, token) : Optional.empty();
-            }
-        };
-    }
-
     private void finishScan(Attempt attempt, Outcome outcome) {
         if (closed || current != attempt || attempt.token().isCancelled()) {
             attempt.lease().close();
             return;
         }
-        if (outcome.state() == ScanState.PREPARATION_INCOMPLETE && !attempt.lease().publishIfCurrent(() -> { }))
-            outcome = Outcome.failed(Failure.CHANGED_IMAGERY);
+        if (outcome.state() == ScanState.NO_LOCAL_IMAGERY) {
+            boolean installed = attempt.lease().publishIfCurrent(() -> {
+                current = null;
+                scanState = ScanState.NO_LOCAL_IMAGERY;
+                failure = Failure.NONE;
+                if (published != null) stale = true;
+            });
+            attempt.lease().close();
+            if (!installed) {
+                stopScan(ScanState.FAILED, Failure.CHANGED_IMAGERY);
+                forgetChangedImagery();
+            }
+            emit();
+            return;
+        }
         if (outcome.result() == null) {
             attempt.lease().close();
             current = null;
@@ -473,16 +422,6 @@ public final class HighwayReviewController implements AutoCloseable {
             failure = outcome.failure();
         }
         if (failure == Failure.CHANGED_IMAGERY) forgetChangedImagery();
-        if (outcome.input() != null && (preparationView == null || outcome.state() == ScanState.PREPARATION_INCOMPLETE)) {
-            var input = outcome.input();
-            var missing = new java.util.HashSet<>(input.eligibleAddresses());
-            missing.removeAll(input.tileManifest().keySet());
-            var reason = missing.isEmpty() ? ReviewTilePreparation.Reason.NONE
-                    : ReviewTilePreparation.Reason.IMAGERY_UNAVAILABLE;
-            localPreparation = new PreparationSnapshot(0, Optional.of(preparationInput(attempt.context(), new ViewportPriority(0, 0))),
-                    missing.isEmpty() ? State.READY : State.INCOMPLETE, reason,
-                    input.tileManifest(), missing, Optional.empty());
-        }
         if (outcome.result() != null)
             pendingPublication = new PendingPublication(new Published(attempt, outcome.result()), outcome.state());
         emit();
@@ -490,9 +429,6 @@ public final class HighwayReviewController implements AutoCloseable {
 
     private void forgetChangedImagery() {
         if (published != null) stale = true;
-        if (preparationView != null) minimumPreparationRun = preparationView.runId() + 1;
-        preparationView = null;
-        localPreparation = null;
     }
 
     private void stopScan(ScanState next, Failure reason) {
@@ -648,7 +584,7 @@ public final class HighwayReviewController implements AutoCloseable {
     }
 
     private View composeView() {
-        PreparationSnapshot prepared = effectivePreparation();
+        PreparationSnapshot prepared = preparationView;
         Optional<ScanSource> source = activeSource();
         List<Row> saved = renderedRows == null || !renderedRows.activeSource().equals(source) ? List.of() : rows.saved();
         Optional<Row> selected = row(selection).filter(row -> rows.open().contains(row) || saved.contains(row));
@@ -661,7 +597,7 @@ public final class HighwayReviewController implements AutoCloseable {
         boolean masksReady = preparedMasks != null && preparedMasks.snapshot() == prepared;
         boolean canAnalyze = scanPermitted();
         Actions actions = new Actions(canAnalyze && capabilities.backgroundAcquisition().allowed(),
-                canAnalyze && !stoppedPreparation(prepared), canAnalyze && masksReady && allowsPartial(prepared),
+                canAnalyze,
                 current != null, mark, hasSavedMarks && hasFootprint(), hasSavedMarks);
         List<Row> visible = new ArrayList<>();
         rows.open().stream().filter(this::matchesFilter).forEach(visible::add);
@@ -680,13 +616,18 @@ public final class HighwayReviewController implements AutoCloseable {
         } else if (prepared != null) {
             // A newly reported readiness state has no geographic display evidence until its own masks arrive.
             visiblePreparation = failedMasks == prepared ? State.INCOMPLETE : State.CHECKING_LOCAL;
+            if (failedMasks == prepared) visiblePreparationReason = ReviewTilePreparation.Reason.TRANSIENT_FAILURE;
             uncovered = EMPTY;
+        }
+        if (preparationError && (prepared == null || !prepared.state().active())) {
+            visiblePreparation = State.INCOMPLETE;
+            visiblePreparationReason = ReviewTilePreparation.Reason.TRANSIENT_FAILURE;
         }
         Failure visibleFailure = scopeFailure == Failure.NONE ? failure : scopeFailure;
         return new View(Optional.ofNullable(capabilities), scanState, visibleFailure, visiblePreparation,
                 visiblePreparationReason, downloaded, covered, uncovered,
                 published == null ? EMPTY : published.context().downloaded(),
-                coverage.getOrDefault(Coverage.UNKNOWN_IMAGERY, EMPTY), coverage, stale, visible, saved, selected, actions);
+                scanState == ScanState.NO_LOCAL_IMAGERY ? downloaded : coverage.getOrDefault(Coverage.UNKNOWN_IMAGERY, EMPTY), coverage, stale, visible, saved, selected, actions);
     }
 
     private Optional<ScanSource> activeSource() {
@@ -827,7 +768,7 @@ public final class HighwayReviewController implements AutoCloseable {
     }
 
     private void refreshMasks() {
-        var input = effectivePreparation();
+        var input = preparationView;
         if (input == null || computingMasks != null || input == failedMasks
                 || preparedMasks != null && preparedMasks.snapshot() == input) return;
         computingMasks = input;
@@ -846,18 +787,16 @@ public final class HighwayReviewController implements AutoCloseable {
         } catch (RejectedExecutionException exception) {
             computingMasks = null;
             failedMasks = input;
-            failure = Failure.WORKER_UNAVAILABLE;
         }
     }
 
     private void finishMasks(PreparationSnapshot input, PreparedMasks result) {
         if (closed) return;
         computingMasks = null;
-        if (input == effectivePreparation()) {
+        if (input == preparationView) {
             preparedMasks = result;
             if (result == null) {
                 failedMasks = input;
-                failure = Failure.PREPARATION_FAILED;
             }
         }
         emit();
@@ -1015,7 +954,7 @@ public final class HighwayReviewController implements AutoCloseable {
         }
     }
 
-    private record Attempt(Context context, ScanMode mode, long preparationRun, CancellationToken token,
+    private record Attempt(Context context, CancellationToken token,
                            PreparedRasterReader.ScanLease lease) { }
     private record Published(Attempt attempt, ReviewScanResult result) {
         Context context() { return attempt.context(); }
