@@ -114,6 +114,10 @@ record ReviewHostServices(TileFetchCoordinator coordinator, ReviewSourceCapabili
         return coverage.coverage(captured.editLayer(), token);
     }
 
+    ReviewOsmCoverage.ApiIdentity verificationApiIdentity() {
+        return coverage.apiIdentity();
+    }
+
     ReviewOsmCoverage.Plan planVerification(LiveView captured, CancellationToken token) {
         return coverage.plan(captured.editLayer(), captured.display().viewport(), token);
     }

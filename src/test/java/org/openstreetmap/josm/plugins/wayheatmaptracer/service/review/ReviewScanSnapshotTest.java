@@ -141,8 +141,10 @@ class ReviewScanSnapshotTest {
 
     @Test void liveDetectorUsesVerifiedImageAndFrameAndKeepsLocallyKnownCrossingRoads() {
         var data = new org.openstreetmap.josm.data.osm.DataSet();
-        addBounds(data, .002, .001, .008, .004);
-        addBounds(data, .002, .006, .008, .009);
+        data.addDataSource(new org.openstreetmap.josm.data.DataSource(
+                new org.openstreetmap.josm.data.Bounds(.002, .001, .008, .004), "https://api.openstreetmap.org"));
+        data.addDataSource(new org.openstreetmap.josm.data.DataSource(
+                new org.openstreetmap.josm.data.Bounds(.002, .006, .008, .009), "https://api.openstreetmap.org"));
         var layer = new org.openstreetmap.josm.gui.layer.OsmDataLayer(data, "test", null);
         var source = new ReviewScanInput.ScanSource(new ReviewScanInput.FeatureScope("test", "heatmap", "all"),
                 new org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileGeneration(1), "hot", 15);

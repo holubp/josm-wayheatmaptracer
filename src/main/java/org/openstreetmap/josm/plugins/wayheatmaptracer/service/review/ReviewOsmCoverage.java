@@ -1,6 +1,7 @@
 package org.openstreetmap.josm.plugins.wayheatmaptracer.service.review;
 
 import java.awt.geom.Area;
+import java.awt.geom.Rectangle2D;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -13,12 +14,11 @@ import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 import java.util.TreeMap;
-import java.util.TreeSet;
 import java.util.UUID;
 import java.util.WeakHashMap;
 import java.util.concurrent.CancellationException;
@@ -44,7 +44,6 @@ import org.openstreetmap.josm.tools.HttpClient;
 
 /** Session receipts for detached, explicitly requested ordinary OSM map comparisons. */
 public final class ReviewOsmCoverage {
-    private static final String DEFAULT_API = "https://api.openstreetmap.org";
     private static final int MAX_REQUESTS = 16;
     // Ordinary OSM map API limit. A server with a lower limit still rejects the map request.
     private static final double MAX_AREA_SQUARE_DEGREES = 0.25;
@@ -53,7 +52,7 @@ public final class ReviewOsmCoverage {
 
     public enum Reason {
         VERIFICATION_REQUIRED, NO_RECORDED_COVERAGE, ZOOM_IN, WRONG_SERVER, TRANSFER_FAILED,
-        INCOMPLETE_RESPONSE, UNEXPLAINED_HIGHWAY, UNRESOLVED_CONFLICT
+        INCOMPLETE_RESPONSE, UNEXPLAINED_HIGHWAY, UNRESOLVED_CONFLICT, NO_MATCHING_OSM_EVIDENCE
     }
 
     /** The part affected by a verification issue, in map coordinates. */
@@ -80,13 +79,30 @@ public final class ReviewOsmCoverage {
         }
     }
 
+    /** Opaque identity for owner-thread checks during live scan publication. */
+    public static final class ApiIdentity {
+        private final String server;
+
+        private ApiIdentity(String server) { this.server = server; }
+
+        @Override public boolean equals(Object other) {
+            return other instanceof ApiIdentity identity && Objects.equals(server, identity.server);
+        }
+
+        @Override public int hashCode() { return Objects.hashCode(server); }
+
+        @Override public String toString() { return "ApiIdentity[redacted]"; }
+    }
+
+    private record Request(Bounds bounds, boolean witnessRequired) { }
+
     public static final class Plan {
         private final Snapshot local;
         private final String server;
-        private final List<Bounds> requests;
+        private final List<Request> requests;
         private final List<Issue> issues;
 
-        private Plan(Snapshot local, String server, List<Bounds> requests, List<Issue> issues) {
+        private Plan(Snapshot local, String server, List<Request> requests, List<Issue> issues) {
             this.local = local;
             this.server = server;
             this.requests = List.copyOf(requests);
@@ -130,14 +146,20 @@ public final class ReviewOsmCoverage {
     public Plan plan(OsmDataLayer layer, Footprint viewport, CancellationToken token) {
         Snapshot local = snapshot(layer.getDataSet(), token);
         String server = currentServer();
-        var requests = new ArrayList<Bounds>();
+        var requests = new LinkedHashMap<Bounds, Boolean>();
         var issues = new ArrayList<Issue>();
         for (var source : local.sources()) {
             check(token);
             for (var bounds : ReviewScanSnapshot.clipBounds(List.of(source.bounds()), viewport)) {
-                if (!sourceMatches(source.origin(), server)) issues.add(issue(Reason.WRONG_SERVER, bounds));
-                else if (bounds.getArea() > MAX_AREA_SQUARE_DEGREES) issues.add(issue(Reason.ZOOM_IN, bounds));
-                else if (!requests.contains(bounds)) requests.add(bounds);
+                String recorded = normalizeServer(source.origin());
+                boolean generic = recorded == null && !looksLikeUrl(source.origin());
+                if (server == null || !generic && !server.equals(recorded)) {
+                    issues.add(issue(Reason.WRONG_SERVER, bounds));
+                } else if (bounds.getArea() > MAX_AREA_SQUARE_DEGREES) {
+                    issues.add(issue(Reason.ZOOM_IN, bounds));
+                } else {
+                    requests.merge(bounds, generic, (existing, incoming) -> existing && incoming);
+                }
             }
         }
         if (requests.size() > MAX_REQUESTS) {
@@ -145,15 +167,17 @@ public final class ReviewOsmCoverage {
             issues.add(new Issue(Reason.ZOOM_IN, viewport));
         }
         if (requests.isEmpty() && issues.isEmpty()) issues.add(new Issue(Reason.NO_RECORDED_COVERAGE, viewport));
-        return new Plan(local, server, requests, issues);
+        var bounded = requests.entrySet().stream().map(entry -> new Request(entry.getKey(), entry.getValue())).toList();
+        return new Plan(local, server, bounded, issues);
     }
 
     /** The only network entry point. The successful responses are read and compared off the editor. */
     public Result verify(Plan plan, CancellationToken token) {
         var issues = new ArrayList<>(plan.issues);
         Area verified = new Area();
-        for (var bounds : plan.requests) {
+        for (var request : plan.requests) {
             check(token);
+            var bounds = request.bounds();
             Reason problem;
             if (!Objects.equals(plan.server, currentServer())) {
                 problem = Reason.WRONG_SERVER;
@@ -162,7 +186,7 @@ public final class ReviewOsmCoverage {
                     DataSet response = downloader.read(plan.server, new Bounds(bounds), token);
                     check(token);
                     problem = Objects.equals(plan.server, currentServer())
-                            ? reconcile(plan.local, bounds, response, token) : Reason.WRONG_SERVER;
+                            ? reconcile(plan.local, request, response, token) : Reason.WRONG_SERVER;
                 } catch (ApiChangedException changed) {
                     problem = Reason.WRONG_SERVER;
                 } catch (OsmTransferException failure) {
@@ -233,11 +257,14 @@ public final class ReviewOsmCoverage {
         return new Issue(reason, new Footprint(new Area(bounds.asRect())));
     }
 
-    private static Reason reconcile(Snapshot local, Bounds request, DataSet response, CancellationToken token) {
+    private static Reason reconcile(Snapshot local, Request query, DataSet response, CancellationToken token) {
+        Bounds request = query.bounds();
         if (response == null || response.getRemark() != null && !response.getRemark().isBlank()
                 || response.getDataSourceBounds().stream().noneMatch(bounds -> sameBounds(request, bounds)))
             return Reason.INCOMPLETE_RESPONSE;
+        if (local.hasConflictIn(request, token)) return Reason.UNRESOLVED_CONFLICT;
         var remote = snapshot(response, token);
+        boolean witnessed = false;
         for (var serverWay : remote.ways().values()) {
             check(token);
             if (serverWay.relationStub()) continue;
@@ -247,6 +274,8 @@ public final class ReviewOsmCoverage {
             var localWay = local.ways().get(serverWay.id());
             if (local.hasConflict(serverWay) || localWay != null && local.hasConflict(localWay)) return Reason.UNRESOLVED_CONFLICT;
             if (localWay == null || !localWay.accountsFor(serverWay)) return Reason.UNEXPLAINED_HIGHWAY;
+            if (query.witnessRequired() && serverWay.hasNodeIn(request) && localWay.exactUnmodifiedMatch(serverWay))
+                witnessed = true;
         }
         for (var localWay : local.ways().values()) {
             check(token);
@@ -258,7 +287,7 @@ public final class ReviewOsmCoverage {
             var serverWay = remote.ways().get(localWay.id());
             if (serverWay == null || !serverWay.highway()) return Reason.UNEXPLAINED_HIGHWAY;
         }
-        return null;
+        return query.witnessRequired() && !witnessed ? Reason.NO_MATCHING_OSM_EVIDENCE : null;
     }
 
     private static boolean sameBounds(Bounds a, Bounds b) {
@@ -270,9 +299,17 @@ public final class ReviewOsmCoverage {
 
     private record RecordedSource(Bounds bounds, String origin) { }
 
-    private record NodeState(long id, int version, LatLon coordinate, boolean modified, boolean incomplete, boolean deleted) {
-        boolean valid() { return coordinate != null && coordinate.isValid() && !incomplete && !deleted; }
+    private record NodeState(long id, int version, LatLon coordinate, Map<String, String> tags,
+            boolean modified, boolean incomplete, boolean deleted) {
+        boolean located() { return coordinate != null && coordinate.isValid(); }
+        boolean valid() { return located() && !incomplete && !deleted; }
+
+        boolean canAffect(Bounds bounds) {
+            return !deleted && (!located() || bounds.contains(coordinate));
+        }
     }
+
+    private record ConflictVersions<T>(T mine, T theirs) { }
 
     private record WayState(long id, int version, boolean highway, Map<String, String> tags,
             boolean modified, boolean incomplete, boolean deleted, boolean relationStub, List<NodeState> nodes) {
@@ -280,6 +317,53 @@ public final class ReviewOsmCoverage {
 
         boolean hasNodeIn(Bounds bounds) {
             return nodes.stream().anyMatch(node -> node.coordinate() != null && bounds.contains(node.coordinate()));
+        }
+
+        boolean exactUnmodifiedMatch(WayState other) {
+            return !modified && !deleted && !incomplete && nodes.stream().noneMatch(NodeState::modified)
+                    && id == other.id && version == other.version && tags.equals(other.tags) && nodes.equals(other.nodes);
+        }
+
+        boolean canAffect(Bounds bounds, Map<Long, ConflictVersions<NodeState>> nodeConflicts) {
+            if (deleted) return false;
+            if (incomplete || nodes.size() < 2) return true;
+            NodeState first = nodes.get(0);
+            for (int i = 1; i < nodes.size(); i++) {
+                NodeState next = nodes.get(i);
+                NodeState alternateFirst = alternateGeometry(first, nodeConflicts);
+                NodeState alternateNext = alternateGeometry(next, nodeConflicts);
+                // The endpoints can resolve independently. Include each plausible incident segment.
+                if (segmentCanAffect(first, next, bounds)
+                        || alternateFirst != first && segmentCanAffect(alternateFirst, next, bounds)
+                        || alternateNext != next && segmentCanAffect(first, alternateNext, bounds)
+                        || alternateFirst != first && alternateNext != next && segmentCanAffect(alternateFirst, alternateNext, bounds))
+                    return true;
+                first = next;
+            }
+            return false;
+        }
+
+        private static boolean segmentCanAffect(NodeState first, NodeState next, Bounds bounds) {
+            if (!first.located() || !next.located()) return true;
+            var a = first.coordinate();
+            var b = next.coordinate();
+            if (Math.abs(a.lon() - b.lon()) > 180 || Math.abs(a.lat()) >= 90 || Math.abs(b.lat()) >= 90
+                    || Math.abs(bounds.getMinLat()) >= 90 || Math.abs(bounds.getMaxLat()) >= 90) return true;
+            double south = mercatorY(bounds.getMinLat());
+            var projected = new Rectangle2D.Double(bounds.getMinLon(), south,
+                    bounds.getMaxLon() - bounds.getMinLon(), mercatorY(bounds.getMaxLat()) - south);
+            return projected.intersectsLine(a.lon(), mercatorY(a.lat()), b.lon(), mercatorY(b.lat()));
+        }
+
+        private static double mercatorY(double latitude) {
+            return Math.log(Math.tan(Math.PI / 4 + Math.toRadians(latitude) / 2));
+        }
+
+        private static NodeState alternateGeometry(NodeState node, Map<Long, ConflictVersions<NodeState>> conflicts) {
+            var pair = conflicts.get(node.id());
+            if (pair == null) return node;
+            var alternate = node.equals(pair.theirs()) ? pair.mine() : pair.theirs();
+            return alternate.deleted() ? node : alternate;
         }
 
         boolean accountsFor(WayState server) {
@@ -301,9 +385,30 @@ public final class ReviewOsmCoverage {
     }
 
     private record Snapshot(UUID dataset, String revision, List<RecordedSource> sources, Map<Long, WayState> ways,
-            Set<Long> wayConflicts, Set<Long> nodeConflicts) {
+            Map<Long, ConflictVersions<WayState>> wayConflicts, Map<Long, ConflictVersions<NodeState>> nodeConflicts) {
         boolean hasConflict(WayState way) {
-            return wayConflicts.contains(way.id()) || way.nodes().stream().anyMatch(node -> nodeConflicts.contains(node.id()));
+            return wayConflicts.containsKey(way.id()) || way.nodes().stream().anyMatch(node -> nodeConflicts.containsKey(node.id()));
+        }
+
+        boolean hasConflictIn(Bounds bounds, CancellationToken token) {
+            for (var pair : wayConflicts.values()) {
+                check(token);
+                var mine = pair.mine();
+                var theirs = pair.theirs();
+                if (!mine.highway() && !theirs.highway() && !mine.incomplete() && !theirs.incomplete()) continue;
+                if (mine.canAffect(bounds, nodeConflicts) || theirs.canAffect(bounds, nodeConflicts)) return true;
+            }
+            if (nodeConflicts.isEmpty()) return false;
+            for (var pair : nodeConflicts.values()) {
+                check(token);
+                if (pair.mine().canAffect(bounds) || pair.theirs().canAffect(bounds)) return true;
+            }
+            for (var way : ways.values()) {
+                check(token);
+                if (way.highway() && way.nodes().stream().anyMatch(node -> nodeConflicts.containsKey(node.id()))
+                        && way.canAffect(bounds, nodeConflicts)) return true;
+            }
+            return false;
         }
     }
 
@@ -320,27 +425,42 @@ public final class ReviewOsmCoverage {
             var ways = new TreeMap<Long, WayState>();
             for (var way : data.getWays()) {
                 check(token);
-                var nodes = way.getNodes().stream().map(node -> new NodeState(node.getUniqueId(), node.getVersion(),
-                        node.getCoor(), node.isModified(), node.isIncomplete(), node.isDeleted())).toList();
-                boolean stub = way.isIncomplete() && nodes.isEmpty() && !way.hasKeys()
-                        && way.getReferrers().stream().anyMatch(referrer -> referrer instanceof Relation && !referrer.isDeleted());
-                ways.put(way.getUniqueId(), new WayState(way.getUniqueId(), way.getVersion(), way.hasKey("highway"),
-                        new TreeMap<>(way.getKeys()), way.isModified(), way.isIncomplete(), way.isDeleted(), stub, nodes));
+                ways.put(way.getUniqueId(), copyWay(way));
             }
-            var wayConflicts = new TreeSet<Long>();
-            var nodeConflicts = new TreeSet<Long>();
+            var wayConflicts = new TreeMap<Long, ConflictVersions<WayState>>();
+            var nodeConflicts = new TreeMap<Long, ConflictVersions<NodeState>>();
             for (var conflict : data.getConflicts()) {
-                var primitive = conflict.getMy();
-                if (primitive instanceof Way) wayConflicts.add(primitive.getUniqueId());
-                else if (primitive instanceof Node) nodeConflicts.add(primitive.getUniqueId());
+                check(token);
+                if (conflict.getMy() instanceof Way mine && conflict.getTheir() instanceof Way theirs) {
+                    wayConflicts.put(mine.getUniqueId(), new ConflictVersions<>(copyWay(mine), copyWay(theirs)));
+                } else if (conflict.getMy() instanceof Node mine && conflict.getTheir() instanceof Node theirs) {
+                    nodeConflicts.put(mine.getUniqueId(), new ConflictVersions<>(copyNode(mine), copyNode(theirs)));
+                }
             }
             var dataset = identity(data);
             String revision = digest(dataset, sources, ways, wayConflicts, nodeConflicts);
             return new Snapshot(dataset, revision, sources, java.util.Collections.unmodifiableMap(ways),
-                    Set.copyOf(wayConflicts), Set.copyOf(nodeConflicts));
+                    java.util.Collections.unmodifiableMap(wayConflicts), java.util.Collections.unmodifiableMap(nodeConflicts));
         } finally {
             lock.unlock();
         }
+    }
+
+    private static WayState copyWay(Way way) {
+        var nodes = way.getNodes().stream().map(ReviewOsmCoverage::copyNode).toList();
+        boolean stub = way.isIncomplete() && nodes.isEmpty() && !way.hasKeys()
+                && way.getReferrers().stream().anyMatch(referrer -> referrer instanceof Relation && !referrer.isDeleted());
+        return new WayState(way.getUniqueId(), way.getVersion(), way.hasKey("highway"), copyTags(way.getKeys()),
+                way.isModified(), way.isIncomplete(), way.isDeleted(), stub, nodes);
+    }
+
+    private static NodeState copyNode(Node node) {
+        return new NodeState(node.getUniqueId(), node.getVersion(), node.getCoor(), copyTags(node.getKeys()),
+                node.isModified(), node.isIncomplete(), node.isDeleted());
+    }
+
+    private static Map<String, String> copyTags(Map<String, String> tags) {
+        return tags.isEmpty() ? Map.of() : new TreeMap<>(tags);
     }
 
     private static UUID identity(DataSet data) {
@@ -350,7 +470,7 @@ public final class ReviewOsmCoverage {
     }
 
     private static String digest(UUID dataset, List<RecordedSource> sources, Map<Long, WayState> ways,
-            Set<Long> wayConflicts, Set<Long> nodeConflicts) {
+            Map<Long, ConflictVersions<WayState>> wayConflicts, Map<Long, ConflictVersions<NodeState>> nodeConflicts) {
         try {
             var digest = MessageDigest.getInstance("SHA-256");
             try (var output = new DataOutputStream(new DigestOutputStream(OutputStream.nullOutputStream(), digest))) {
@@ -367,34 +487,17 @@ public final class ReviewOsmCoverage {
                     if (source.origin() != null) writeString(output, source.origin());
                 }
                 output.writeInt(ways.size());
-                for (var way : ways.values()) {
-                    output.writeLong(way.id());
-                    output.writeInt(way.version());
-                    output.writeBoolean(way.modified());
-                    output.writeBoolean(way.incomplete());
-                    output.writeBoolean(way.deleted());
-                    output.writeBoolean(way.relationStub());
-                    output.writeInt(way.tags().size());
-                    for (var tag : way.tags().entrySet()) {
-                        writeString(output, tag.getKey());
-                        writeString(output, tag.getValue());
-                    }
-                    output.writeInt(way.nodes().size());
-                    for (var node : way.nodes()) {
-                        output.writeLong(node.id());
-                        output.writeInt(node.version());
-                        output.writeBoolean(node.modified());
-                        output.writeBoolean(node.incomplete());
-                        output.writeBoolean(node.deleted());
-                        output.writeBoolean(node.coordinate() != null);
-                        if (node.coordinate() != null) {
-                            output.writeDouble(node.coordinate().lon());
-                            output.writeDouble(node.coordinate().lat());
-                        }
-                    }
+                for (var way : ways.values()) writeWay(output, way);
+                output.writeInt(wayConflicts.size());
+                for (var pair : wayConflicts.values()) {
+                    writeWay(output, pair.mine());
+                    writeWay(output, pair.theirs());
                 }
-                writeIds(output, wayConflicts);
-                writeIds(output, nodeConflicts);
+                output.writeInt(nodeConflicts.size());
+                for (var pair : nodeConflicts.values()) {
+                    writeNode(output, pair.mine());
+                    writeNode(output, pair.theirs());
+                }
             }
             return HexFormat.of().formatHex(digest.digest());
         } catch (IOException | NoSuchAlgorithmException e) {
@@ -408,20 +511,49 @@ public final class ReviewOsmCoverage {
         output.write(bytes);
     }
 
-    private static void writeIds(DataOutputStream output, Set<Long> ids) throws IOException {
-        output.writeInt(ids.size());
-        for (long id : ids) output.writeLong(id);
+    private static void writeWay(DataOutputStream output, WayState way) throws IOException {
+        output.writeLong(way.id());
+        output.writeInt(way.version());
+        output.writeBoolean(way.modified());
+        output.writeBoolean(way.incomplete());
+        output.writeBoolean(way.deleted());
+        output.writeBoolean(way.relationStub());
+        writeTags(output, way.tags());
+        output.writeInt(way.nodes().size());
+        for (var node : way.nodes()) writeNode(output, node);
     }
+
+    private static void writeNode(DataOutputStream output, NodeState node) throws IOException {
+        output.writeLong(node.id());
+        output.writeInt(node.version());
+        output.writeBoolean(node.modified());
+        output.writeBoolean(node.incomplete());
+        output.writeBoolean(node.deleted());
+        output.writeBoolean(node.coordinate() != null);
+        if (node.coordinate() != null) {
+            output.writeDouble(node.coordinate().lon());
+            output.writeDouble(node.coordinate().lat());
+        }
+        writeTags(output, node.tags());
+    }
+
+    private static void writeTags(DataOutputStream output, Map<String, String> tags) throws IOException {
+        output.writeInt(tags.size());
+        for (var tag : tags.entrySet()) {
+            writeString(output, tag.getKey());
+            writeString(output, tag.getValue());
+        }
+    }
+
+    public ApiIdentity apiIdentity() { return new ApiIdentity(currentServer()); }
 
     private String currentServer() { return normalizeServer(apiServer.get()); }
 
-    private static boolean sourceMatches(String origin, String server) {
-        if (server == null) return false;
-        String recorded = normalizeServer(origin);
-        if (recorded != null) return recorded.equals(server);
-        // JOSM's ordinary OSM response generally records the bounding box without a server URL.
-        // Unknown origins are only candidates for explicit verification against the default OSM API.
-        return DEFAULT_API.equals(server) && (origin == null || !origin.contains("://"));
+    private static boolean looksLikeUrl(String origin) {
+        if (origin == null) return false;
+        String value = origin.strip();
+        return value.startsWith("//") || value.contains("://") || value.matches("(?i)^[a-z][a-z0-9+.-]*:.*")
+                || value.matches("(?i)^https?/.*");
     }
 
     private static String normalizeServer(String url) {
@@ -444,7 +576,7 @@ public final class ReviewOsmCoverage {
                 var url = client.getURL();
                 if (!Objects.equals(server, normalizeServer(url.getProtocol() + "://" + url.getAuthority()
                         + url.getPath().replaceFirst("/map$", "")))) throw new ApiChangedException();
-                client.setMaxRedirects(0);
+                client.setMaxRedirects(0).useCache(false).setHeader("Cache-Control", "no-cache");
             }
 
             @Override

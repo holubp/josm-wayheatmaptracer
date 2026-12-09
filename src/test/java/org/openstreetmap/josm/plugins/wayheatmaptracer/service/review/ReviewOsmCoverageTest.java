@@ -101,7 +101,7 @@ class ReviewOsmCoverageTest {
     @Test void reconcilesExplicitLocalEditsButRejectsUnmarkedGeometryDifferencesAndConflicts() {
         var bounds = new Bounds(0, 0, .01, .01);
         var data = new DataSet();
-        data.addDataSource(new DataSource(bounds, null));
+        data.addDataSource(new DataSource(bounds, API));
         var retagged = addPath(data, 20, .002);
         retagged.remove("highway");
         retagged.setModified(true);
@@ -158,7 +158,14 @@ class ReviewOsmCoverageTest {
         var mismatched = verification.verify(verification.plan(layer, view, token), token);
         assertEquals(ReviewOsmCoverage.Reason.WRONG_SERVER, mismatched.issues().get(0).reason());
         assertEquals(0, calls.get());
+        var firstApi = verification.apiIdentity();
         current.set(API);
+        assertNotEquals(firstApi, verification.apiIdentity());
+        var malformed = new DataSet();
+        malformed.addDataSource(new DataSource(bounds, "https:/missing-host"));
+        var malformedPlan = verification.plan(new OsmDataLayer(malformed, "map", null), view, token);
+        assertEquals(ReviewOsmCoverage.Reason.WRONG_SERVER, verification.verify(malformedPlan, token).issues().get(0).reason());
+        assertEquals(0, calls.get());
         var plan = verification.plan(layer, view, token);
         var failed = verification.verify(plan, token);
         assertEquals(ReviewOsmCoverage.Reason.TRANSFER_FAILED, failed.issues().get(0).reason());
@@ -167,6 +174,111 @@ class ReviewOsmCoverageTest {
         assertThrows(java.util.concurrent.CancellationException.class, () -> verification.verify(plan, token));
         assertEquals(1, calls.get());
         assertTrue(verification.coverage(layer, new CancellationToken()).verified().area().isEmpty());
+    }
+
+    @Test void genericBoundsRequireAnExactInRequestWitnessFromTheCurrentOsmApi() {
+        var bounds = new Bounds(0, 0, .01, .01);
+        var token = new CancellationToken();
+        var view = new Footprint(new Area(bounds.asRect()));
+        var unrelated = new DataSet();
+        unrelated.addDataSource(new DataSource(bounds, "OpenStreetMap server"));
+        addPath(unrelated, 20, .09);
+        var local = new DataSet();
+        local.addDataSource(new DataSource(bounds, "OpenStreetMap server"));
+        var known = addPath(local, 20, .006);
+        var ordinary = new DataSet();
+        ordinary.addDataSource(new DataSource(bounds, null));
+        addPath(ordinary, 20, .006);
+        var empty = new DataSet();
+        empty.addDataSource(new DataSource(bounds, null));
+        var answer = new AtomicReference<>(empty);
+        var verification = new ReviewOsmCoverage(() -> API, (server, request, cancellation) -> answer.get());
+        var wrong = new OsmDataLayer(unrelated, "imported from a different server", null);
+
+        var vacuous = verification.verify(verification.plan(wrong, view, token), token);
+        assertTrue(vacuous.verified().area().isEmpty());
+        assertEquals("NO_MATCHING_OSM_EVIDENCE", vacuous.issues().get(0).reason().name());
+
+        var open = new OsmDataLayer(local, "ordinary OSM layer", null);
+        answer.set(ordinary);
+        var verified = verification.verify(verification.plan(open, view, token), token);
+        assertTrue(verified.verified().area().contains(.006, .006));
+        assertTrue(verified.issues().isEmpty());
+
+        known.put("surface", "gravel");
+        known.setModified(true);
+        var edited = verification.verify(verification.plan(open, view, token), token);
+        assertTrue(edited.verified().area().isEmpty());
+        assertEquals("NO_MATCHING_OSM_EVIDENCE", edited.issues().get(0).reason().name());
+    }
+
+    @Test void crossingConflictInEitherVersionBlocksOnlyTheAffectedRequest() {
+        var data = new DataSet();
+        data.addDataSource(new DataSource(new Bounds(0, .01, .01, .02), API));
+        data.addDataSource(new DataSource(new Bounds(0, .03, .01, .04), API));
+        data.addDataSource(new DataSource(new Bounds(0, .05, .01, .06), API));
+        var mine = crossing(data, 20, .005, .025);
+        var theirData = new DataSet();
+        var theirs = crossing(theirData, 20, .025, .045);
+        data.getConflicts().add(new org.openstreetmap.josm.data.conflict.Conflict<>(mine, theirs));
+        var view = new Footprint(new Area(new Rectangle2D.Double(.01, 0, .05, .01)));
+        var verification = new ReviewOsmCoverage(() -> API, (server, request, token) -> {
+            var empty = new DataSet();
+            empty.addDataSource(new DataSource(request, null));
+            return empty;
+        });
+        var layer = new OsmDataLayer(data, "OSM", null);
+        var token = new CancellationToken();
+        var result = verification.verify(verification.plan(layer, view, token), token);
+        assertFalse(result.verified().area().contains(.015, .005));
+        assertFalse(result.verified().area().contains(.035, .005));
+        assertTrue(result.verified().area().contains(.055, .005));
+        assertEquals(List.of(ReviewOsmCoverage.Reason.UNRESOLVED_CONFLICT, ReviewOsmCoverage.Reason.UNRESOLVED_CONFLICT),
+                result.issues().stream().map(ReviewOsmCoverage.Issue::reason).toList());
+
+        // The northeast extent is in the diagonal's geographic envelope, but off its actual path.
+        theirs.firstNode().setCoor(new LatLon(.07, .025));
+        theirs.lastNode().setCoor(new LatLon(.005, .07));
+        var diagonal = verification.verify(verification.plan(layer, view, token), token);
+        assertTrue(diagonal.verified().area().contains(.055, .005));
+        theirs.firstNode().setCoor(new LatLon(.005, .025));
+        assertFalse(verification.accept(layer, result, token));
+        var movedConflict = verification.verify(verification.plan(layer, view, token), token);
+        assertFalse(movedConflict.verified().area().contains(.055, .005));
+    }
+
+    @Test void nodeConflictCanMoveACrossingIntoTheRequestOrLeaveItsLocationUnknown() {
+        var data = new DataSet();
+        data.addDataSource(new DataSource(new Bounds(0, .01, .01, .02), API));
+        data.addDataSource(new DataSource(new Bounds(0, .03, .01, .04), API));
+        var road = crossing(data, 20, .002, .005);
+        var theirs = new Node(road.lastNode());
+        theirs.setCoor(new LatLon(.005, .025));
+        data.getConflicts().add(new org.openstreetmap.josm.data.conflict.Conflict<>(road.lastNode(), theirs));
+        var view = new Footprint(new Area(new Rectangle2D.Double(.01, 0, .03, .01)));
+        var verification = new ReviewOsmCoverage(() -> API, (server, request, token) -> {
+            var empty = new DataSet();
+            empty.addDataSource(new DataSource(request, null));
+            return empty;
+        });
+        var layer = new OsmDataLayer(data, "OSM", null);
+        var token = new CancellationToken();
+        var result = verification.verify(verification.plan(layer, view, token), token);
+        assertFalse(result.verified().area().contains(.015, .005));
+        assertTrue(result.verified().area().contains(.035, .005));
+
+        theirs.setCoor(null);
+        var unlocated = verification.verify(verification.plan(layer, view, token), token);
+        assertTrue(unlocated.verified().area().isEmpty());
+        assertTrue(unlocated.issues().stream().allMatch(issue ->
+                issue.reason() == ReviewOsmCoverage.Reason.UNRESOLVED_CONFLICT));
+    }
+
+    private static Way crossing(DataSet data, long id, double west, double east) {
+        var way = addPath(data, id, west);
+        way.firstNode().setCoor(new LatLon(.005, west));
+        way.lastNode().setCoor(new LatLon(.005, east));
+        return way;
     }
 
     @Test void stockDownloadWithClosedPanelAndImportHaveIndistinguishableSourceEvents() throws Exception {
@@ -199,6 +311,15 @@ class ReviewOsmCoverageTest {
                 assertEquals(downloadEvent.getAdded(), importEvent.get().getAdded());
                 assertEquals(downloadEvent.getDataSources(), importEvent.get().getDataSources());
                 assertEquals(1, local.requests.get());
+
+                var verification = new ReviewOsmCoverage();
+                var token = new CancellationToken();
+                var verified = verification.verify(
+                        verification.plan(layer, new Footprint(new Area(bounds.asRect())), token), token);
+                assertTrue(verified.issues().isEmpty(), verified.issues().toString());
+                assertTrue(verified.verified().area().contains(.006, .006));
+                assertEquals(2, local.requests.get());
+                assertEquals("no-cache", local.cacheControl.get());
             } finally {
                 SwingUtilities.invokeAndWait(() -> MainApplication.getLayerManager().removeLayer(layer));
             }
@@ -241,6 +362,7 @@ class ReviewOsmCoverageTest {
         private final String prior;
         private final String address;
         private final AtomicInteger requests = new AtomicInteger();
+        private final AtomicReference<String> cacheControl = new AtomicReference<>();
         private volatile boolean partial;
 
         LocalMapApi() throws IOException {
@@ -258,6 +380,7 @@ class ReviewOsmCoverageTest {
                                 """.getBytes(StandardCharsets.UTF_8);
                     } else if (path.equals("/api/0.6/map") && "bbox=0.0,0.0,0.01,0.01".equals(exchange.getRequestURI().getQuery())) {
                         requests.incrementAndGet();
+                        cacheControl.set(exchange.getRequestHeaders().getFirst("Cache-Control"));
                         content = ordinaryMap().getBytes(StandardCharsets.UTF_8);
                         if (partial) exchange.getResponseHeaders().set("Content-Range", "bytes 0-399/800");
                     } else {
