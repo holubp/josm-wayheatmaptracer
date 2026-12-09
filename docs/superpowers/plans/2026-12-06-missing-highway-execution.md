@@ -15,9 +15,10 @@ operations. `PostDownloadHandler` is per task. The ordinary
 panel therefore uses **Verify OSM coverage for this view** to reconcile
 bounded results from the active API with the open layer. **Scan this view**
 uses the session receipt and reads the displayed originals without making
-an OSM or imagery request. **Prepare imagery** remains in the separate
-authorized workflow. **Open missing-highway sample** runs the generated
-example in an isolated visit.
+an OSM or imagery request. **Prepare imagery** is unavailable in the
+ordinary panel. The implementation remains for independently authorized
+sources and fixture tests. **Open missing-highway sample** runs the
+generated example in an isolated visit.
 
 ### Packaged headed evidence
 
@@ -45,8 +46,11 @@ The assessed aligned highway produced no finding. Separate coloured
 overlays appeared at the supported missing ridge and the displaced ridge,
 and the coverage overlays located the witness-free OSM rectangle and the
 unavailable imagery tile. Select, Next, Ignore and Done behaved as expected.
-Rescan retained the session marks. The open layer, OSM data, and existing
-Undo/Redo entries were unchanged. The ordinary path created no persisted
+The rescan entered the active scan state before the next UI event and
+then retained Done on the missing way and Ignored on the deviation. A
+disposable verifier with only the rescan click removed failed the active
+state check. The open layer, OSM data and existing Undo/Redo entries were
+unchanged. The ordinary path created no persisted
 review status file.
 
 The focused pinned suite passed 175 cases in 17 suites with no failures or
@@ -56,9 +60,9 @@ temporary directory during teardown. The fixture now serves PNG originals
 for its two loaded controls. The native zoom and offscreen paint
 assertions still run.
 
-Hosted public regression and timing use the established CI route. The
-maintainer’s live field trial with their own open layers remains pending.
-The headed fixture establishes product integration on the pinned host.
+Hosted public regression, hosted timing and the maintainer’s live field
+trial remain pending for this candidate. The headed fixture establishes
+product integration on the pinned host.
 
 **Approved independent scan:** Optional preparation and a manual local scan now have separate lifecycles. The scan reads one inventory of authorized local originals and reports missing coverage without waiting for a download. A new click is required to include later imagery. [Implementation and evidence](2026-12-09-g011-independent-local-scan.md). The previous deferred scan behavior is superseded. Tests reproduced the old wait, an idle false empty-cache label and an invalid generation publishing an empty result. Final local verification passed 161 tests across 13 suites and all 19 headed JOSM 19555 checks. The approved production diff SHA-256 is `c9c6bf6ad1319522bba04de6333fc6e943064c42f6401fa34072ee8591ec8082` relative to `d3f6ec3b`, restricted to `src`. Verified JAR SHA-256 `074b1da646e19e21e3e7cd4fda6d82764ba46bed69f63c3e00c65face1fc25e4`, headed receipt `build/reports/missing-highway-gui-smoke/summary.json` in integration. Full public qualification was not rerun. Live source authorization, verified OSM coverage and the mapper trial are still open.
 

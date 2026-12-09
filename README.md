@@ -334,12 +334,12 @@ to ignore a finding, and **Alt+Shift+E** to mark it done. The shortcuts
 work with focus on the review panel or map. JOSM keeps existing assignments.
 You can change the review shortcuts in JOSM's shortcut settings.
 
-**Prepare imagery** belongs to the separate downloaded-area workflow for a
-source that permits background acquisition. The ordinary viewport scan uses
-displayed originals. With no layers open, choose **More tools → Open
-missing-highway sample** to try both finding types without an account or
-editable data. Click **Scan for missing paths** in the sample. Its decisions
-last for that visit. Close the generated layer to leave.
+**Prepare imagery** is unavailable in the ordinary panel. With no layers
+open, choose
+**More tools → Open missing-highway sample** to try both finding types
+without an account or editable data. Click **Scan for missing paths** in
+the sample. Its decisions last for that visit. Close the generated layer
+to leave.
 
 ## Debugging And Reporting Bad Slides
 

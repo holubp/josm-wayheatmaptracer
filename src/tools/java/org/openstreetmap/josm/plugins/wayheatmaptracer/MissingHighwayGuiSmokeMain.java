@@ -470,10 +470,24 @@ public final class MissingHighwayGuiSmokeMain {
                             && beforeRescan.osmUncachedMap() == afterVerifiedScan.osmUncachedMap()
                             && beforeRescan.osmCapabilities() == afterVerifiedScan.osmCapabilities(),
                             "Navigation or session marks made an OSM request");
-                    click(panel, "Scan this view");
-                    await("session marks and locations survive a manual rescan", () ->
-                            hasLabel(panel, "Scan complete with partial coverage")
-                            && statuses(rowTexts(panel), "Ignored", "Done"));
+                    edt(() -> {
+                        var scan = button(panel, "Scan this view");
+                        var cancel = button(panel, "Cancel scan");
+                        require(scan.isEnabled() && !cancel.isEnabled(), "Expected an idle scan before rescan");
+                        scan.doClick(0);
+                        require(cancel.isEnabled() && hasLabel(panel, "Scanning the clicked view"),
+                                "Rescan click did not start a fresh scan");
+                        return null;
+                    });
+                    await("the completed rescan retained each finding's session mark", () -> {
+                        var marked = rowTexts(panel);
+                        return !button(panel, "Cancel scan").isEnabled()
+                                && hasLabel(panel, "Scan complete with partial coverage")
+                                && marked.size() == 2
+                                && marked.stream().anyMatch(row -> deviationRow(row) && status(row, "Ignored"))
+                                && marked.stream().anyMatch(row -> normalize(row).contains("missing way")
+                                        && status(row, "Done"));
+                    });
                     var afterRescan = liveQueries(api);
                     require(afterRescan.equals(beforeRescan), "Rescan made a request");
                     writeLiveRequests(run, "live", beforeFirstScan, afterFirstScan, beforeVerifiedScan, afterVerifiedScan,

@@ -33,10 +33,11 @@ map geometry. It needs no editable OSM layer or external source.
 
 ## Preparing and scanning a downloaded area
 
-The following controls belong to the separate prepared workflow for
-independently authorized sources. **Prepare imagery** may acquire tiles
-and **Scan for missing paths** uses the local originals. The generated
-sample exposes the scan control.
+The plugin retains preparation support for independently authorized sources
+and for fixtures that supply those permissions. **Prepare imagery** is
+unavailable in the ordinary panel. A prepared-source workflow can use it
+to acquire tiles, while **Scan for missing paths** uses the local
+originals. The generated sample exposes the scan control.
 
 Use the active editable OSM layer and the geographic union of its downloaded
 areas, including areas outside the viewport. Holes and spaces between

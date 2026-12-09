@@ -14,8 +14,9 @@ uses **Verify OSM coverage for this view** when necessary and clicks
 **Scan this view**. The panel highlights **Missing way** and **Suspicious
 deviations**, with keyboard navigation and session-only geographic marks.
 The scanner preserves normal tracing, OSM data and JOSM history. The
-prepared workflow and the generated sample keep their separate entry
-points.
+generated sample has its own menu entry. The preparation implementation
+remains for separately authorized sources and fixture tests. It is
+unavailable in the ordinary panel.
 
 ## Authority and checkpoint
 
