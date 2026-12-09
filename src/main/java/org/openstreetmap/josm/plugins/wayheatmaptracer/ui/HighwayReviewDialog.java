@@ -46,7 +46,12 @@ public final class HighwayReviewDialog extends ToggleDialog {
     private boolean disposed;
 
     public HighwayReviewDialog(Operations operations, ReviewScanOptions options, Component map) {
-        super("Missing highway review", DIALOG_ICON, "Review possible missing paths", null, 360);
+        this(operations, options, map, false);
+    }
+
+    public HighwayReviewDialog(Operations operations, ReviewScanOptions options, Component map, boolean sample) {
+        super(sample ? "Missing highway review — generated sample" : "Missing highway review",
+                sample ? "wayheatmaptracer-review-sample" : DIALOG_ICON, "Review possible missing paths", null, 360);
         this.operations = operations;
         this.map = map;
         panel = new Panel(operations, options);
