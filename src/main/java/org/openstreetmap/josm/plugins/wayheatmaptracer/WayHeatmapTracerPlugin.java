@@ -66,6 +66,18 @@ public class WayHeatmapTracerPlugin extends Plugin {
     private final JMenu diagnosticsMenu = new JMenu(tr("Diagnostics"));
     private final OpenHighwayReviewAction reviewAction;
     private final JMenuItem reviewMenuItem;
+    private final JMenuItem sampleMenuItem;
+    private ReviewSampleLayer sampleLayer;
+    private final org.openstreetmap.josm.gui.layer.LayerManager.LayerChangeListener sampleLayerChanges =
+            new org.openstreetmap.josm.gui.layer.LayerManager.LayerChangeListener() {
+        @Override public void layerAdded(org.openstreetmap.josm.gui.layer.LayerManager.LayerAddEvent event) {
+            if (sampleLayer != null && event.getAddedLayer() != sampleLayer) closeSample(true);
+        }
+        @Override public void layerRemoving(org.openstreetmap.josm.gui.layer.LayerManager.LayerRemoveEvent event) {
+            if (event.getRemovedLayer() == sampleLayer) closeSample(false);
+        }
+        @Override public void layerOrderChanged(org.openstreetmap.josm.gui.layer.LayerManager.LayerOrderChangeEvent event) { }
+    };
     private final TileFetchCoordinator tileCoordinator;
     private final ReviewHostServices reviewServices;
     private MapFrame reviewFrame;
@@ -95,10 +107,17 @@ public class WayHeatmapTracerPlugin extends Plugin {
         JMenu menu = MainApplication.getMenu().moreToolsMenu;
         for (int index : new int[] {0, 3, 4, 5}) MainMenu.add(menu, actions.get(index));
         reviewAction = new OpenHighwayReviewAction(() -> {
+            if (sampleLayer != null) {
+                closeSample(true);
+            }
             if (reviewHost != null) reviewHost.open();
         });
         reviewAction.setEnabled(false);
         reviewMenuItem = MainMenu.add(menu, reviewAction);
+        MainApplication.getLayerManager().addLayerChangeListener(sampleLayerChanges);
+        sampleMenuItem = new JMenuItem(tr("Open missing-highway sample"));
+        sampleMenuItem.addActionListener(event -> openSample());
+        menu.add(sampleMenuItem);
         MainMenu.add(diagnosticsMenu, actions.get(7));
         MainMenu.add(diagnosticsMenu, actions.get(6));
         menu.add(diagnosticsMenu);
@@ -107,13 +126,60 @@ public class WayHeatmapTracerPlugin extends Plugin {
         if (map != null) mapFrameInitialized(null, map);
     }
 
+    private void closeSample(boolean removeLayer) {
+        var old = sampleLayer;
+        if (old == null) return;
+        sampleLayer = null;
+        detachReviewHost();
+        if (removeLayer && MainApplication.getLayerManager().containsLayer(old))
+            MainApplication.getLayerManager().removeLayer(old);
+        if (removeLayer && !MainApplication.getLayerManager().getLayers().isEmpty()) attachReviewHost(MainApplication.getMap());
+    }
+
+    private void openSample() {
+        if (sampleLayer != null) { if (reviewHost != null) reviewHost.open(); return; }
+        if (!MainApplication.getLayerManager().getLayers().isEmpty()) {
+            javax.swing.JOptionPane.showMessageDialog(MainApplication.getMainFrame(),
+                    tr("Close all map layers before opening the generated sample. This keeps live imagery and edit data separate."));
+            return;
+        }
+        try {
+            var sample = new ReviewSample();
+            var directory = java.nio.file.Files.createTempDirectory("wayheatmaptracer-review-sample-");
+            directory.toFile().deleteOnExit();
+            var path = directory.resolve("status.bin"); path.toFile().deleteOnExit();
+            var allow = org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewSourceCapabilities.Permission.allow();
+            var deny = org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewSourceCapabilities.Permission.deny("Sample imagery cannot be downloaded.");
+            var capabilities = new org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewSourceCapabilities(allow, allow, deny);
+            var refused = new org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewSourceCapabilities(deny, deny, deny);
+            var services = new ReviewHostServices(tileCoordinator, source -> source.equals(sample.source()) ? capabilities : refused,
+                    sample, source -> java.util.Optional.empty(), layer -> layer == sample.layer()
+                    ? org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanSnapshot.OsmProvenance.COMPLETE_DOWNLOAD
+                    : org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanSnapshot.OsmProvenance.UNKNOWN, path);
+            sampleLayer = new ReviewSampleLayer(sample);
+            MainApplication.getLayerManager().addLayer(sampleLayer);
+            var frame = MainApplication.getMap();
+            if (frame == null) throw new IllegalStateException("Sample map frame unavailable");
+            detachReviewHost();
+            reviewFrame = frame;
+            reviewHost = new HighwayReviewHost(frame, services, sample);
+            reviewAction.setEnabled(true);
+            frame.mapView.zoomTo(new org.openstreetmap.josm.data.Bounds(ReviewSample.point((1<<15)+2,80,411), ReviewSample.point((1<<15)+4,432,101)));
+            reviewHost.open();
+        } catch (java.io.IOException | RuntimeException failure) {
+            if (sampleLayer != null && MainApplication.getLayerManager().containsLayer(sampleLayer)) MainApplication.getLayerManager().removeLayer(sampleLayer);
+            sampleLayer = null;
+            javax.swing.JOptionPane.showMessageDialog(MainApplication.getMainFrame(), tr("Could not open the generated sample."));
+        }
+    }
+
     @Override public void mapFrameInitialized(MapFrame oldFrame, MapFrame newFrame) {
         // JOSM announces frame creation on the EDT. Keep direct/headed use on the same owner.
         GuiHelper.runInEDTAndWait(() -> attachReviewHost(newFrame));
     }
 
     private void attachReviewHost(MapFrame frame) {
-        if (destroyed || frame == reviewFrame) return;
+        if (destroyed || frame == reviewFrame || (sampleLayer != null && frame != null)) return;
         detachReviewHost();
         if (frame != null) {
             ReviewHostServices services = reviewServices == null
@@ -159,6 +225,10 @@ public class WayHeatmapTracerPlugin extends Plugin {
                 () -> PreviewOverlay.getInstance().hide(), ManagedTileRuntime::close);
         JMenu menu = MainApplication.getMenu().moreToolsMenu;
         menu.remove(reviewMenuItem);
+        menu.remove(sampleMenuItem);
+        MainApplication.getLayerManager().removeLayerChangeListener(sampleLayerChanges);
+        if (sampleLayer != null && MainApplication.getLayerManager().containsLayer(sampleLayer)) MainApplication.getLayerManager().removeLayer(sampleLayer);
+        sampleLayer = null;
         reviewAction.destroy();
         menu.remove(diagnosticsMenu);
         diagnosticsMenu.removeAll();

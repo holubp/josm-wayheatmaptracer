@@ -15,12 +15,16 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewArea
 final class ReviewStoreLease implements StoreAccess {
     private static final Map<Path, CompletableFuture<Void>> TAILS = new HashMap<>();
     private final Path file;
+    private final boolean ephemeral;
     private final CompletableFuture<Void> ready;
     private final CompletableFuture<Void> released = new CompletableFuture<>();
     // Only the frame's serial worker touches the store.
     private ReviewAreaStore opened;
 
-    ReviewStoreLease(Path file) {
+    ReviewStoreLease(Path file) { this(file, false); }
+
+    ReviewStoreLease(Path file, boolean ephemeral) {
+        this.ephemeral = ephemeral;
         this.file = file.toAbsolutePath().normalize();
         synchronized (TAILS) {
             var previous = TAILS.put(this.file, released);
@@ -45,6 +49,10 @@ final class ReviewStoreLease implements StoreAccess {
         if (opened != null) opened.close();
         var drained = opened == null ? CompletableFuture.<Void>completedFuture(null) : opened.drain();
         ready.thenCompose(ignored -> drained).whenComplete((ignored, error) -> {
+            if (ephemeral) {
+                try { Files.deleteIfExists(file); Files.deleteIfExists(file.getParent()); }
+                catch (IOException ignoredCleanup) { file.toFile().deleteOnExit(); file.getParent().toFile().deleteOnExit(); }
+            }
             released.complete(null);
             synchronized (TAILS) {
                 TAILS.remove(file, released);

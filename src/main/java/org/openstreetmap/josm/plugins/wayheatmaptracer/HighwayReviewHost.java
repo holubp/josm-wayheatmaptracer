@@ -66,6 +66,7 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
     private static final int ALT_SHIFT = InputEvent.ALT_DOWN_MASK | InputEvent.SHIFT_DOWN_MASK;
 
     private final MapFrame frame;
+    private final ReviewSample sample;
     private final MainLayerManager layers;
     private final ReviewHostServices services;
     private final HighwayReviewController controller;
@@ -107,13 +108,18 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
     private CancellationToken pendingScope;
 
     HighwayReviewHost(MapFrame frame, ReviewHostServices services) {
+        this(frame, services, null);
+    }
+
+    HighwayReviewHost(MapFrame frame, ReviewHostServices services, ReviewSample sample) {
+        this.sample = sample;
         this.frame = frame;
         this.services = services;
         layers = frame.mapView.getLayerManager();
-        options = PluginPreferences.loadReviewOptions();
-        store = new ReviewStoreLease(services.statusFile());
+        options = sample == null ? PluginPreferences.loadReviewOptions() : new ReviewScanOptions(20, 6);
+        store = new ReviewStoreLease(services.statusFile(), sample != null);
         highlight = new MapHighlight(frame.mapView);
-        dialog = new HighwayReviewDialog(this, options, frame.mapView);
+        dialog = new HighwayReviewDialog(this, options, frame.mapView, sample != null);
         preparation = new ReviewTilePreparation(services.coordinator(), services.reader(), source -> {
             var capabilities = services.capabilities().resolve(source);
             return capabilities.localAnalysis().allowed() && capabilities.retention().allowed()
@@ -157,7 +163,7 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
 
     private void refreshContext() {
         long nextLayerVersion = layerEvent.get();
-        OsmDataLayer nextLayer = layers.getEditLayer();
+        OsmDataLayer nextLayer = sample == null ? layers.getEditLayer() : sample.layer();
         boolean layerChanged = !initialized || nextLayerVersion != layerVersion || layer != nextLayer;
         if (layerChanged) {
             if (watch != null) watch.close();
@@ -180,8 +186,8 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
         boolean osmChanged = layerChanged || observed.osm() != stamp.osm();
         observed = stamp;
 
-        Optional<ScanSource> nextSource = services.activeSource();
-        ReviewScanOptions nextOptions = PluginPreferences.loadReviewOptions();
+        Optional<ScanSource> nextSource = sample == null ? services.activeSource() : Optional.of(sample.source());
+        ReviewScanOptions nextOptions = sample == null ? PluginPreferences.loadReviewOptions() : options;
         OsmProvenance nextProvenance = services.provenance().apply(layer);
         boolean sourceChanged = !source.equals(nextSource);
         boolean contextChanged = osmChanged || !options.equals(nextOptions) || provenance != nextProvenance;
@@ -270,7 +276,8 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
     @Override public void scan() { refreshContext(); controller.requestScan(); }
     @Override public void cancelScan() { controller.cancelScan(); }
     @Override public void options(ReviewScanOptions updated) {
-        PluginPreferences.saveReviewOptions(updated);
+        if (sample == null) PluginPreferences.saveReviewOptions(updated);
+        else { options = updated; publishContext(); }
         refreshContext();
     }
     @Override public void filter(Optional<ReviewStatus> status) { controller.setFilter(status); }

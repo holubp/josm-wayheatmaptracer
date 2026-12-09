@@ -105,7 +105,7 @@ public final class MissingHighwayGuiSmokeMain {
     private static final int KEY_MODIFIERS = InputEvent.ALT_DOWN_MASK | InputEvent.SHIFT_DOWN_MASK;
 
     private enum Check {
-        PINNED_HOST_RECEIPT, HEADED_DISPLAY, FIRST_JOSM_EXACT_JAR, DENIED_CAPABILITY,
+        PUBLIC_SAMPLE_WORKFLOW, PINNED_HOST_RECEIPT, HEADED_DISPLAY, FIRST_JOSM_EXACT_JAR, DENIED_CAPABILITY,
         PREPARATION_IDLE_UNTIL_MANUAL_SCAN, LOCAL_SCAN_DURING_PREPARATION, TWO_REVIEW_CLASSIFICATIONS,
         OUTSIDE_VIEWPORT_CLICK_AND_HIGHLIGHT, ALREADY_SELECTED_ROW_RECENTRES, MAP_SHORTCUTS_AND_CONFLICT,
         OSM_UNCHANGED_BEFORE_RESTART, RESTARTED_JOSM_EXACT_JAR, GEOGRAPHIC_STATUS_RESTORED,
@@ -147,6 +147,7 @@ public final class MissingHighwayGuiSmokeMain {
             passed(run, Check.PINNED_HOST_RECEIPT);
             require(!GraphicsEnvironment.isHeadless(), "A headed display is required");
             passed(run, Check.HEADED_DISPLAY);
+            launch(run, "sample", candidate, candidateSha, host, hostSha);
             launch(run, "first", candidate, candidateSha, host, hostSha);
             launch(run, "restart", candidate, candidateSha, host, hostSha);
             require(digest(candidate).equals(candidateSha) && digest(host).equals(hostSha),
@@ -190,7 +191,7 @@ public final class MissingHighwayGuiSmokeMain {
             String phase = args[0];
             Path run = Path.of(args[1]);
             Path candidate = Path.of(args[2]);
-            require("child".equals(args[6]) && (phase.equals("first") || phase.equals("restart")),
+            require("child".equals(args[6]) && (phase.equals("first") || phase.equals("restart") || phase.equals("sample")),
                     "Invalid JOSM launch phase");
             assertClassOrigin(WayHeatmapTracerPlugin.class, candidate, args[3]);
             assertClassOrigin(HighwayReviewDialog.class, candidate, args[3]);
@@ -199,8 +200,11 @@ public final class MissingHighwayGuiSmokeMain {
             require(Version.getInstance().getVersion() == 19555, "Loaded JOSM revision differs");
             ProjectionRegistry.setProjection(Projections.getProjectionByCode("EPSG:3857"));
             boolean restart = phase.equals("restart");
-            passed(run, restart ? Check.RESTARTED_JOSM_EXACT_JAR : Check.FIRST_JOSM_EXACT_JAR);
-            reviewWorkflow(run, candidate, restart);
+            if (phase.equals("sample")) publicSample(run, candidate);
+            else {
+                passed(run, restart ? Check.RESTARTED_JOSM_EXACT_JAR : Check.FIRST_JOSM_EXACT_JAR);
+                reviewWorkflow(run, candidate, restart);
+            }
             System.exit(0);
         } catch (Throwable problem) {
             problem.printStackTrace(System.err);
@@ -283,6 +287,84 @@ public final class MissingHighwayGuiSmokeMain {
                 });
             }
         }
+    }
+
+    private static void publicSample(Path run, Path candidate) throws Exception {
+        require(edt(() -> MainApplication.getLayerManager().getLayers().isEmpty()), "Sample must start without layers");
+        PluginPreferences.saveReviewOptions(new ReviewScanOptions(70, 30));
+        var beforeHistory = edt(MissingHighwayGuiSmokeMain::history);
+        var normalDialogPreferences = dialogPreferences();
+        Path liveStatus = Config.getDirs().getUserDataDirectory(false).toPath().resolve("wayheatmaptracer/highway-review-status.bin");
+        byte[] liveBefore = Files.exists(liveStatus) ? Files.readAllBytes(liveStatus) : null;
+        var plugin = edt(() -> {
+            var value = new WayHeatmapTracerPlugin(new PluginInformation(candidate.toFile()));
+            MainApplication.addAndFireMapFrameListener(value);
+            menuItem(item -> "Open missing-highway sample".equals(item.getText())).doClick(0);
+            return value;
+        });
+        try {
+            await("public sample panel", () -> MainApplication.getMap() != null
+                    && descendants(MainApplication.getMap(), HighwayReviewDialog.class).stream().anyMatch(HighwayReviewDialog::isShowing));
+            var panel = edt(() -> descendants(MainApplication.getMap(), HighwayReviewDialog.class).stream()
+                    .filter(HighwayReviewDialog::isShowing).findFirst().orElseThrow());
+            require(edt(() -> MainApplication.getLayerManager().getEditLayer() == null
+                    && MainApplication.getLayerManager().getLayers().size() == 1), "Sample introduced edit data");
+            await("sample scan available", () -> button(panel, "Scan for missing paths").isEnabled());
+            click(panel, "Scan for missing paths");
+            await("sample classifications", () -> hasLabel(panel, "Scan: COMPLETE")
+                    && matches(rowTexts(panel), "To review", "Missing way", SUSPICIOUS_DEVIATIONS));
+            var map = edt(MissingHighwayGuiSmokeMain::map);
+            var missing = new Scene((1 << (ZOOM - 1)) + 2, false);
+            var deviation = new Scene(missing.tileX() + 2, true);
+            edt(() -> { map.zoomTo(missing.viewport()); return null; });
+            clickRow(new Robot(), panel, MissingHighwayGuiSmokeMain::deviationRow);
+            await("sample navigation", () -> visible(map, deviation.ridge()));
+            click(panel, "Ignore");
+            selectAll(panel);
+            await("sample ignore", () -> rowTexts(panel).stream().anyMatch(row -> status(row, "Ignored")));
+            clickRow(new Robot(), panel, row -> normalize(row).contains("missing way"));
+            await("sample done available", () -> button(panel, "Done").isEnabled());
+            click(panel, "Done");
+            await("sample done", () -> rowTexts(panel).stream().anyMatch(row -> status(row, "Done")));
+            require(edt(() -> MainApplication.getLayerManager().getEditLayer() == null), "Sample exposed an edit layer");
+            confirmReset(panel, "Clear all statuses", "all saved areas", 2);
+            await("sample reset completed", () -> button(panel, "Scan for missing paths").isEnabled());
+            click(panel, "Scan for missing paths");
+            await("sample reset reopens findings", () -> matches(rowTexts(panel), "To review", "Missing way", SUSPICIOUS_DEVIATIONS));
+            clickRow(new Robot(), panel, row -> normalize(row).contains("missing way"));
+            await("sample mark available after reset", () -> button(panel, "Done").isEnabled());
+            click(panel, "Done");
+            await("sample saved before close", () -> rowTexts(panel).stream().anyMatch(row -> status(row, "Done")));
+            require(PluginPreferences.loadReviewOptions().equals(new ReviewScanOptions(70, 30)), "Sample changed live options");
+            require(dialogPreferences().equals(normalDialogPreferences), "Sample changed live dialog preferences");
+            require(edt(MissingHighwayGuiSmokeMain::history).equals(beforeHistory), "Sample changed undo history");
+            require(Arrays.equals(liveBefore, Files.exists(liveStatus) ? Files.readAllBytes(liveStatus) : null), "Sample changed live status");
+            edt(() -> { MainApplication.getLayerManager().removeLayer(MainApplication.getLayerManager().getLayers().get(0)); return null; });
+            await("sample removed through layer UI", () -> MainApplication.getLayerManager().getLayers().isEmpty());
+            edt(() -> { menuItem(item -> "Open missing-highway sample".equals(item.getText())).doClick(0); return null; });
+            await("fresh sample panel", () -> MainApplication.getMap() != null && descendants(MainApplication.getMap(), HighwayReviewDialog.class).stream().anyMatch(HighwayReviewDialog::isShowing));
+            var fresh = edt(() -> descendants(MainApplication.getMap(), HighwayReviewDialog.class).stream().filter(HighwayReviewDialog::isShowing).findFirst().orElseThrow());
+            require(edt(() -> rowTexts(fresh).isEmpty()), "Sample statuses survived a visit");
+            await("fresh sample scan available", () -> button(fresh, "Scan for missing paths").isEnabled());
+            click(fresh, "Scan for missing paths");
+            await("fresh sample dispositions", () -> matches(rowTexts(fresh), "To review", "Missing way", SUSPICIOUS_DEVIATIONS));
+            edt(() -> { MainApplication.getLayerManager().addLayer(new OsmDataLayer(new DataSet(), "Live control", null)); return null; });
+            await("live layer closes sample", () -> MainApplication.getLayerManager().getLayers().size() == 1
+                    && MainApplication.getLayerManager().getEditLayer() != null);
+            edt(() -> { MainApplication.getLayerManager().removeLayer(MainApplication.getLayerManager().getEditLayer()); return null; });
+            passed(run, Check.PUBLIC_SAMPLE_WORKFLOW);
+        } finally {
+            edt(() -> { plugin.destroy(); return null; });
+        }
+        await("sample layer removed", () -> MainApplication.getLayerManager().getLayers().isEmpty());
+    }
+
+    private static java.util.Map<String, String> dialogPreferences() {
+        var prefs = Config.getPref();
+        var result = new java.util.TreeMap<String, String>();
+        prefs.getKeySet().stream().filter(key -> key.contains("wayheatmaptracer-missinghighway"))
+                .forEach(key -> result.put(key, prefs.get(key)));
+        return result;
     }
 
     private static void firstFlow(Path run, HighwayReviewDialog panel, Scene missing, Scene deviation,
