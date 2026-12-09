@@ -1,19 +1,21 @@
 # G011 — Missing-highway review in JOSM
 
 - **Implementation status:** PARTIALLY IMPLEMENTED
-- **Execution state:** BLOCKED
-- **Created / updated:** 2026-12-06
+- **Execution state:** ACTIVE
+- **Created / updated:** 2026-12-06 / 2026-12-09
 - **Selected for execution:** Yes
 - **Coordinator:** Sol 6.2 medium
 
 ## Objective
 
-Deliver a modeless JOSM review queue for sustained heatmap traces across
-the active layer's downloaded area. A mapper prepares imagery, starts the
-scan manually, and reviews **Missing way** and **Suspicious deviations**
-areas with map highlighting and keyboard navigation. **Ignored** and
-**Done** persist by geographic area and support area-wide and global
-reset. The workflow preserves normal tracing, OSM data and JOSM history.
+Deliver a modeless JOSM review queue for sustained heatmap traces. In the
+ordinary panel, a mapper leaves their edit layer and managed heatmap open,
+uses **Verify OSM coverage for this view** when necessary and clicks
+**Scan this view**. The panel highlights **Missing way** and **Suspicious
+deviations**, with keyboard navigation and session-only geographic marks.
+The scanner preserves normal tracing, OSM data and JOSM history. The
+prepared workflow and the generated sample keep their separate entry
+points.
 
 ## Authority and checkpoint
 
@@ -29,9 +31,10 @@ reset. The workflow preserves normal tracing, OSM data and JOSM history.
   Tasks 1–6 are integrated, including the manual controller and native
   panel. Candidate `7c877fd3` passed all 19 exact-JAR headed checks locally
   and in GitHub CI. The full public qualification succeeded after the
-  unchanged Legacy tracker timing retry. Task 7 still needs live imagery
-  authority, verified OSM coverage and held-out mapper evidence. Work
-  resumes when the source authority and OSM download path are resolved.
+  unchanged Legacy tracker timing retry. The ordinary viewport and
+  explicit verification path supersedes the earlier missing-provenance
+  blocker. See the latest entry in the execution ledger for this
+  candidate's headed evidence and open qualification gates.
 
 ## Completion criteria
 
@@ -40,10 +43,12 @@ reset. The workflow preserves normal tracing, OSM data and JOSM history.
 - [x] The detector implements both metre settings and both review labels.
   The manual scan, panel, navigation, persistence and both resets pass
   their focused and integrated checks.
-- [x] The exact candidate JAR passes public validation and the headed
-  JOSM 19555 workflow, with an independent final review on the same revision.
-- [ ] An authorized, usable imagery source and the held-out mapper review
-  establish live readiness. Record unresolved evidence as open in the ledger.
+- [x] The published RC1 artifact passed public validation, the then-current
+  headed workflow and independent final review.
+- [ ] The viewport candidate passes the exact-JAR headed workflow, public
+  qualification and independent final review.
+- [ ] The maintainer confirms the viewport workflow with their own open
+  layers. Record those mapper observations separately from synthetic tests.
 
 ## Resume
 
@@ -59,7 +64,6 @@ reset. The workflow preserves normal tracing, OSM data and JOSM history.
    and before pausing or switching goals. Update this record and the index
    when the implementation or execution status changes.
 
-Local and synthetic verification can proceed while live source capability
-is unresolved. Use the approved plan's separate checks for local analysis,
-geographic status storage and background acquisition. Keep private fixtures
-local. Publishing a release is a separate decision.
+Use the distinct authorization and evidence for work that persists marks
+across sessions or acquires imagery in the background. Keep the maintainer's
+imagery and credentials local. Publishing a release is a separate decision.

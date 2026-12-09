@@ -20,6 +20,7 @@ import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
@@ -393,9 +394,15 @@ class ManagedHeatmapLayerTest {
     void reviewUsesBaseZoomActuallyPaintedDuringNativeAutoZoom() throws Exception {
         assumeFalse(GraphicsEnvironment.isHeadless());
         byte[] png = png();
+        var originals = Set.of(new ManagedTileAddress("all", "hot", 14, 8192, 8192),
+                new ManagedTileAddress("all", "hot", 15, 16384, 16384));
         var completed = new LinkedBlockingQueue<Completion>();
+        // Fall-back jobs can still be active when the asserted original finishes.
+        // Only the two awaited addresses have bytes in this fixture.
         try (TileFetchCoordinator coordinator = coordinator((request, credentials) ->
-                response(TileFetchStatus.SUCCESS_NETWORK, 200, png))) {
+                originals.contains(request.address())
+                    ? response(TileFetchStatus.SUCCESS_NETWORK, 200, png)
+                    : TransportResponse.confirmedSpatialNoTile(404, "", Duration.ZERO))) {
             var layer = managedLayer(coordinator);
             var layerCache = new MemoryTileCache();
             var tileSource = TMSLayer.getTileSourceStatic(layer.getInfo(), null);

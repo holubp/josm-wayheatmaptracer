@@ -1,11 +1,42 @@
 # Missing-highway review in JOSM
 
-This design is for maintainer approval. A mapper can prepare heatmap imagery
-for the downloaded OSM area, manually scan it for sustained traces that the
-map does not explain, and review the findings one area at a time. Findings
-are leads for mapping. The scanner and review actions leave OSM data untouched.
+A mapper opens the ordinary review panel with editable OSM and one visible
+managed heatmap, scans the current view for sustained traces that the map
+does not explain, and reviews the findings one area at a time. Findings are
+leads for mapping. Review leaves OSM data and Undo/Redo history untouched.
 
-## Preparing imagery and starting a scan
+## Scanning the open map
+
+**Scan this view** binds the active editable layer and the painted Web
+Mercator viewport on click. It assesses the intersection of verified OSM
+coverage and the displayed managed heatmap originals at the native painted
+zoom. Preserve separate coverage reasons for unverified OSM, missing or
+changed imagery, and comparison margins. Pan and zoom can change the next
+scan footprint. They leave the previous result and the current attempt's
+clicked footprint intact.
+
+**Verify OSM coverage for this view** is an explicit, read-only action.
+Stock JOSM 19555 records a downloaded boundary but exposes the same public
+source metadata when loading equivalent imported OSM data. Where coverage
+has no trusted receipt, Verify queries the active OSM API for the bounded
+overlap of the viewport and recorded rectangles and reconciles the complete
+response with the open layer. A generic recorded origin requires an
+unchanged highway witness for each request. Preserve holes and leave
+unsupported areas unassessed. The session receipt is bound to the layer,
+content revision and API. A subsequent Scan uses the cached receipt
+without making an OSM or imagery request.
+
+The ordinary panel uses session-only geographic marks. Reset the marks
+within the last clicked scan viewport or across the session. **Open
+missing-highway sample** starts a separate visit using generated imagery and
+map geometry. It needs no editable OSM layer or external source.
+
+## Preparing and scanning a downloaded area
+
+The following controls belong to the separate prepared workflow for
+independently authorized sources. **Prepare imagery** may acquire tiles
+and **Scan for missing paths** uses the local originals. The generated
+sample exposes the scan control.
 
 Use the active editable OSM layer and the geographic union of its downloaded
 areas, including areas outside the viewport. Holes and spaces between
@@ -154,8 +185,9 @@ with the corresponding stretches highlighted.
 
 Store **Ignored** and **Done** against the geographic area that was reviewed.
 Make the exact marked footprint visible and limit it to the area actually
-assessed, preserving any holes. These marks survive rescans and JOSM
-restarts for the same imagery source and activity. Findings fully inside a
+assessed, preserving any holes. Marks survive rescans. Only the separate
+workflow with retention permission writes marks across JOSM restarts for
+the same imagery source and activity. Findings fully inside a
 marked area share its status, even if the imagery resolves the component
 traces differently later. Where marks overlap in the same scope, use the
 last explicit decision for the overlap. Reopening an area clears its
@@ -168,8 +200,8 @@ even when that new portion alone is shorter than the minimum length.
 Saved boundaries stay fixed until the user changes them. The mapper can
 reveal marked areas and see what each decision covers.
 
-**Clear statuses in downloaded area** clears the marked footprint inside the
-active layer's downloaded union. Keep the part of a marked area outside the
+In the prepared workflow, **Clear statuses in downloaded area** clears
+the marked footprint inside the active layer's downloaded union. Keep the part of a marked area outside the
 union, including the portions in its holes. Apply this reset to all sources
 and activities. **Clear all statuses** clears every saved decision for this
 feature. Both include hidden and currently absent areas.

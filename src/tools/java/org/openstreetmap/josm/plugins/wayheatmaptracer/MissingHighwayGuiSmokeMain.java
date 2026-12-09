@@ -1,5 +1,9 @@
 package org.openstreetmap.josm.plugins.wayheatmaptracer;
 
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
+
+import java.awt.Color;
 import java.awt.Component;
 import java.awt.Container;
 import java.awt.GraphicsEnvironment;
@@ -14,7 +18,10 @@ import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.lang.management.ManagementFactory;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -46,6 +53,8 @@ import javax.swing.JOptionPane;
 import javax.swing.KeyStroke;
 import javax.swing.SwingUtilities;
 
+import org.openstreetmap.josm.actions.downloadtasks.DownloadOsmTask;
+import org.openstreetmap.josm.actions.downloadtasks.DownloadParams;
 import org.openstreetmap.josm.command.ChangePropertyCommand;
 import org.openstreetmap.josm.data.Bounds;
 import org.openstreetmap.josm.data.DataSource;
@@ -55,17 +64,20 @@ import org.openstreetmap.josm.data.coor.LatLon;
 import org.openstreetmap.josm.data.osm.DataSet;
 import org.openstreetmap.josm.data.osm.Node;
 import org.openstreetmap.josm.data.osm.OsmPrimitive;
+import org.openstreetmap.josm.data.osm.OsmPrimitiveType;
 import org.openstreetmap.josm.data.osm.Way;
 import org.openstreetmap.josm.data.projection.ProjectionRegistry;
 import org.openstreetmap.josm.data.projection.Projections;
 import org.openstreetmap.josm.gui.MainApplication;
 import org.openstreetmap.josm.gui.MapView;
 import org.openstreetmap.josm.gui.layer.OsmDataLayer;
+import org.openstreetmap.josm.gui.progress.NullProgressMonitor;
 import org.openstreetmap.josm.plugins.PluginInformation;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.actions.AlignWayAction;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.actions.OpenHighwayReviewAction;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.config.PluginPreferences;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.imagery.ManagedHeatmapLayer;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.imagery.ManagedImageryService;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.AlignmentMode;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.AlignmentSourceMode;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.GeometryCleanupConfig;
@@ -84,6 +96,7 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.CredentialSnapshot;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileAddress;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileCache;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileGeneration;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileRuntime;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.TileDecoderClassifier;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.TileFetchCoordinator;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.TileFetchStatus;
@@ -91,10 +104,11 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.TilePurpose;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.TileReliabilityPolicy;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.TransportResponse;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.ui.HighwayReviewDialog;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.util.PluginDirectories;
 import org.openstreetmap.josm.spi.preferences.Config;
 import org.openstreetmap.josm.tools.Shortcut;
 
-/** Qualifies the published validation artifact using two independent, offline JOSM launches. */
+/** Qualifies the packaged artifact in isolated JOSM launches using only public synthetic inputs. */
 public final class MissingHighwayGuiSmokeMain {
     private static final String HOST_SHA = "d2e2310e24fdf8f4b2d18094997446e443d5894e86f6eeac27a4241bad40338e";
     private static final String DENIED = "Synthetic review permission denied";
@@ -110,7 +124,10 @@ public final class MissingHighwayGuiSmokeMain {
         OUTSIDE_VIEWPORT_CLICK_AND_HIGHLIGHT, ALREADY_SELECTED_ROW_RECENTRES, MAP_SHORTCUTS_AND_CONFLICT,
         OSM_UNCHANGED_BEFORE_RESTART, RESTARTED_JOSM_EXACT_JAR, GEOGRAPHIC_STATUS_RESTORED,
         DOWNLOADED_AREA_RESET, GLOBAL_RESET, NO_DOWNLOAD_FOOTPRINT,
-        OSM_UNCHANGED_AFTER_RESTART, MANAGED_OPACITY, ORDINARY_TRACING_PREVIEW
+        OSM_UNCHANGED_AFTER_RESTART, MANAGED_OPACITY, ORDINARY_TRACING_PREVIEW,
+        LIVE_STOCK_DOWNLOAD_AND_MANAGED_DISPLAY, LIVE_VERIFY_BEFORE_ASSESSMENT, LIVE_CLASSIFIED_CONTROLS,
+        LIVE_COVERAGE_HOLE_AND_MISSING_TILE, LIVE_NAVIGATION_MARKS_AND_RESCAN,
+        LIVE_SCAN_WITHOUT_REQUESTS, LIVE_EDIT_LAYER_AND_HISTORY_UNCHANGED, LIVE_VERIFY_PREEXISTING_DOWNLOAD
     }
 
     private MissingHighwayGuiSmokeMain() { }
@@ -150,6 +167,8 @@ public final class MissingHighwayGuiSmokeMain {
             launch(run, "sample", candidate, candidateSha, host, hostSha);
             launch(run, "first", candidate, candidateSha, host, hostSha);
             launch(run, "restart", candidate, candidateSha, host, hostSha);
+            launch(run, "live", candidate, candidateSha, host, hostSha);
+            launch(run, "live-preexisting", candidate, candidateSha, host, hostSha);
             require(digest(candidate).equals(candidateSha) && digest(host).equals(hostSha),
                     "Candidate or host bytes changed during the smoke");
             for (Check check : Check.values()) {
@@ -191,11 +210,15 @@ public final class MissingHighwayGuiSmokeMain {
             String phase = args[0];
             Path run = Path.of(args[1]);
             Path candidate = Path.of(args[2]);
-            require("child".equals(args[6]) && (phase.equals("first") || phase.equals("restart") || phase.equals("sample")),
+            require("child".equals(args[6]) && List.of("first", "restart", "sample", "live", "live-preexisting").contains(phase),
                     "Invalid JOSM launch phase");
             assertClassOrigin(WayHeatmapTracerPlugin.class, candidate, args[3]);
             assertClassOrigin(HighwayReviewDialog.class, candidate, args[3]);
             assertClassOrigin(MainApplication.class, Path.of(args[4]), args[5]);
+            if (phase.startsWith("live")) {
+                liveReview(run, candidate, phase.equals("live-preexisting"));
+                System.exit(0);
+            }
             MainApplication.main(new String[]{"--offline=ALL"});
             require(Version.getInstance().getVersion() == 19555, "Loaded JOSM revision differs");
             ProjectionRegistry.setProjection(Projections.getProjectionByCode("EPSG:3857"));
@@ -357,6 +380,263 @@ public final class MissingHighwayGuiSmokeMain {
             edt(() -> { plugin.destroy(); return null; });
         }
         await("sample layer removed", () -> MainApplication.getLayerManager().getLayers().isEmpty());
+    }
+
+    private static void liveReview(Path run, Path candidate, boolean preexisting) throws Exception {
+        try (var api = new LiveMapApi()) {
+            MainApplication.main(new String[]{"--offline=JOSM_WEBSITE,CACHE_UPDATES,CERTIFICATES",
+                    "--set=osm-server.url=" + api.url()});
+            require(Version.getInstance().getVersion() == 19555, "Loaded JOSM revision differs");
+            ProjectionRegistry.setProjection(Projections.getProjectionByCode("EPSG:3857"));
+            var config = config(LiveScene.ZOOM);
+            PluginPreferences.save(config);
+            Config.getPref().putLong("wayheatmaptracer.cacheBuster", config.cacheBuster());
+            PluginPreferences.saveReviewOptions(new ReviewScanOptions(30, 6));
+            LiveScene.seedTiles(config.cacheBuster());
+            var plugin = preexisting ? null : loadProductionPlugin(candidate);
+            try {
+                for (var bounds : LiveScene.downloadBounds()) {
+                    var download = new DownloadOsmTask();
+                    var future = edt(() -> download.download(new DownloadParams(), bounds, NullProgressMonitor.INSTANCE));
+                    future.get(20, TimeUnit.SECONDS);
+                    require(!download.isFailed(), "Stock JOSM download failed");
+                }
+                var layer = edt(() -> MainApplication.getLayerManager().getEditLayer());
+                var dataset = layer.getDataSet();
+                require(edt(() -> dataset.getWays().size() == 3 && dataset.getDataSources().size() == 3
+                        && dataset.getDataSources().stream().allMatch(source -> "OpenStreetMap server".equals(source.origin))
+                        && dataset.getWays().stream().allMatch(way -> !way.isModified() && way.getVersion() == 7)),
+                        "Expected generic stock origin and two unchanged highway witness regions and the witness-free middle download");
+                require(api.mapCalls.get() == 3 && api.uncachedMapCalls.get() == 0,
+                        "Expected three stock reads before explicit coverage verification");
+                if (preexisting) plugin = loadProductionPlugin(candidate);
+
+                var imagery = edt(() -> {
+                    var managed = (ManagedHeatmapLayer) ManagedImageryService.applyOrUpdateManagedLayer();
+                    managed.getDisplaySettings().setAutoZoom(false);
+                    managed.setZoomLevel(LiveScene.ZOOM);
+                    MainApplication.getLayerManager().setActiveLayer(layer);
+                    return managed;
+                });
+                Path status = Config.getDirs().getUserDataDirectory(false).toPath()
+                        .resolve("wayheatmaptracer/highway-review-status.bin");
+                var originalHistory = edt(() -> seedLiveHistory(dataset));
+                var original = edt(() -> primitiveStates(dataset));
+                var originalCoverage = edt(() -> List.copyOf(dataset.getDataSources()));
+                var panel = openProductionPanel();
+                var map = edt(MissingHighwayGuiSmokeMain::map);
+                settleLiveDisplay(imagery, map);
+                // Keep the real displayed cache fixed while counting requests attributable to review actions.
+                edt(() -> { imagery.getDisplaySettings().setAutoLoad(false); return null; });
+                settleLiveDisplay(imagery, map);
+                require(edt(() -> hasLabel(panel, "Session-only marks")
+                        && button(panel, "Scan this view").isShowing()
+                        && button(panel, "Verify OSM coverage for this view").isShowing()
+                        && !button(panel, "Prepare imagery").isShowing()),
+                        "Ordinary menu did not open the production session workflow");
+                if (!preexisting) passed(run, Check.LIVE_STOCK_DOWNLOAD_AND_MANAGED_DISPLAY);
+
+                var beforeFirstScan = liveQueries(api);
+                click(panel, "Scan this view");
+                await("unknown OSM until explicitly verified", () -> hasLabel(panel, "OSM coverage unknown")
+                        && hasLabel(panel, "No area assessed") && rowTexts(panel).isEmpty());
+                var afterFirstScan = liveQueries(api);
+                require(afterFirstScan.equals(beforeFirstScan), "Unverified Scan made a request: " + beforeFirstScan + " -> " + afterFirstScan);
+
+                click(panel, "Verify OSM coverage for this view");
+                await("explicit verification preserves the witness-free hole", () -> hasLabel(panel, "OSM coverage partly verified"));
+                var beforeVerifiedScan = liveQueries(api);
+                require(beforeVerifiedScan.osmMap() == 6 && beforeVerifiedScan.osmUncachedMap() == 3
+                        && beforeVerifiedScan.osmCapabilities() == beforeFirstScan.osmCapabilities()
+                        && beforeVerifiedScan.tileTransport() == beforeFirstScan.tileTransport(),
+                        "Only three uncached OSM map reads should have occurred during Verify: " + beforeVerifiedScan);
+                if (!preexisting) passed(run, Check.LIVE_VERIFY_BEFORE_ASSESSMENT);
+
+                click(panel, "Scan this view");
+                await("verified scan completion", () -> hasLabel(panel, "Scan complete"));
+                require(edt(() -> hasLabel(panel, "Scan complete with partial coverage") && hasLabel(panel, "Area assessed")
+                        && hasLabel(panel, "Imagery unavailable") && hasLabel(panel, "OSM coverage unknown")
+                        && matches(rowTexts(panel), "To review", "Missing way", SUSPICIOUS_DEVIATIONS)),
+                        "Expected two ordinary classifications and distinct unassessed areas; "
+                                + edt(() -> rowTexts(panel) + " " + visibleLabels(panel)));
+                var afterVerifiedScan = liveQueries(api);
+                require(afterVerifiedScan.equals(beforeVerifiedScan), "Verified Scan made a request");
+
+                if (!preexisting) {
+                    verifyLiveFindings(run, panel, map);
+                    settleLiveDisplay(imagery, map);
+                    var beforeRescan = liveQueries(api);
+                    require(beforeRescan.osmMap() == afterVerifiedScan.osmMap()
+                            && beforeRescan.osmUncachedMap() == afterVerifiedScan.osmUncachedMap()
+                            && beforeRescan.osmCapabilities() == afterVerifiedScan.osmCapabilities(),
+                            "Navigation or session marks made an OSM request");
+                    click(panel, "Scan this view");
+                    await("session marks and locations survive a manual rescan", () ->
+                            hasLabel(panel, "Scan complete with partial coverage")
+                            && statuses(rowTexts(panel), "Ignored", "Done"));
+                    var afterRescan = liveQueries(api);
+                    require(afterRescan.equals(beforeRescan), "Rescan made a request");
+                    writeLiveRequests(run, "live", beforeFirstScan, afterFirstScan, beforeVerifiedScan, afterVerifiedScan,
+                            Optional.of(beforeRescan), Optional.of(afterRescan));
+                    passed(run, Check.LIVE_NAVIGATION_MARKS_AND_RESCAN);
+                    passed(run, Check.LIVE_SCAN_WITHOUT_REQUESTS);
+                }
+
+                require(edt(() -> MainApplication.getLayerManager().getEditLayer() == layer
+                        && MainApplication.getLayerManager().getLayers().size() == 2
+                        && primitiveStates(dataset).equals(original)
+                        && List.copyOf(dataset.getDataSources()).equals(originalCoverage)
+                        && history().equals(originalHistory)), "Live review changed the edit layer, OSM, or Undo/Redo");
+                require(!Files.exists(status), "Live review created a persistent status file");
+                require(api.unexpectedCalls.get() == 0, "Loopback API received an unexpected endpoint");
+                if (preexisting) {
+                    writeLiveRequests(run, "live-preexisting", beforeFirstScan, afterFirstScan, beforeVerifiedScan, afterVerifiedScan,
+                            Optional.empty(), Optional.empty());
+                    passed(run, Check.LIVE_VERIFY_PREEXISTING_DOWNLOAD);
+                } else {
+                    passed(run, Check.LIVE_EDIT_LAYER_AND_HISTORY_UNCHANGED);
+                }
+            } finally {
+                var loaded = plugin;
+                if (loaded != null) edt(() -> { loaded.destroy(); return null; });
+            }
+        }
+    }
+
+    private static History seedLiveHistory(DataSet data) {
+        var node = data.getPrimitiveById(LiveScene.STANDALONE_NODE_ID, OsmPrimitiveType.NODE);
+        require(node != null, "Stock OSM download did not contain the standalone node");
+        var undo = UndoRedoHandler.getInstance();
+        undo.add(new ChangePropertyCommand(node, "note", "Synthetic history control"));
+        undo.add(new ChangePropertyCommand(node, "note", "Synthetic redo control"));
+        undo.undo();
+        var result = history();
+        require(!result.undo().isEmpty() && !result.redo().isEmpty(), "Expected existing Undo and Redo history");
+        return result;
+    }
+
+    private static WayHeatmapTracerPlugin loadProductionPlugin(Path candidate) throws Exception {
+        return edt(() -> {
+            var plugin = new WayHeatmapTracerPlugin(new PluginInformation(candidate.toFile()));
+            MainApplication.addAndFireMapFrameListener(plugin);
+            return plugin;
+        });
+    }
+
+    private static HighwayReviewDialog openProductionPanel() throws Exception {
+        edt(() -> {
+            var menu = menuItem(item -> item.getAction() instanceof OpenHighwayReviewAction);
+            require(menu.isEnabled(), "Ordinary review menu is disabled with both layers open");
+            menu.doClick(0);
+            MainApplication.getMainFrame().validate();
+            return null;
+        });
+        await("ordinary live review panel", () -> ordinaryPanel().isPresent());
+        return edt(() -> ordinaryPanel().orElseThrow());
+    }
+
+    private static Optional<HighwayReviewDialog> ordinaryPanel() {
+        return descendants(MainApplication.getMap(), HighwayReviewDialog.class).stream()
+                .filter(HighwayReviewDialog::isShowing).findFirst();
+    }
+
+    private static void settleLiveDisplay(ManagedHeatmapLayer imagery, MapView map) throws Exception {
+        edt(() -> { map.zoomTo(LiveScene.viewport()); return null; });
+        await("production layer painted the original native tile across the planned test view", () ->
+                imagery.isVisible() && imagery.getOpacity() > 0
+                && imagery.captureReviewDisplay(map).filter(display ->
+                        display.source().zoom() == LiveScene.ZOOM
+                        && display.tiles().containsKey(LiveScene.address(0, 0))
+                        && !display.tiles().containsKey(LiveScene.address(1, 0))
+                        && display.viewport().area().contains(LiveScene.MISSING_TILE.lon(), LiveScene.MISSING_TILE.lat())
+                        && display.viewport().area().contains(LiveScene.OSM_HOLE.lon(), LiveScene.OSM_HOLE.lat())).isPresent());
+        await("display requests settled", () -> {
+            var stats = ManagedTileRuntime.initializedCoordinator().stats();
+            return stats.queued() == 0 && stats.inFlight() == 0;
+        });
+    }
+
+    private static void verifyLiveFindings(Path run, HighwayReviewDialog panel, MapView map) throws Exception {
+        edt(() -> {
+            setCoverageOverlay(panel, "Scan: OSM coverage unknown");
+            require(overlayColor(map, LiveScene.OSM_HOLE, new Color(50, 120, 255, 80), 0)
+                    && !overlayColor(map, LiveScene.ALIGNED, new Color(50, 120, 255, 80), 0),
+                    "OSM coverage overlay missed the interior gap or included the aligned control");
+            setCoverageOverlay(panel, "Scan: Imagery unavailable");
+            require(overlayColor(map, LiveScene.MISSING_TILE, new Color(50, 120, 255, 80), 0)
+                    && !overlayColor(map, LiveScene.ALIGNED, new Color(50, 120, 255, 80), 0),
+                    "Imagery coverage overlay missed the unavailable tile or included the aligned control");
+            setCoverageOverlay(panel, "Scan: Area assessed");
+            require(overlayColor(map, LiveScene.ALIGNED, new Color(50, 120, 255, 80), 0),
+                    "Aligned negative control was not assessed");
+            setCoverageOverlay(panel, "No coverage overlay");
+            return null;
+        });
+        passed(run, Check.LIVE_COVERAGE_HOLE_AND_MISSING_TILE);
+
+        var robot = new Robot();
+        clickRow(robot, panel, row -> normalize(row).contains("missing way"));
+        await("selected Missing way highlighted the separate ridge", () -> selected(panel, "Missing way")
+                && overlayColor(map, LiveScene.MISSING, Color.MAGENTA, 6));
+        click(panel, "Next");
+        await("Next selected and highlighted the displaced ridge", () -> selected(panel, SUSPICIOUS_DEVIATIONS)
+                && overlayColor(map, LiveScene.DEVIATION, Color.CYAN, 6));
+        passed(run, Check.LIVE_CLASSIFIED_CONTROLS);
+        click(panel, "Ignore");
+        selectAll(panel);
+        await("session Ignore", () -> rowTexts(panel).stream().anyMatch(row -> deviationRow(row) && status(row, "Ignored")));
+        clickRow(robot, panel, row -> normalize(row).contains("missing way"));
+        click(panel, "Done");
+        await("session Done", () -> rowTexts(panel).stream().anyMatch(row ->
+                normalize(row).contains("missing way") && status(row, "Done")));
+    }
+
+    private static void setCoverageOverlay(HighwayReviewDialog panel, String mode) {
+        descendants(panel, JComboBox.class).stream().filter(combo -> combo.getItemCount() > 0
+                && "No coverage overlay".equals(combo.getItemAt(0))).findFirst().orElseThrow().setSelectedItem(mode);
+    }
+
+    private static boolean overlayColor(MapView map, LatLon location, Color color, int tolerance) {
+        var overlay = map.getTemporaryLayers().stream().filter(HighwayReviewDialog.MapHighlight.class::isInstance)
+                .findFirst().orElseThrow();
+        var point = map.getPoint(location);
+        var image = new BufferedImage(map.getWidth(), map.getHeight(), BufferedImage.TYPE_INT_ARGB);
+        var g = image.createGraphics();
+        try { overlay.paint(g, map, map.getRealBounds()); } finally { g.dispose(); }
+        for (int y = Math.max(0, point.y - tolerance); y <= Math.min(image.getHeight() - 1, point.y + tolerance); y++) {
+            for (int x = Math.max(0, point.x - tolerance); x <= Math.min(image.getWidth() - 1, point.x + tolerance); x++) {
+                Color actual = new Color(image.getRGB(x, y), true);
+                if (actual.getAlpha() == color.getAlpha() && Math.abs(actual.getRed() - color.getRed()) <= 2
+                        && Math.abs(actual.getGreen() - color.getGreen()) <= 2 && Math.abs(actual.getBlue() - color.getBlue()) <= 2) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static LiveQueries liveQueries(LiveMapApi api) {
+        return new LiveQueries(api.mapCalls.get(), api.uncachedMapCalls.get(), api.capabilitiesCalls.get(),
+                ManagedTileRuntime.initializedCoordinator().stats().transportExecutions());
+    }
+
+    private record LiveQueries(int osmMap, int osmUncachedMap, int osmCapabilities, long tileTransport) {
+        String json() {
+            return String.format("{\"osmMap\":%d,\"osmUncachedMap\":%d,\"osmCapabilities\":%d,\"tileTransport\":%d}",
+                    osmMap, osmUncachedMap, osmCapabilities, tileTransport);
+        }
+    }
+
+    private static void writeLiveRequests(Path run, String phase, LiveQueries beforeInitialScan,
+            LiveQueries afterInitialScan, LiveQueries beforeScan, LiveQueries afterScan,
+            Optional<LiveQueries> beforeRescan, Optional<LiveQueries> afterRescan) throws IOException {
+        var json = new StringBuilder("{\"beforeUnverifiedScan\":").append(beforeInitialScan.json())
+                .append(",\"afterUnverifiedScan\":").append(afterInitialScan.json())
+                .append(",\"beforeVerifiedScan\":").append(beforeScan.json())
+                .append(",\"afterVerifiedScan\":").append(afterScan.json());
+        beforeRescan.ifPresent(counts -> json.append(",\"beforeRescan\":").append(counts.json()));
+        afterRescan.ifPresent(counts -> json.append(",\"afterRescan\":").append(counts.json()));
+        Files.writeString(run.resolve(phase + "-requests.json"), json.append('}').toString());
     }
 
     private static java.util.Map<String, String> dialogPreferences() {
@@ -611,7 +891,7 @@ public final class MissingHighwayGuiSmokeMain {
                     .map(JDialog.class::cast).findFirst().orElseThrow();
             var pane = descendants(dialog, JOptionPane.class).get(0);
             var message = pane.getMessage().toString();
-            require(message.contains(scope) && message.contains("Affected saved areas: " + count),
+            require(message.contains(scope) && message.lines().anyMatch(line -> line.equals("Affected areas: " + count)),
                     "Reset confirmation did not disclose the expected scope and count");
             pane.setValue(JOptionPane.OK_OPTION);
             return null;
@@ -749,6 +1029,11 @@ public final class MissingHighwayGuiSmokeMain {
         return normalize(row).startsWith(normalize(status));
     }
 
+    private static List<String> visibleLabels(Container parent) {
+        return descendants(parent, JLabel.class).stream().filter(JLabel::isShowing).map(JLabel::getText)
+                .filter(label -> label != null && !label.isBlank()).toList();
+    }
+
     private static boolean hasLabel(Container parent, String fragment) {
         String expected = normalize(fragment);
         return descendants(parent, JLabel.class).stream()
@@ -855,7 +1140,16 @@ public final class MissingHighwayGuiSmokeMain {
                     .append(Files.isRegularFile(run.resolve(check.name())) ? "PASS" : "REQUIRED_NOT_PASSED")
                     .append("\"}");
         }
-        summary.append("\n  ]\n}\n");
+        summary.append("\n  ],\n  \"liveRequests\":{");
+        first = true;
+        for (String phase : List.of("live", "live-preexisting")) {
+            Path counts = run.resolve(phase + "-requests.json");
+            if (!Files.isRegularFile(counts)) continue;
+            if (!first) summary.append(',');
+            first = false;
+            summary.append("\n    \"").append(phase).append("\":").append(Files.readString(counts));
+        }
+        summary.append("\n  }\n}\n");
         Path temporary = Files.createTempFile(path.getParent(), "smoke-receipt-", ".json");
         Files.writeString(temporary, summary);
         Files.move(temporary, path, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
@@ -877,6 +1171,164 @@ public final class MissingHighwayGuiSmokeMain {
 
     private record Session(WayHeatmapTracerPlugin plugin, HighwayReviewDialog panel) { }
     private record ExistingShortcut(Shortcut shortcut, AbstractAction action) { }
+
+    /** One native tile contains separated controls; the east tile is intentionally unseeded. */
+    private static final class LiveScene {
+        private static final int ZOOM = 15;
+        private static final int TILE_X = (1 << (ZOOM - 1)) + 2;
+        private static final int TILE_Y = 9500;
+        private static final int STANDALONE_NODE_ID = 9091;
+        private static final double RIDGE_Y = 257.5;
+        private static final LatLon MISSING = point(139, RIDGE_Y);
+        private static final LatLon DEVIATION = point(258, RIDGE_Y);
+        private static final LatLon ALIGNED = point(421, RIDGE_Y);
+        private static final LatLon OSM_HOLE = point(329, RIDGE_Y);
+        private static final LatLon MISSING_TILE = point(550, RIDGE_Y);
+        // Eight native pixels here are about 9.5 m, between the 6 m explanation
+        // tolerance and 12 m comparison radius. Only the first road has its own ridge.
+        private static final double ROAD_OFFSET = 8;
+        private static final List<Road> ROADS = List.of(new Road(901, 139, RIDGE_Y + ROAD_OFFSET),
+                new Road(902, 258, RIDGE_Y + ROAD_OFFSET), new Road(903, 421, RIDGE_Y));
+
+        private record Road(int id, int x, double y) {
+            LatLon start() { return point(x - 51, y); }
+            LatLon end() { return point(x + 51, y); }
+        }
+
+        static ManagedTileAddress address(int dx, int dy) {
+            return new ManagedTileAddress("all", "hot", ZOOM, TILE_X + dx, TILE_Y + dy);
+        }
+
+        static List<Bounds> downloadBounds() {
+            return List.of(bounds(73, 321, 190, 340), bounds(321, 337, 190, 340), bounds(337, 580, 190, 340));
+        }
+
+        static Bounds viewport() { return bounds(42, 600, 165, 365); }
+
+        private static Bounds bounds(int left, int right, int top, int bottom) {
+            return new Bounds(point(left, bottom), point(right, top));
+        }
+
+        private static LatLon point(double x, double y) {
+            double grid = (1 << ZOOM) * (double) TILE;
+            double worldX = TILE_X * (double) TILE + x;
+            double worldY = TILE_Y * (double) TILE + y;
+            return new LatLon(Math.toDegrees(Math.atan(Math.sinh(Math.PI * (1 - 2 * worldY / grid)))),
+                    worldX / grid * 360 - 180);
+        }
+
+        private static void ridge(BufferedImage image, int centerX, double centerY) {
+            int left = centerX - 40;
+            int right = centerX + 40;
+            for (int y = (int) centerY - 3; y <= (int) centerY + 3; y++) {
+                for (int x = left - 3; x <= right + 3; x++) {
+                    double distance = Math.hypot(x - Math.max(left, Math.min(x, right)), y + .5 - centerY);
+                    int intensity = (int) Math.round(255 * Math.max(0, 1 - distance / 2.1));
+                    image.setRGB(x, y, intensity * 0x010101);
+                }
+            }
+        }
+
+        static void seedTiles(long generation) throws IOException {
+            var cache = new ManagedTileCache(PluginDirectories.ensurePluginDataDirectory().toPath()
+                    .resolve("managed-source-tile-cache"), new TileDecoderClassifier());
+            for (int y = -1; y <= 1; y++) {
+                for (int x = -1; x <= 2; x++) {
+                    if (x == 1 && y == 0) continue;
+                    var image = new BufferedImage(TILE, TILE, BufferedImage.TYPE_INT_RGB);
+                    if (x == 0 && y == 0) {
+                        ROADS.forEach(road -> ridge(image, road.x(), RIDGE_Y));
+                        ridge(image, ROADS.get(0).x(), ROADS.get(0).y());
+                    }
+                    var path = cache.path(new ManagedTileGeneration(generation), address(x, y));
+                    Files.createDirectories(path.getParent());
+                    require(ImageIO.write(image, "png", path.toFile()), "Could not write synthetic cache tile");
+                }
+            }
+        }
+
+        static byte[] osmXml(Bounds bounds) {
+            var xml = new StringBuilder("<osm version=\"0.6\" generator=\"public-live-review-smoke\">")
+                .append("<bounds origin=\"OpenStreetMap server\" minlat=\"").append(bounds.getMinLat())
+                .append("\" minlon=\"").append(bounds.getMinLon()).append("\" maxlat=\"").append(bounds.getMaxLat())
+                .append("\" maxlon=\"").append(bounds.getMaxLon()).append("\"/>");
+            // Stock JOSM keeps a data source for a nonempty download. A standalone
+            // node makes the middle rectangle nonempty without supplying a highway witness.
+            if (bounds.contains(OSM_HOLE)) appendNode(xml, STANDALONE_NODE_ID, OSM_HOLE);
+            for (var road : ROADS) {
+                var a = road.start();
+                var b = road.end();
+                if (a.lat() < bounds.getMinLat() || a.lat() > bounds.getMaxLat()
+                        || a.lon() > bounds.getMaxLon() || b.lon() < bounds.getMinLon()) continue;
+                appendNode(xml, road.id() * 10 + 1, a);
+                appendNode(xml, road.id() * 10 + 2, b);
+                xml.append("<way id=\"").append(road.id()).append("\" version=\"7\"><nd ref=\"")
+                        .append(road.id() * 10 + 1).append("\"/><nd ref=\"").append(road.id() * 10 + 2)
+                        .append("\"/><tag k=\"highway\" v=\"path\"/></way>");
+            }
+            return xml.append("</osm>").toString().getBytes(StandardCharsets.UTF_8);
+        }
+
+        private static void appendNode(StringBuilder xml, int id, LatLon location) {
+            xml.append("<node id=\"").append(id).append("\" version=\"4\" lat=\"").append(location.lat())
+                    .append("\" lon=\"").append(location.lon()).append("\"/>");
+        }
+    }
+
+    private static final class LiveMapApi implements AutoCloseable {
+        private final HttpServer server;
+        private final AtomicInteger mapCalls = new AtomicInteger();
+        private final AtomicInteger uncachedMapCalls = new AtomicInteger();
+        private final AtomicInteger capabilitiesCalls = new AtomicInteger();
+        private final AtomicInteger unexpectedCalls = new AtomicInteger();
+
+        LiveMapApi() throws IOException {
+            server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            server.createContext("/", this::handle);
+            server.start();
+        }
+
+        String url() { return "http://127.0.0.1:" + server.getAddress().getPort() + "/api"; }
+
+        private void handle(HttpExchange exchange) throws IOException {
+            try (exchange) {
+                var path = exchange.getRequestURI().getPath();
+                var query = exchange.getRequestURI().getQuery();
+                byte[] content;
+                if (path.equals("/api/capabilities") || path.equals("/api/0.6/capabilities")) {
+                    capabilitiesCalls.incrementAndGet();
+                    content = """
+                            <osm version="0.6"><api><version minimum="0.6" maximum="0.6"/>
+                            <area maximum="0.25"/><status database="online" api="online" gpx="online"/>
+                            </api></osm>
+                            """.getBytes(StandardCharsets.UTF_8);
+                } else if (path.equals("/api/0.6/map") && query != null && query.startsWith("bbox=")) {
+                    String[] edges = query.substring(5).split(",");
+                    if (edges.length != 4) {
+                        unexpectedCalls.incrementAndGet();
+                        exchange.sendResponseHeaders(400, -1);
+                        return;
+                    }
+                    var bounds = new Bounds(Double.parseDouble(edges[1]), Double.parseDouble(edges[0]),
+                            Double.parseDouble(edges[3]), Double.parseDouble(edges[2]));
+                    mapCalls.incrementAndGet();
+                    if ("no-cache".equals(exchange.getRequestHeaders().getFirst("Cache-Control"))) {
+                        uncachedMapCalls.incrementAndGet();
+                    }
+                    content = LiveScene.osmXml(bounds);
+                } else {
+                    unexpectedCalls.incrementAndGet();
+                    exchange.sendResponseHeaders(404, -1);
+                    return;
+                }
+                exchange.getResponseHeaders().set("Content-Type", "text/xml");
+                exchange.sendResponseHeaders(200, content.length);
+                exchange.getResponseBody().write(content);
+            }
+        }
+
+        @Override public void close() { server.stop(0); }
+    }
 
     /** Two small downloaded rectangles comfortably inside separate native tiles. */
     private record Scene(int tileX, boolean hasNearbyRoad) {

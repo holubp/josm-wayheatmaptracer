@@ -310,36 +310,36 @@ The shortcut keys below are requested defaults. JOSM may reassign a conflict or 
 
 ### Missing Highway Review
 
-To try the review workflow, start JOSM with no layers and choose
-**More tools → Open missing-highway sample**. Click **Scan for missing
-paths**. The generated example includes both finding types and runs the
-same scanner as the review panel. Try navigation and status changes, then
-close the generated layer to leave. Sample decisions last for that visit.
+With an editable OSM layer and one visible managed heatmap, open
+**More tools → Missing Highway Review** in Web Mercator. Click **Scan this
+view** to review the current map viewport using the heatmap tiles already
+displayed. If OSM coverage is unknown, click **Verify OSM coverage for this
+view**, then scan again. Verification reads the active OSM API and compares
+its response with the open layer. It leaves the edit layer unchanged.
+Imagery gaps, unverified OSM and areas without enough comparison context
+appear as separate coverage reasons. Wait for more imagery to load normally
+and click Scan again to include it.
 
-Open **More tools → Missing Highway Review** with an editable OSM layer.
-The panel uses the layer's recorded downloaded areas, including areas
-outside the viewport. **Prepare imagery** optionally acquires authorized tiles.
-**Scan for missing paths** immediately scans available local originals, even
-while preparation is running. Partial scans mark missing imagery as unassessed;
-an empty cache is reported explicitly. Click Scan again to use newly arrived tiles.
-Findings show possible **Missing way** and **Suspicious deviations**. Select
-a row to centre the map and see the evidence. Adjust **Minimum outside
-length (m)** and **Highway tolerance (m)** for the area you are reviewing.
+**Missing way** identifies a sustained ridge with no plausible mapped
+highway, or a separate ridge where the nearby highway has its own support.
+**Suspicious deviations** identify a sustained displaced ridge that may
+correspond to the mapped highway. Select a row to
+centre the map and see the evidence. Adjust **Minimum outside length (m)**
+and **Highway tolerance (m)** for the area you are reviewing. **Ignore**,
+**Done**, and **To review** update geographic marks for the current session.
+The review leaves OSM data and Undo/Redo history intact.
 
-Use **Ignore**, **Done**, and **To review** to record decisions for the
-geographic area. Decisions persist locally across scans and restarts. The
-reset buttons clear decisions within the active downloaded area or across
-all areas. The review workflow leaves OSM data and Undo/Redo history intact.
 Use **Alt+Shift+Right** and **Alt+Shift+Left** to navigate, **Alt+Shift+I**
 to ignore a finding, and **Alt+Shift+E** to mark it done. The shortcuts
-work when the review panel is open and has focus or the map has focus.
-JOSM keeps any existing assignment. You can change the review shortcuts
-in JOSM's shortcut settings.
+work with focus on the review panel or map. JOSM keeps existing assignments.
+You can change the review shortcuts in JOSM's shortcut settings.
 
-In this release candidate, **Prepare imagery** and live scanning remain
-unavailable. They require an authorized imagery source and verified
-complete OSM coverage. You can open the panel and test ordinary tracing in
-the same JOSM session.
+**Prepare imagery** belongs to the separate downloaded-area workflow for a
+source that permits background acquisition. The ordinary viewport scan uses
+displayed originals. With no layers open, choose **More tools → Open
+missing-highway sample** to try both finding types without an account or
+editable data. Click **Scan for missing paths** in the sample. Its decisions
+last for that visit. Close the generated layer to leave.
 
 ## Debugging And Reporting Bad Slides
 

@@ -1,5 +1,65 @@
 # G011 execution checkpoint
 
+## 2026-12-09 ordinary viewport candidate
+
+The maintainer approved reviewing already displayed originals while retaining
+session-only geographic decisions. The [updated review design](../specs/2026-12-06-missing-highway-review-design.md#scanning-the-open-map)
+supersedes the historical RC1 blocker below for this scope. The prepared
+workflow still has its own authorization for acquisition and persistence.
+
+The exact pinned Linux JOSM 19555 API inspection and ordinary stock download
+probe found the same public source event and bounds for a parsed import and
+a completed download. `DownloadParams` has no destination parameter.
+`DataSourceChangeEvent` carries the old and new source sets after both
+operations. `PostDownloadHandler` is per task. The ordinary
+panel therefore uses **Verify OSM coverage for this view** to reconcile
+bounded results from the active API with the open layer. **Scan this view**
+uses the session receipt and reads the displayed originals without making
+an OSM or imagery request. **Prepare imagery** remains in the separate
+authorized workflow. **Open missing-highway sample** runs the generated
+example in an isolated visit.
+
+### Packaged headed evidence
+
+The local `build/libs/wayheatmaptracer.jar` is an installable 0.23.0-rc.2
+candidate for JOSM 19555. Its SHA-256 is
+`caa1faf3a84486a0a2bdb946d1c7aefe8e72705c7448e0be08a69d362e37efd9`.
+The pinned host SHA-256 is
+`d2e2310e24fdf8f4b2d18094997446e443d5894e86f6eeac27a4241bad40338e`.
+The local Gradle `missingHighwayGuiSmoke` run passed all 28 checks in
+headed JOSM, including the 20 previous checks. The receipt is
+`build/reports/missing-highway-gui-smoke/summary.json` in the
+`build/worktrees/g011-live-view` checkout.
+
+The two new phases open editable OSM through three stock map requests to a
+loopback API and paint a production-managed heatmap from generated PNGs in
+the ordinary source cache. The second phase opens the plugin after the
+downloads. Both make three additional uncached OSM map requests only on
+Verify. Each records 3 → 3 OSM map requests on the initial Scan and 6 → 6
+on the verified Scan. The main phase also records 6 → 6 on rescan. The
+capabilities count remains 1 and the offline managed transport count
+remains 29 across these actions in both phases. The display triggered those
+offline cache misses while settling. External imagery requests were disabled.
+
+The assessed aligned highway produced no finding. Separate coloured
+overlays appeared at the supported missing ridge and the displaced ridge,
+and the coverage overlays located the witness-free OSM rectangle and the
+unavailable imagery tile. Select, Next, Ignore and Done behaved as expected.
+Rescan retained the session marks. The open layer, OSM data, and existing
+Undo/Redo entries were unchanged. The ordinary path created no persisted
+review status file.
+
+The focused pinned suite passed 175 cases in 17 suites with no failures or
+skips when run headed. The existing native-zoom test had reproduced a
+cleanup race when a non-fixture fallback tile began writing to its
+temporary directory during teardown. The fixture now serves PNG originals
+for its two loaded controls. The native zoom and offscreen paint
+assertions still run.
+
+Hosted public regression and timing use the established CI route. The
+maintainer’s live field trial with their own open layers remains pending.
+The headed fixture establishes product integration on the pinned host.
+
 **Approved independent scan:** Optional preparation and a manual local scan now have separate lifecycles. The scan reads one inventory of authorized local originals and reports missing coverage without waiting for a download. A new click is required to include later imagery. [Implementation and evidence](2026-12-09-g011-independent-local-scan.md). The previous deferred scan behavior is superseded. Tests reproduced the old wait, an idle false empty-cache label and an invalid generation publishing an empty result. Final local verification passed 161 tests across 13 suites and all 19 headed JOSM 19555 checks. The approved production diff SHA-256 is `c9c6bf6ad1319522bba04de6333fc6e943064c42f6401fa34072ee8591ec8082` relative to `d3f6ec3b`, restricted to `src`. Verified JAR SHA-256 `074b1da646e19e21e3e7cd4fda6d82764ba46bed69f63c3e00c65face1fc25e4`, headed receipt `build/reports/missing-highway-gui-smoke/summary.json` in integration. Full public qualification was not rerun. Live source authorization, verified OSM coverage and the mapper trial are still open.
 
 **2026-12-09 resumption:** The goal was reactivated. [RC1 tag validation](https://github.com/holubp/josm-wayheatmaptracer/actions/runs/47758597431) also passed on `ce86aa03`. The exact release remains available. No new imagery authorization, OSM coverage design decision or mapper evidence was supplied with reactivation. The live release gates below still apply. Final 0.22.0 and 0.23.0-rc.1 are both published.
