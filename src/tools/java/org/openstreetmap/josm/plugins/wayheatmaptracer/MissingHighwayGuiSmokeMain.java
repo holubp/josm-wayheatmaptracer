@@ -437,14 +437,13 @@ public final class MissingHighwayGuiSmokeMain {
                 if (!preexisting) passed(run, Check.LIVE_STOCK_DOWNLOAD_AND_MANAGED_DISPLAY);
 
                 var beforeFirstScan = liveQueries(api);
-                click(panel, "Scan this view");
-                await("unknown OSM until explicitly verified", () -> hasLabel(panel, "OSM coverage unknown")
-                        && hasLabel(panel, "No area assessed") && rowTexts(panel).isEmpty());
+                assertBareScanDoesNotRepaint(map, panel);
                 var afterFirstScan = liveQueries(api);
                 require(afterFirstScan.equals(beforeFirstScan), "Unverified Scan made a request: " + beforeFirstScan + " -> " + afterFirstScan);
 
                 click(panel, "Verify OSM coverage for this view");
-                await("explicit verification preserves the witness-free hole", () -> hasLabel(panel, "OSM coverage partly verified"));
+                await("explicit verification identifies the witness-free hole", () -> hasLabel(panel, "OSM coverage partly verified")
+                        && hasLabel(panel, "unchanged mapped highway node"));
                 var beforeVerifiedScan = liveQueries(api);
                 require(beforeVerifiedScan.osmMap() == 6 && beforeVerifiedScan.osmUncachedMap() == 3
                         && beforeVerifiedScan.osmCapabilities() == beforeFirstScan.osmCapabilities()
@@ -494,6 +493,8 @@ public final class MissingHighwayGuiSmokeMain {
                             Optional.of(beforeRescan), Optional.of(afterRescan));
                     passed(run, Check.LIVE_NAVIGATION_MARKS_AND_RESCAN);
                     passed(run, Check.LIVE_SCAN_WITHOUT_REQUESTS);
+                    assertNarrowLiveCoverage(imagery, map, panel);
+                    assertRevokedLiveCoverage(api, imagery, map, panel);
                 }
 
                 require(edt(() -> MainApplication.getLayerManager().getEditLayer() == layer
@@ -515,6 +516,66 @@ public final class MissingHighwayGuiSmokeMain {
                 if (loaded != null) edt(() -> { loaded.destroy(); return null; });
             }
         }
+    }
+
+    private static void assertBareScanDoesNotRepaint(MapView map, HighwayReviewDialog panel) throws Exception {
+        var repaints = new AtomicInteger();
+        MapView.RepaintListener listener = (delay, x, y, width, height) -> repaints.incrementAndGet();
+        edt(() -> {
+            map.addRepaintListener(listener);
+            button(panel, "Scan this view").doClick(0);
+            return null;
+        });
+        try {
+            await("unknown OSM until explicitly verified", () -> hasLabel(panel, "OSM coverage unknown")
+                    && hasLabel(panel, "No area assessed") && rowTexts(panel).isEmpty()
+                    && !button(panel, "Cancel scan").isEnabled());
+            require(repaints.get() == 0, "Bare Scan requested " + repaints.get() + " MapView repaints");
+        } finally {
+            edt(() -> { map.removeRepaintListener(listener); return null; });
+        }
+    }
+
+    private static void assertNarrowLiveCoverage(ManagedHeatmapLayer imagery, MapView map,
+            HighwayReviewDialog panel) throws Exception {
+        var witness = LiveScene.ROADS.get(2).end();
+        edt(() -> { map.zoomTo(LiveScene.bounds(471, 473, 256, 259)); return null; });
+        await("painted narrow view includes the unchanged highway endpoint", () ->
+                imagery.captureReviewDisplay(map).filter(display ->
+                        display.viewport().area().contains(witness.lon(), witness.lat())
+                        && display.tiles().containsKey(LiveScene.address(0, 0))).isPresent());
+        click(panel, "Verify OSM coverage for this view");
+        await("verified narrow view", () -> hasLabel(panel, "OSM coverage verified for this view"));
+        click(panel, "Scan this view");
+        await("narrow view is entirely comparison margin", () -> hasLabel(panel, "Boundary margin")
+                && hasLabel(panel, "Widen the view") && !hasLabel(panel, "Scan complete"));
+
+        settleLiveDisplay(imagery, map);
+        click(panel, "Scan this view");
+        await("wider verified view restores assessment and retained marks", () ->
+                hasLabel(panel, "Area assessed") && hasLabel(panel, "Scan complete with partial coverage")
+                && rowTexts(panel).stream().anyMatch(row -> normalize(row).contains("missing way") && status(row, "Done")));
+    }
+
+    private static void assertRevokedLiveCoverage(LiveMapApi api, ManagedHeatmapLayer imagery, MapView map,
+            HighwayReviewDialog panel) throws Exception {
+        edt(() -> { rows(panel).setSelectedIndex(0); return null; });
+        await("selected assessed row can be marked", () -> button(panel, "Done").isEnabled());
+        settleLiveDisplay(imagery, map);
+        api.addUnexplainedHighway = true;
+        click(panel, "Verify OSM coverage for this view");
+        await("reverification revokes old assessments", () -> hasLabel(panel, "Download the visible area from the active OSM API")
+                && hasLabel(panel, "Results stale") && !button(panel, "Done").isEnabled()
+                && !button(panel, "Ignore").isEnabled() && !button(panel, "To review").isEnabled()
+                && rowTexts(panel).stream().noneMatch(row -> normalize(row).contains("missing way") || deviationRow(row)));
+        click(panel, "Scan this view");
+        await("fresh scan keeps session decisions while removing revoked evidence", () -> {
+            var marks = rowTexts(panel);
+            return !button(panel, "Cancel scan").isEnabled() && !hasLabel(panel, "Results stale")
+                    && marks.size() == 2 && marks.stream().anyMatch(row -> status(row, "Done"))
+                    && marks.stream().anyMatch(row -> status(row, "Ignored"))
+                    && marks.stream().noneMatch(row -> normalize(row).contains("missing way") || deviationRow(row));
+        });
     }
 
     private static History seedLiveHistory(DataSet data) {
@@ -1261,7 +1322,7 @@ public final class MissingHighwayGuiSmokeMain {
             }
         }
 
-        static byte[] osmXml(Bounds bounds) {
+        static byte[] osmXml(Bounds bounds, boolean addUnexplainedHighway) {
             var xml = new StringBuilder("<osm version=\"0.6\" generator=\"public-live-review-smoke\">")
                 .append("<bounds origin=\"OpenStreetMap server\" minlat=\"").append(bounds.getMinLat())
                 .append("\" minlon=\"").append(bounds.getMinLon()).append("\" maxlat=\"").append(bounds.getMaxLat())
@@ -1280,6 +1341,11 @@ public final class MissingHighwayGuiSmokeMain {
                         .append(road.id() * 10 + 1).append("\"/><nd ref=\"").append(road.id() * 10 + 2)
                         .append("\"/><tag k=\"highway\" v=\"path\"/></way>");
             }
+            if (addUnexplainedHighway && bounds.contains(MISSING)) {
+                appendNode(xml, 9041, MISSING);
+                appendNode(xml, 9042, point(159, RIDGE_Y));
+                xml.append("<way id=\"904\" version=\"1\"><nd ref=\"9041\"/><nd ref=\"9042\"/><tag k=\"highway\" v=\"path\"/></way>");
+            }
             return xml.append("</osm>").toString().getBytes(StandardCharsets.UTF_8);
         }
 
@@ -1295,6 +1361,7 @@ public final class MissingHighwayGuiSmokeMain {
         private final AtomicInteger uncachedMapCalls = new AtomicInteger();
         private final AtomicInteger capabilitiesCalls = new AtomicInteger();
         private final AtomicInteger unexpectedCalls = new AtomicInteger();
+        private volatile boolean addUnexplainedHighway;
 
         LiveMapApi() throws IOException {
             server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -1329,7 +1396,7 @@ public final class MissingHighwayGuiSmokeMain {
                     if ("no-cache".equals(exchange.getRequestHeaders().getFirst("Cache-Control"))) {
                         uncachedMapCalls.incrementAndGet();
                     }
-                    content = LiveScene.osmXml(bounds);
+                    content = LiveScene.osmXml(bounds, addUnexplainedHighway);
                 } else {
                     unexpectedCalls.incrementAndGet();
                     exchange.sendResponseHeaders(404, -1);

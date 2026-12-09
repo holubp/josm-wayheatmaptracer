@@ -504,6 +504,7 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
             }
             verification = null;
             liveNotice = message;
+            controller.invalidateLiveCoverage(binding.captured().display().viewport());
         } catch (RuntimeException unavailable) {
             verification = null;
             liveNotice = tr("OSM verification could not be saved for this session. Try verification again.");
@@ -516,8 +517,10 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
             return tr("OSM coverage verified for this view. Click Scan this view.");
         String prefix = result.verified().area().isEmpty() ? tr("OSM coverage unverified.") : tr("OSM coverage partly verified.");
         String steps = result.issues().stream().map(ReviewOsmCoverage.Issue::reason).distinct().map(reason -> switch (reason) {
-            case NO_RECORDED_COVERAGE, NO_MATCHING_OSM_EVIDENCE, UNEXPLAINED_HIGHWAY ->
+            case NO_RECORDED_COVERAGE, UNEXPLAINED_HIGHWAY ->
                 tr("Download the visible area from the active OSM API and verify again.");
+            case NO_MATCHING_OSM_EVIDENCE ->
+                tr("The download origin cannot be confirmed. Include an unchanged mapped highway node in the area you verify, or leave it unassessed.");
             case ZOOM_IN -> tr("Zoom in and verify again.");
             case WRONG_SERVER -> tr("Use the OSM API configured for this data and verify again.");
             case TRANSFER_FAILED, INCOMPLETE_RESPONSE -> tr("Check the OSM API connection and verify again.");

@@ -8,6 +8,7 @@ RC19 adds the source-bound B V2 kernel and canonical closed-way handling.
 The Corridor A retained-row overlay adds an explicit detached-only secant stride.
 The diagnostics overlay retains B preparation refusals without changing its debits.
 RC21 uses exact grouped membership for large decision regions.
+G011 suppresses review display bookkeeping during the existing offscreen paint.
 """
 import hashlib
 import pathlib
@@ -87,6 +88,11 @@ SERVICE_DIR = "src/main/java/org/openstreetmap/josm/plugins/wayheatmaptracer/ser
 R8_REVIEWED_CORRIDOR_A_SAMPLER_SHA256 = {
     f"{SERVICE_DIR}/RenderedHeatmapSampler.java":
         "cf1da332a1dfeeb97df4a678942dabd4605ba020bf3bddc39d39f7539da84020",
+}
+G011_REVIEWED_OFFSCREEN_DISPLAY_SHA256 = {
+    # 3bf9d52f preserves the same offscreen layer paint while suppressing review display receipts.
+    f"{SERVICE_DIR}/RenderedHeatmapSampler.java":
+        "23fac6ac3488340053bb81d48231bc41b7d1f2fb996d237441c2291bd7d86226",
 }
 G004_REVIEWED_LEGACY_CAPTURE_SHA256 = {
     # a0abe733: controller-reviewed native viewport/producer/repeat authority since
@@ -280,7 +286,7 @@ def expected_b_sources():
 def expected_legacy_sources():
     return {
         **LEGACY_SHA256, **G004_REVIEWED_LEGACY_CAPTURE_SHA256, **RC19_REVIEWED_CLOSED_WAY_SHA256,
-        **R8_REVIEWED_CORRIDOR_A_SAMPLER_SHA256,
+        **R8_REVIEWED_CORRIDOR_A_SAMPLER_SHA256, **G011_REVIEWED_OFFSCREEN_DISPLAY_SHA256,
     }
 
 
@@ -334,6 +340,7 @@ class ReleasedSourceFreezeTest(unittest.TestCase):
         self.assertTrue(set(RC19_REVIEWED_CLOSED_WAY_SHA256) <= set(LEGACY_SHA256))
         self.assertEqual({f"{SERVICE_DIR}/RenderedHeatmapSampler.java"}, set(R8_REVIEWED_CORRIDOR_A_SAMPLER_SHA256))
         self.assertTrue(set(R8_REVIEWED_CORRIDOR_A_SAMPLER_SHA256) <= set(LEGACY_SHA256))
+        self.assertEqual(set(R8_REVIEWED_CORRIDOR_A_SAMPLER_SHA256), set(G011_REVIEWED_OFFSCREEN_DISPLAY_SHA256))
         self.assert_bytes(expected_legacy_sources())
 
     def test_guard_rejects_mutated_reviewed_g004_legacy_capture_files(self):
@@ -347,7 +354,7 @@ class ReleasedSourceFreezeTest(unittest.TestCase):
     def test_guard_rejects_mutated_rc19_ring_safety(self):
         self.assert_legacy_guard_rejects_mutation(f"{SERVICE_DIR}/LegacyFinalPreviewSafety.java")
 
-    def test_guard_rejects_mutated_r8_detached_sampler_overlay(self):
+    def test_guard_rejects_mutated_reviewed_rendered_sampler(self):
         self.assert_legacy_guard_rejects_mutation(f"{SERVICE_DIR}/RenderedHeatmapSampler.java")
 
     def assert_legacy_guard_rejects_mutation(self, relative_path):

@@ -597,6 +597,36 @@ class HighwayReviewControllerTest {
         }
     }
 
+    @Test void aBlankScanWithOnlyBoundaryMarginRemainsUnassessed() throws Exception {
+        var classifier = new TileDecoderClassifier();
+        var cache = new ManagedTileCache(directory.resolve("live-tiles"), classifier);
+        try (var coordinator = new TileFetchCoordinator((request, credentials) -> {
+            throw new AssertionError("Unexpected transport");
+        }, cache, classifier, TileReliabilityPolicy.defaults())) {
+            coordinator.updateActiveGeneration(SOURCE.generation());
+            cache.write(cacheRequest(LEFT, TileCachePolicy.USE_CACHE), blankPng());
+            startLiveController(new ManagedReviewRasterReader(coordinator));
+            var registration = new ReviewRasterRegistration("EPSG:3857", 0, 0);
+            var narrow = new Footprint(new Area(new Rectangle2D.Double(.001, -.003, .00002, .002)));
+            controller.requestLiveScan(context(layer, SOURCE, narrow, 1), registration, (context, reader, token) -> {
+                var identity = reader.identify(SOURCE, LEFT, token).orElseThrow();
+                return new ReviewScanInput(SOURCE, options(), narrow, empty(), empty(), empty(), narrow, empty(),
+                        Optional.of(HighwayGapDetector.comparisonSupport(options())), List.of(),
+                        Set.of(LEFT), Map.of(LEFT, identity), "verified-strip");
+            }, () -> true, () -> true, new DataSet());
+            runWorker();
+            assertEquals(ScanState.PARTIAL, controller.view().scanState());
+            assertMask(narrow, controller.view().coverage().get(ReviewScanResult.Coverage.BOUNDARY_MARGIN));
+            assertTrue(controller.view().coverage().get(ReviewScanResult.Coverage.ASSESSED).area().isEmpty());
+
+            requestLive(context(layer, SOURCE, LEFT_AREA, 1), registration, LEFT_AREA, Set.of(LEFT), Set.of(LEFT), () -> true);
+            runWorker();
+            assertEquals(ScanState.COMPLETE, controller.view().scanState());
+            assertFalse(controller.view().coverage().get(ReviewScanResult.Coverage.ASSESSED).area().isEmpty());
+            assertTrue(controller.view().rows().isEmpty());
+        }
+    }
+
     @Test void livePublicationRechecksTheOsmRevisionInsideTheRasterLease() {
         var current = new java.util.concurrent.atomic.AtomicBoolean(true);
         var released = new java.util.concurrent.atomic.AtomicBoolean();

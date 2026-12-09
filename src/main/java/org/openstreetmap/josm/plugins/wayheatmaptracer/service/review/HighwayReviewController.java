@@ -405,6 +405,16 @@ public final class HighwayReviewController implements AutoCloseable {
         }
     }
 
+    /** Clears scan authority after replacement OSM verification intersects the assessed scan scope. */
+    public void invalidateLiveCoverage(Footprint replaced) {
+        if (closed || !live || published == null || !intersects(replaced.area(), published.footprint())) return;
+        published = null;
+        selection = null;
+        heldReset = null;
+        stale = true;
+        emit();
+    }
+
     private Outcome runScan(Attempt attempt) {
         Context frozen = attempt.context();
         ScanSource source = frozen.source().orElseThrow();
@@ -439,8 +449,10 @@ public final class HighwayReviewController implements AutoCloseable {
             if (attempt.live() != null) {
                 var registration = attempt.live().registration();
                 var footprint = new Footprint(registration.toMap(input.downloaded().area()));
-                boolean partial = List.of(Coverage.UNKNOWN_IMAGERY, Coverage.UNKNOWN_OSM, Coverage.UNKNOWN_COMPARISON_SUPPORT)
-                        .stream().map(result.coverage()::get).anyMatch(mask -> mask != null && !mask.area().isEmpty());
+                Footprint assessed = result.coverage().get(Coverage.ASSESSED);
+                boolean partial = assessed == null || assessed.area().isEmpty()
+                        || List.of(Coverage.UNKNOWN_IMAGERY, Coverage.UNKNOWN_OSM, Coverage.UNKNOWN_COMPARISON_SUPPORT)
+                            .stream().map(result.coverage()::get).anyMatch(mask -> mask != null && !mask.area().isEmpty());
                 ScanState state = footprint.area().isEmpty() ? ScanState.PARTIAL : input.tileManifest().isEmpty()
                         ? ScanState.NO_LOCAL_IMAGERY : partial ? ScanState.PARTIAL : ScanState.COMPLETE;
                 return new Outcome(state, Failure.NONE, footprint, registration.toMap(result));

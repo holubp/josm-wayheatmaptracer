@@ -149,6 +149,7 @@ public final class HighwayReviewDialog extends ToggleDialog {
         private AreaKey highlighted;
         private boolean pendingFocus;
         private View currentView;
+        private Footprint displayedCoverage;
         private boolean live;
         private boolean hasLayer;
         private boolean verifying;
@@ -235,7 +236,10 @@ public final class HighwayReviewDialog extends ToggleDialog {
             if (!live && index == 1) mask = currentView.preparationUncovered();
             else if (index == scanIndex) mask = currentView.scanUncovered();
             else if (index > scanIndex) mask = currentView.coverage().get(Coverage.values()[index - scanIndex - 1]);
-            operations.coverage(mask);
+            if (mask != displayedCoverage) {
+                displayedCoverage = mask;
+                operations.coverage(mask);
+            }
         }
         private static JSpinner distanceSpinner(double value) {
             SpinnerNumberModel model = new SpinnerNumberModel(value, Double.MIN_VALUE, Double.MAX_VALUE, 1.) {
@@ -362,7 +366,7 @@ public final class HighwayReviewDialog extends ToggleDialog {
         }
 
         private static String liveScanText(View view) {
-            if (view.stale()) return "Results stale. Click Scan this view again.";
+            if (view.stale() && view.scanState() != ScanState.SCANNING) return "Results stale. Click Scan this view again.";
             if (view.failure() != Failure.NONE) return switch (view.failure()) {
                 case CONTEXT_CHANGED -> "Review context changed. Click Scan this view again.";
                 case CHANGED_IMAGERY -> "Imagery changed. Let JOSM finish loading, then scan again.";
@@ -375,13 +379,26 @@ public final class HighwayReviewDialog extends ToggleDialog {
                 case IDLE -> "";
                 case SCANNING -> "Scanning the clicked view…";
                 case COMPLETE -> "Scan complete";
-                case PARTIAL -> view.scanFootprint().area().isEmpty()
-                        ? "No recorded OSM coverage here. Download OSM data for this view."
-                        : "Scan complete with partial coverage";
+                case PARTIAL -> partialScanText(view);
                 case NO_LOCAL_IMAGERY -> "No displayed originals available. Let JOSM load the heatmap, then scan again.";
                 case CANCELLED -> "Scan cancelled. Click Scan this view to retry.";
                 case FAILED -> "Scan failed. Click Scan this view to retry.";
             };
+        }
+
+        private static String partialScanText(View view) {
+            if (view.scanFootprint().area().isEmpty())
+                return "No recorded OSM coverage here. Download OSM data for this view.";
+            if (hasCoverage(view, Coverage.ASSESSED)) return "Scan complete with partial coverage";
+            if (hasCoverage(view, Coverage.BOUNDARY_MARGIN))
+                return "No area assessed. Widen the view or download and verify more OSM coverage.";
+            if (hasCoverage(view, Coverage.UNKNOWN_OSM)) return "No area assessed. Verify OSM coverage for this view.";
+            return "No area assessed. Check the coverage details and scan again.";
+        }
+
+        private static boolean hasCoverage(View view, Coverage reason) {
+            Footprint footprint = view.coverage().get(reason);
+            return footprint != null && !footprint.area().isEmpty();
         }
 
         void update(View view) {
@@ -419,20 +436,38 @@ public final class HighwayReviewDialog extends ToggleDialog {
         private Footprint coverage;
         public MapHighlight(org.openstreetmap.josm.gui.MapView map) { this.map = java.util.Objects.requireNonNull(map); }
         public void focus(Row selected) {
-            row = java.util.Objects.requireNonNull(selected);
-            map.addTemporaryLayer(this);
+            refresh(java.util.Objects.requireNonNull(selected));
             java.awt.geom.Rectangle2D b = selected.footprint().area().getBounds2D();
             if (!b.isEmpty()) map.zoomTo(new org.openstreetmap.josm.data.Bounds(b.getMinY(), b.getMinX(), b.getMaxY(), b.getMaxX()));
-            map.repaint();
         }
-        public void refresh(Row selected) { row = selected; attach(); }
-        public void coverage(Footprint value) { coverage = value; attach(); }
-        private void attach() {
-            if (row != null || coverage != null) map.addTemporaryLayer(this); else map.removeTemporaryLayer(this);
-            map.repaint();
+
+        public void refresh(Row selected) {
+            boolean changed = row != selected && (row == null || selected == null
+                    || !sameGeometry(row.footprint(), selected.footprint()) || !row.portions().equals(selected.portions()));
+            update(selected, coverage, changed);
         }
-        public void clear() { row = null; attach(); }
-        @Override public void close() { row = null; coverage = null; attach(); }
+
+        public void coverage(Footprint value) {
+            if (value != null && value != coverage && value.area().isEmpty()) value = null;
+            update(row, value, !sameGeometry(coverage, value));
+        }
+
+        private void update(Row selected, Footprint mask, boolean changed) {
+            boolean attached = row != null || coverage != null;
+            row = selected;
+            coverage = mask;
+            if (!changed) return;
+            if (!attached) map.addTemporaryLayer(this);
+            else if (row == null && coverage == null) map.removeTemporaryLayer(this);
+            else map.repaint();
+        }
+
+        private static boolean sameGeometry(Footprint first, Footprint second) {
+            return first == second || first != null && second != null && first.area().equals(second.area());
+        }
+
+        public void clear() { refresh(null); }
+        @Override public void close() { update(null, null, row != null || coverage != null); }
         @Override public void paint(java.awt.Graphics2D graphics, org.openstreetmap.josm.gui.MapView view,
                                     org.openstreetmap.josm.data.Bounds bounds) {
             if (row == null && coverage == null) return;
