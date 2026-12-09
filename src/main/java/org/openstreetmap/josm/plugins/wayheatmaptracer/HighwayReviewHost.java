@@ -433,7 +433,8 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
                 (context, reader, token) -> services.captureLiveScan(captured, context.options(), reader, token,
                         HighwayGapDetector.comparisonSupport(context.options())),
                 () -> scanBinding == binding && stillCurrent(binding),
-                () -> scanBinding == binding && revisionCurrent(binding));
+                () -> scanBinding == binding && revisionCurrent(binding),
+                captured.editLayer().getDataSet());
     }
 
     @Override public void verifyOsmCoverage() {

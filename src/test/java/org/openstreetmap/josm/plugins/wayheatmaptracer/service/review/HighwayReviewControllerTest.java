@@ -16,6 +16,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -26,6 +27,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.openstreetmap.josm.data.osm.DataSet;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.HighwayReviewController.Context;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.HighwayReviewController.Failure;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.HighwayReviewController.ResetScope;
@@ -631,6 +633,59 @@ class HighwayReviewControllerTest {
         assertTrue(controller.view().scanFootprint().area().isEmpty());
     }
 
+    @Test void livePublicationRefusesAnInProgressDatasetWriteBeforeItsEvents() throws Exception {
+        var classifier = new TileDecoderClassifier();
+        var cache = new ManagedTileCache(directory.resolve("live-tiles"), classifier);
+        var data = new DataSet();
+        var writeHeld = new CountDownLatch(1);
+        var releaseWrite = new CountDownLatch(1);
+        var background = java.util.concurrent.Executors.newFixedThreadPool(2);
+        try (var coordinator = new TileFetchCoordinator((request, credentials) -> {
+            throw new AssertionError("Unexpected transport");
+        }, cache, classifier, TileReliabilityPolicy.defaults())) {
+            coordinator.updateActiveGeneration(SOURCE.generation());
+            cache.write(cacheRequest(LEFT, TileCachePolicy.USE_CACHE), blankPng());
+            startLiveController(new ManagedReviewRasterReader(coordinator));
+            var registration = new ReviewRasterRegistration("EPSG:3857", 0, 0);
+            var view = context(layer, SOURCE, LEFT_AREA, 1);
+            requestLive(view, registration, LEFT_AREA, Set.of(LEFT), Set.of(LEFT), () -> true, data);
+            workers.removeFirst().run();
+            pump();
+            presentation.removeFirst().run();
+            var finishPublication = ownerEvents.remove();
+
+            var writer = background.submit(() -> {
+                data.beginUpdate();
+                try {
+                    writeHeld.countDown();
+                    assertTrue(releaseWrite.await(5, TimeUnit.SECONDS));
+                } finally {
+                    data.endUpdate();
+                }
+                return null;
+            });
+            assertTrue(writeHeld.await(5, TimeUnit.SECONDS));
+            try {
+                // Both revision guards remain true while beginUpdate has yet to emit its events.
+                background.submit(finishPublication).get(2, TimeUnit.SECONDS);
+                assertEquals(ScanState.CANCELLED, controller.view().scanState());
+                assertEquals(Failure.CONTEXT_CHANGED, controller.view().failure());
+                assertTrue(controller.view().scanFootprint().area().isEmpty());
+            } finally {
+                releaseWrite.countDown();
+                writer.get(5, TimeUnit.SECONDS);
+            }
+
+            requestLive(view, registration, LEFT_AREA, Set.of(LEFT), Set.of(LEFT), () -> true, data);
+            runWorker();
+            assertEquals(ScanState.COMPLETE, controller.view().scanState());
+            assertMask(LEFT_AREA, controller.view().scanFootprint());
+        } finally {
+            releaseWrite.countDown();
+            background.shutdownNow();
+        }
+    }
+
     @Test void closingLivePanelDuringAnOriginalReadReleasesTheLeaseAndDiscardsCompletion() throws Exception {
         var enteredRead = new java.util.concurrent.CountDownLatch(1);
         var continueRead = new java.util.concurrent.CountDownLatch(1);
@@ -705,6 +760,12 @@ class HighwayReviewControllerTest {
 
     private void requestLive(Context clicked, ReviewRasterRegistration registration, Footprint nativeBounds,
             Set<ManagedTileAddress> eligible, Set<ManagedTileAddress> displayed, java.util.function.BooleanSupplier current) {
+        requestLive(clicked, registration, nativeBounds, eligible, displayed, current, new DataSet());
+    }
+
+    private void requestLive(Context clicked, ReviewRasterRegistration registration, Footprint nativeBounds,
+            Set<ManagedTileAddress> eligible, Set<ManagedTileAddress> displayed, java.util.function.BooleanSupplier current,
+            DataSet data) {
         controller.requestLiveScan(clicked, registration, (context, lease, token) -> {
             var manifest = new java.util.HashMap<ManagedTileAddress, TileIdentity>();
             Area missing = nativeBounds.area();
@@ -718,7 +779,7 @@ class HighwayReviewControllerTest {
                     new Footprint(missing), empty(), empty(), empty(),
                     Optional.of(HighwayGapDetector.comparisonSupport(options())), List.of(),
                     eligible, manifest, "detached-live-revision");
-        }, current, current);
+        }, current, current, data);
     }
 
     private static byte[] blankPng() throws Exception {

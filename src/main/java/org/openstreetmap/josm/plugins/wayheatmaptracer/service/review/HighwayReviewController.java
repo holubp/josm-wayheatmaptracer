@@ -21,6 +21,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import org.openstreetmap.josm.data.osm.DataSet;
 import org.openstreetmap.josm.gui.layer.OsmDataLayer;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewArea.GeographicPoint;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewArea.Reason;
@@ -336,12 +337,13 @@ public final class HighwayReviewController implements AutoCloseable {
     }
 
     /** Starts analysis of the originals bound to this click under two owner-thread guards.
-     * The publication guard checks the revision without acquiring source locks while the lease is held.
+     * The publication guard checks the revision while the lease and a nonblocking dataset read lock are held.
+     * It must not acquire source locks.
      */
     public void requestLiveScan(Context clicked, ReviewRasterRegistration registration, Snapshotter capture,
-            BooleanSupplier stillCurrent, BooleanSupplier publicationCurrent) {
+            BooleanSupplier stillCurrent, BooleanSupplier publicationCurrent, DataSet dataset) {
         if (closed) return;
-        var liveInput = new LiveInput(registration, capture, stillCurrent, publicationCurrent);
+        var liveInput = new LiveInput(registration, capture, stillCurrent, publicationCurrent, dataset);
         setLiveContext(clicked);
         stopScan(ScanState.IDLE, Failure.NONE);
         try {
@@ -788,14 +790,17 @@ public final class HighwayReviewController implements AutoCloseable {
         var attempt = pending.evidence().attempt();
         if (!validateLiveAttempt(attempt)) return;
         var lease = attempt.lease();
-        boolean installed = lease.publishIfCurrent(() -> {
-            if (attempt.live() != null && !publicationCurrent(attempt)) return;
+        Runnable publish = () -> {
             setRows(input, composed, previous, suggested);
             published = pending.evidence();
             scanState = pending.state();
             current = null;
             pendingPublication = null;
             stale = false;
+        };
+        boolean installed = lease.publishIfCurrent(() -> {
+            if (attempt.live() == null) publish.run();
+            else publishWithDatasetReadLock(attempt.live(), publish);
         });
         if (!installed) {
             stopScan(ScanState.FAILED, Failure.CHANGED_IMAGERY);
@@ -806,9 +811,19 @@ public final class HighwayReviewController implements AutoCloseable {
         } else lease.close();
     }
 
-    private static boolean publicationCurrent(Attempt attempt) {
+    private static void publishWithDatasetReadLock(LiveInput live, Runnable publish) {
+        var read = live.dataset().getReadLock();
+        if (!read.tryLock()) return;
         try {
-            return attempt.live().publicationCurrent().getAsBoolean();
+            if (publicationCurrent(live)) publish.run();
+        } finally {
+            read.unlock();
+        }
+    }
+
+    private static boolean publicationCurrent(LiveInput live) {
+        try {
+            return live.publicationCurrent().getAsBoolean();
         } catch (RuntimeException unavailable) {
             return false;
         }
@@ -1058,7 +1073,7 @@ public final class HighwayReviewController implements AutoCloseable {
     }
 
     private record LiveInput(ReviewRasterRegistration registration, Snapshotter snapshotter, BooleanSupplier stillCurrent,
-                             BooleanSupplier publicationCurrent) { }
+                             BooleanSupplier publicationCurrent, DataSet dataset) { }
     private record Attempt(Context context, CancellationToken token,
                            PreparedRasterReader.ScanLease lease, LiveInput live) { }
     private record Published(Attempt attempt, Footprint footprint, ReviewScanResult result) {
