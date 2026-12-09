@@ -53,6 +53,7 @@ import org.openstreetmap.josm.gui.MapViewState;
 import org.openstreetmap.josm.gui.NavigatableComponent;
 import org.openstreetmap.josm.gui.dialogs.LayerListDialog;
 import org.openstreetmap.josm.gui.layer.AbstractTileSourceLayer;
+import org.openstreetmap.josm.gui.layer.Layer;
 import org.openstreetmap.josm.gui.layer.MapViewPaintable.LayerPainter;
 import org.openstreetmap.josm.gui.layer.MapViewPaintable.MapViewEvent;
 import org.openstreetmap.josm.gui.layer.imagery.TileCoordinateConverter;
@@ -60,6 +61,7 @@ import org.openstreetmap.josm.gui.preferences.ToolbarPreferences;
 import org.openstreetmap.josm.gui.progress.NullProgressMonitor;
 import org.openstreetmap.josm.gui.layer.TMSLayer;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.ManagedHeatmapConfig;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.RenderedHeatmapSampler;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ManagedReviewRasterReader;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.CancellationToken;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.CredentialSnapshot;
@@ -435,6 +437,14 @@ class ManagedHeatmapLayerTest {
                     assertEquals(14, display.source().zoom());
                     assertEquals(List.of(new ManagedTileAddress("all", "hot", 14, 8192, 8192)),
                         List.copyOf(display.tiles().keySet()));
+                    layer.getDisplaySettings().setAutoZoom(false);
+                    layer.getDisplaySettings().setAutoLoad(false);
+                    var offscreen = new RenderedHeatmapSampler().captureLayer(layer, nativePaint.frame.mapView);
+                    assertEquals(1800, offscreen.getWidth());
+                    assertEquals(display, nativePaint.capture().orElseThrow(),
+                        "An offscreen alignment capture cannot certify the newly loaded z15 original.");
+                    nativePaint.paint();
+                    assertEquals(15, nativePaint.capture().orElseThrow().source().zoom());
                 });
             }
         }
@@ -467,12 +477,24 @@ class ManagedHeatmapLayerTest {
                         frame.mapView, tileSource, layer.getDisplaySettings()));
                     event = new MapViewEvent(frame.mapView, false);
                     painter = layer.attachToMapView(event);
+                    registeredPainters().put(layer, painter);
                     layer.getDisplaySettings().setAutoZoom(false);
                     layer.getDisplaySettings().setAutoLoad(false);
                 } catch (Exception e) {
                     throw new AssertionError(e);
                 }
             });
+        }
+
+        @SuppressWarnings("unchecked")
+        private Map<Layer, LayerPainter> registeredPainters() {
+            try {
+                var field = frame.mapView.getClass().getDeclaredField("registeredLayers");
+                field.setAccessible(true);
+                return (Map<Layer, LayerPainter>) field.get(frame.mapView);
+            } catch (ReflectiveOperationException e) {
+                throw new AssertionError(e);
+            }
         }
 
         private void setHostField(String name, Object value) throws ReflectiveOperationException {
@@ -525,7 +547,10 @@ class ManagedHeatmapLayerTest {
 
         @Override public void close() throws Exception {
             SwingUtilities.invokeAndWait(() -> {
-                if (painter != null) painter.detachFromMapView(event);
+                if (painter != null) {
+                    registeredPainters().remove(layer);
+                    painter.detachFromMapView(event);
+                }
                 if (frame != null) {
                     LayerListDialog.getInstance().destroy();
                     frame.destroy();

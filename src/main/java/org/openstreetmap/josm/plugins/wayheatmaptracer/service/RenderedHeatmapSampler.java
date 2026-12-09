@@ -15,6 +15,7 @@ import org.openstreetmap.josm.data.coor.EastNorth;
 import org.openstreetmap.josm.gui.MapView;
 import org.openstreetmap.josm.gui.layer.ImageryLayer;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.config.PluginPreferences;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.imagery.ManagedHeatmapLayer;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.EvidenceSnapshot;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.IntensitySamplingMode;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.MetricPoint;
@@ -67,7 +68,11 @@ public final class RenderedHeatmapSampler {
         try {
             graphics.scale(RASTER_SCALE, RASTER_SCALE);
             graphics.setClip(0, 0, mapView.getWidth(), mapView.getHeight());
-            mapView.paintLayer(imageryLayer, graphics);
+            if (imageryLayer instanceof ManagedHeatmapLayer managed) {
+                managed.paintOffscreen(mapView, graphics);
+            } else {
+                mapView.paintLayer(imageryLayer, graphics);
+            }
         } finally {
             graphics.dispose();
         }

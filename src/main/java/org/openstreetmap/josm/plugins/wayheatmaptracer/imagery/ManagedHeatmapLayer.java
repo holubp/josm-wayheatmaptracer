@@ -2,6 +2,7 @@ package org.openstreetmap.josm.plugins.wayheatmaptracer.imagery;
 
 import static org.openstreetmap.josm.tools.I18n.tr;
 
+import java.awt.Graphics2D;
 import java.awt.geom.Area;
 import java.awt.geom.Rectangle2D;
 import java.awt.image.BufferedImage;
@@ -58,6 +59,7 @@ public final class ManagedHeatmapLayer extends TMSLayer {
     private final Object reviewIdentity = new Object();
     private long reviewRevision;
     // The painter and click are EDT-owned. TileSet.visitTiles may invoke its callbacks in parallel.
+    private boolean offscreenPaint;
     private PrimaryPaint activeReviewPaint;
     private PaintedView paintedReviewView;
     private final VisibleSourceEpoch sourceEpoch = new VisibleSourceEpoch();
@@ -182,6 +184,21 @@ public final class ManagedHeatmapLayer extends TMSLayer {
             ? Optional.of(painted.display()) : Optional.empty();
     }
 
+    /** Paints alignment imagery without publishing or clearing the on-screen review evidence. */
+    public void paintOffscreen(MapView view, Graphics2D graphics) {
+        if (!SwingUtilities.isEventDispatchThread()) {
+            view.paintLayer(this, graphics);
+            return;
+        }
+        boolean previous = offscreenPaint;
+        offscreenPaint = true;
+        try {
+            view.paintLayer(this, graphics);
+        } finally {
+            offscreenPaint = previous;
+        }
+    }
+
     @Override
     protected LayerPainter createMapViewPainter(MapViewEvent event) {
         var nativePainter = super.createMapViewPainter(event);
@@ -189,7 +206,7 @@ public final class ManagedHeatmapLayer extends TMSLayer {
         return new LayerPainter() {
             @Override
             public void paint(MapViewGraphics graphics) {
-                if (!SwingUtilities.isEventDispatchThread() || activeReviewPaint != null) {
+                if (!SwingUtilities.isEventDispatchThread() || offscreenPaint || activeReviewPaint != null) {
                     nativePainter.paint(graphics);
                     return;
                 }
@@ -289,7 +306,7 @@ public final class ManagedHeatmapLayer extends TMSLayer {
     @Override
     protected TileSet getTileSet(ProjectionBounds bounds, int zoom) {
         var nativeSet = super.getTileSet(bounds, zoom);
-        return !SwingUtilities.isEventDispatchThread() || activeReviewPaint == null || zoom <= 0
+        return !SwingUtilities.isEventDispatchThread() || offscreenPaint || activeReviewPaint == null || zoom <= 0
             ? nativeSet : new ReviewTileSet(nativeSet, activeReviewPaint);
     }
 
