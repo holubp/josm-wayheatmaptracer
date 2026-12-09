@@ -56,5 +56,6 @@ public record ReviewScanInput(ScanSource source, ReviewScanOptions options, Foot
         private final Area geometry;
         public Footprint(Area geometry) { this.geometry = new Area(Objects.requireNonNull(geometry)); }
         public Area area() { return new Area(geometry); }
+        public boolean contains(double lon, double lat) { return geometry.contains(lon, lat); }
     }
 }

@@ -9,6 +9,7 @@ import java.awt.event.InputEvent;
 import java.awt.event.KeyEvent;
 import java.awt.geom.Area;
 import java.beans.PropertyChangeListener;
+import java.util.List;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -172,6 +173,7 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
                     if (liveMode) worker.execute(task);
                     else store.ready().thenRunAsync(task, worker);
                 }, this::postOwner, dialog::update);
+        controller.setProgressListener(SwingUtilities::invokeLater, dialog::scanProgress);
         frame.addToggleDialog(dialog);
         layers.addActiveLayerChangeListener(layerChanges);
         if (liveMode) {
@@ -557,7 +559,16 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
     }
     @Override public void filter(Optional<ReviewStatus> status) { controller.setFilter(status); }
     @Override public void select(AreaKey key) { refreshContext(); controller.select(key); }
-    @Override public void navigate(int direction) { refreshContext(); controller.navigate(direction); }
+    @Override public void selectAreas(List<AreaKey> keys, AreaKey lead) {
+        var before = controller.view();
+        refreshContext();
+        if (keys.isEmpty() || controller.view() == before) controller.selectAreas(keys, lead);
+    }
+    @Override public void navigate(int direction) {
+        var before = controller.view();
+        refreshContext();
+        if (controller.view() == before) controller.navigate(direction);
+    }
     @Override public void mark(ReviewStatus status) { refreshContext(); controller.markSelected(status); }
     @Override public Optional<ResetConfirmation> previewReset(ResetScope resetScope) {
         refreshContext();
@@ -567,17 +578,25 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
         refreshContext();
         controller.confirmReset(confirmation);
     }
-    @Override public void focus(Row row) {
-        if (!liveMode) {
-            highlight.focus(row);
-            return;
+    @Override public void focusRows(List<Row> rows) {
+        if (liveMode) {
+            var before = controller.view();
+            refreshContext();
+            if (controller.view() != before) return;
         }
-        refreshContext();
-        controller.view().selectedArea().filter(current -> current.key().equals(row.key())).ifPresent(highlight::focus);
+        List<Row> selected = controller.view().selectedRows();
+        if (selected.equals(rows)) highlight.focusRows(selected);
     }
-    @Override public void refreshHighlight(Row row) { highlight.refresh(row); }
+    @Override public void refreshHighlightRows(List<Row> rows) { highlight.refreshRows(rows); }
     @Override public void clearHighlight() { highlight.clear(); }
     @Override public void coverage(Footprint footprint) { highlight.coverage(footprint); }
+
+    @Override public String explainMapCentre() {
+        refreshContext();
+        var map = frame.mapView;
+        var point = map.getLatLon(map.getWidth() / 2.0, map.getHeight() / 2.0);
+        return point == null || !point.isValid() ? "Map centre unavailable." : controller.explainAt(point.lon(), point.lat());
+    }
 
     private void installShortcuts() {
         installShortcut(ReviewShortcut.NEXT, KeyEvent.VK_RIGHT, tr("Missing highway review: Next"));

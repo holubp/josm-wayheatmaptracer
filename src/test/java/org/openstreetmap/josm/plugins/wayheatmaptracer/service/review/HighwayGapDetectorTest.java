@@ -31,6 +31,27 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileGeneratio
 class HighwayGapDetectorTest {
     private static final ReviewScanOptions STANDARD = new ReviewScanOptions(20, 6);
 
+    @Test void locationInspectionDistinguishesMappedShortMissingAndUnassessed() {
+        Scene scene = new Scene(0, 0);
+        scene.ridge(-27, 21, 27, 21, .95, 1.1);
+        scene.road(1, -30, 23, 30, 23);
+        scene.ridge(-6, 0, 6, 0, .95, 1.1);
+        scene.ridge(-27, -21, 27, -21, .95, 1.1);
+        var result = scene.scan();
+        int reads = scene.readCalls;
+        var registration = new ReviewRasterRegistration("EPSG:3857", 0, 0);
+        var mapped = registration.toMap(result);
+        double lon = Scene.lon(scene.originX);
+        java.util.function.DoubleFunction<String> at = y ->
+                mapped.explain(lon, Scene.lat(scene.originY - y / scene.pitch), STANDARD);
+        assertTrue(at.apply(21).contains("follows a mapped highway"), at.apply(21));
+        assertTrue(at.apply(0).contains("Reporting requires 20.0 m"), at.apply(0));
+        assertTrue(at.apply(-21).startsWith("Missing way."), at.apply(-21));
+        assertTrue(at.apply(-42).contains("No linked heatmap line"), at.apply(-42));
+        assertTrue(at.apply(200).contains("outside the assessed"), at.apply(200));
+        assertEquals(reads, scene.readCalls);
+    }
+
     @Test void oneSceneSeparatesExplainedDeviationMissingAndWaiting() {
         Scene one = displaced(30, 9);
         assertPortion(one.scan(), Reason.SUSPICIOUS_DEVIATION, 24, 35);
@@ -161,6 +182,98 @@ class HighwayGapDetectorTest {
             switchback.road(i, a[0], a[1], b[0], b[1]);
         }
         assertTrue(switchback.scan().areas().isEmpty());
+    }
+
+    @Test void shortLateralRidgeVariationDoesNotMakeAParallelTrackMissing() {
+        var options = new ReviewScanOptions(25, 7);
+        Scene scene = new Scene(50, .33);
+        double step = 3.0 / 8;
+        for (double x = -24; x < 24; x += step) {
+            double y = 2 + .4 * Math.sin(x * 2 * Math.PI / 3);
+            double nextY = 2 + .4 * Math.sin((x + step) * 2 * Math.PI / 3);
+            scene.ridge(x, y, x + step, nextY, .95, 1);
+        }
+
+        assertPortion(scene.scan(options), Reason.MISSING_WAY, 45, 60);
+        scene.road(1, 0, -22, 0, 25);
+        assertPortion(scene.scan(options), Reason.MISSING_WAY, 45, 60);
+        scene.roads.clear();
+        scene.road(2, -25, 0, 25, 0);
+        var result = scene.scan(options);
+        assertTrue(scene.contains(result, Coverage.ASSESSED, 0, 2));
+        assertTrue(result.areas().isEmpty(), () -> result.areas().stream().map(ReviewArea::reasons).toList().toString());
+    }
+
+    @Test void sharedTrackVerticesCountAsActualPositionsAcrossWaySplits() {
+        var options = new ReviewScanOptions(25, 7);
+        Scene scene = new Scene(50, .25);
+        scene.ridge(-23, 2, 23, 2, .95, 1.1);
+        for (int i = 0; i < 18; i++) {
+            double x = -26 + 3 * i;
+            double y = i % 2 == 0 ? .25 : -.25;
+            scene.road(1, x, y, x + 3, -y);
+        }
+        var result = scene.scan(options);
+        assertTrue(scene.contains(result, Coverage.ASSESSED, 0, 2));
+        assertTrue(result.areas().isEmpty(), () -> result.areas().stream().map(ReviewArea::reasons).toList().toString());
+
+        scene.roads.clear();
+        for (int i = 17; i >= 0; i--) {
+            double x = -26 + 3 * i;
+            double y = i % 2 == 0 ? .25 : -.25;
+            scene.road(i + 2, x + 3, -y, x, y);
+        }
+        assertTrue(scene.scan(options).areas().isEmpty());
+
+        scene.roads.clear();
+        for (int i = 0; i < 18; i++) {
+            double x = -26 + 3 * i;
+            double y = i % 2 == 0 ? .25 : -.25;
+            scene.road(i + 2, x + .08, y, x + 2.92, -y);
+        }
+        assertPortion(scene.scan(options), Reason.MISSING_WAY, 42, 51);
+    }
+
+    @Test void nearbyIndependentTracksExplainTheirOwnRidges() {
+        var options = new ReviewScanOptions(25, 7);
+        Scene scene = new Scene(50, .25);
+        scene.ridge(-23, 2, 23, 2, .95, .9);
+        scene.ridge(-23, 6, 23, 6, .75, .9);
+        for (int i = 0; i < 18; i++) {
+            double x = -26 + 3 * i;
+            double y = i % 2 == 0 ? .25 : -.25;
+            scene.road(1, x, y, x + 3, -y);
+            scene.road(2, x + 3, 8 + y, x, 8 - y);
+        }
+        var result = scene.scan(options);
+        assertTrue(scene.contains(result, Coverage.ASSESSED, 0, 2));
+        assertTrue(scene.contains(result, Coverage.ASSESSED, 0, 6));
+        assertTrue(result.areas().isEmpty(), () -> result.areas().stream().map(ReviewArea::reasons).toList().toString());
+    }
+
+    @Test void aConnectedTrackExplainsARidgeWhenItsProjectedFeetSkipAcrossInsideCorners() {
+        var options = new ReviewScanOptions(25, 7);
+        Scene scene = new Scene(50, .25);
+        scene.ridge(-23, -2.8, 23, -2.8, .95, 1.1);
+        double step = 2.4;
+        double amplitude = Math.tan(Math.toRadians(31)) * step / 2;
+        for (int i = 0; i < 22; i++) {
+            double x = -26.4 + step * i;
+            double y = i % 2 == 0 ? amplitude : -amplitude;
+            scene.road(1, x, y, -26.4 + step * (i + 1), -y);
+        }
+        var result = scene.scan(options);
+        assertTrue(scene.contains(result, Coverage.ASSESSED, 0, -2.8));
+        assertTrue(result.areas().isEmpty(), () -> result.areas().stream().map(ReviewArea::reasons).toList().toString());
+
+        scene.roads.clear();
+        double trim = .08;
+        for (int i = 0; i < 22; i++) {
+            double x = -26.4 + step * i;
+            double y = (i % 2 == 0 ? amplitude : -amplitude) * (1 - 2 * trim / step);
+            scene.road(i + 2, x + trim, y, x + step - trim, -y);
+        }
+        assertPortion(scene.scan(options), Reason.MISSING_WAY, 42, 51);
     }
 
     @Test void supportDoesNotAddShortNoiseOrBridgeAHole() {

@@ -180,7 +180,7 @@ class ReviewScanSnapshotTest {
                 return id.equals(identity) ? java.util.Optional.of(image) : java.util.Optional.empty();
             }
         };
-        var options = new ReviewScanOptions(20, 6);
+        var options = new ReviewScanOptions(25, 7);
         var support = HighwayGapDetector.comparisonSupport(options);
         var input = ReviewScanSnapshot.captureLive(layer, source, view, registration, java.util.List.of(tile),
                 options, coverage.coverage(layer, token), reader, token, support);
@@ -191,20 +191,24 @@ class ReviewScanSnapshotTest {
         assertTrue(first.footprint().area().getBounds2D().getMaxX() < .004);
         assertTrue(first.reasons().contains(ReviewArea.Reason.MISSING_WAY));
         var point = first.portions().get(0).points().get(0);
+        assertTrue(found.explain(point.lon(), point.lat(), options).startsWith("Missing way."));
+        assertTrue(found.explain(.007, .005, options).contains("Verify OSM coverage"));
         double paintedLatitude = registration.toMap(new org.openstreetmap.josm.data.coor.LatLon(
                 tileBounds.getMaxY() - 300.5 * tileBounds.getHeight() / 512, .002)).lat();
         assertEquals(paintedLatitude, point.lat(), .00004);
         assertEquals(2, requests.get());
 
-        // Both existing nodes lie outside the verification query and the viewport. The ordinary
-        // map response can omit this crossing highway even though the editor already has it.
-        var start = new org.openstreetmap.josm.data.osm.Node(new org.openstreetmap.josm.data.coor.LatLon(paintedLatitude, 0));
-        var end = new org.openstreetmap.josm.data.osm.Node(new org.openstreetmap.josm.data.coor.LatLon(paintedLatitude, .010));
-        var crossing = new org.openstreetmap.josm.data.osm.Way(500, 1);
-        crossing.setNodes(java.util.List.of(start, end));
-        crossing.put("highway", "path");
-        crossing.setDisabledState(true);
-        data.addPrimitiveRecursive(crossing);
+        // The mapped track is two ground metres from the registered ridge at this latitude.
+        // Both nodes lie outside the verification query and viewport, so the map response
+        // can omit the track even though the editor already has it.
+        double trackLatitude = paintedLatitude + Math.toDegrees(2 / 6_378_137d);
+        var start = new org.openstreetmap.josm.data.osm.Node(new org.openstreetmap.josm.data.coor.LatLon(trackLatitude, 0));
+        var end = new org.openstreetmap.josm.data.osm.Node(new org.openstreetmap.josm.data.coor.LatLon(trackLatitude, .010));
+        var track = new org.openstreetmap.josm.data.osm.Way(500, 1);
+        track.setNodes(java.util.List.of(start, end));
+        track.put("highway", "track");
+        track.setDisabledState(true);
+        data.addPrimitiveRecursive(track);
 
         // A separate local incomplete highway near the edge invalidates just its known neighbourhood.
         var partial = new org.openstreetmap.josm.data.osm.Node(900);
@@ -219,11 +223,14 @@ class ReviewScanSnapshotTest {
         assertTrue(coverage.accept(layer, coverage.verify(coverage.plan(layer, view, token), token), token));
         var rescanned = ReviewScanSnapshot.captureLive(layer, source, view, registration, java.util.List.of(tile),
                 options, coverage.coverage(layer, token), reader, token, support);
-        assertEquals(java.util.List.of(crossing.getUniqueId()),
+        assertEquals(java.util.List.of(track.getUniqueId()),
                 rescanned.highways().stream().map(ReviewScanInput.HighwaySegment::wayId).toList());
         assertTrue(registration.toMap(rescanned.unknownOsm().area()).contains(.0016, .006));
         assertTrue(registration.toMap(rescanned.assessable().area()).contains(.0025, .006));
-        assertTrue(new HighwayGapDetector().detect(rescanned, reader, token).areas().isEmpty());
+        var afterTrack = registration.toMap(new HighwayGapDetector().detect(rescanned, reader, token));
+        assertTrue(afterTrack.coverage().get(ReviewScanResult.Coverage.ASSESSED).area().contains(.0025, paintedLatitude));
+        assertTrue(afterTrack.areas().isEmpty());
+        assertTrue(afterTrack.explain(point.lon(), point.lat(), options).contains("follows a mapped highway"));
         assertEquals(4, requests.get());
     }
 

@@ -31,12 +31,100 @@ class HighwayReviewDialogTest {
         panel.liveControls(true, true, false, "");
         assertFalse(findButton(panel, "Prepare imagery").isVisible());
         assertTrue(hasLabel(panel, "Session-only marks"));
-        findButton(panel, "Verify OSM coverage for this view").doClick(0);
+        findButton(panel, "Verify OSM coverage").doClick(0);
         findButton(panel, "Scan this view").doClick(0);
         panel.liveControls(true, true, true, "Verifying OSM coverage…");
-        assertFalse(findButton(panel, "Verify OSM coverage for this view").isEnabled());
+        assertFalse(findButton(panel, "Verify OSM coverage").isEnabled());
         findButton(panel, "Cancel verification").doClick(0);
         assertEquals(List.of("verify", "scan", "cancel"), calls);
+    }
+
+    @Test void scanProgressIsDeterminateAndDoesNotChangeSelection() {
+        var footprint = new Footprint(new Area(new Rectangle2D.Double(14, 49, .01, .01)));
+        var row = new Row(new AreaKey("one"), new FeatureScope("test", "test", "ride"), ReviewStatus.TO_REVIEW,
+                footprint, Set.of(Reason.MISSING_WAY), List.of());
+        var operations = new Recording();
+        var panel = new HighwayReviewDialog.Panel(operations,
+                new org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanOptions(25, 7));
+        panel.update(view(List.of(row), Optional.of(row)));
+        panel.scanProgress(42);
+        var progress = child(panel, javax.swing.JProgressBar.class, bar -> true);
+        assertNotNull(progress);
+        assertEquals(42, progress.getValue());
+        assertTrue(progress.isStringPainted());
+        assertEquals(0, panel.rows.getSelectedIndex());
+        assertNull(operations.selected);
+        assertEquals("To review · Missing way", panel.rows.getModel().getElementAt(0));
+    }
+
+    @Test void longLiveNoticeWrapsToDockWidth() {
+        var panel = new HighwayReviewDialog.Panel(new Recording(),
+                new org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanOptions(25, 7));
+        panel.liveControls(true, true, false,
+                "A long status message explains why the scan needs more coverage and how to continue.");
+        panel.setSize(240, 450);
+        layoutTree(panel);
+        var notice = child(panel, javax.swing.JLabel.class, label -> label.getText() != null
+                && label.getText().contains("A long status message"));
+        int narrowHeight = notice.getPreferredSize().height;
+        var paintedView = (javax.swing.text.View) notice.getClientProperty(javax.swing.plaf.basic.BasicHTML.propertyKey);
+        paintedView.setSize(195, 40);
+        float paintedWidth = paintedView.getPreferredSpan(javax.swing.text.View.X_AXIS);
+        notice.getPreferredSize();
+        assertEquals(paintedWidth, paintedView.getPreferredSpan(javax.swing.text.View.X_AXIS),
+                "Layout measurement must leave the painted HTML view alone");
+        panel.setSize(600, 450);
+        layoutTree(panel);
+        assertTrue(narrowHeight > notice.getPreferredSize().height, "Message must wrap at narrower widths");
+    }
+
+    @Test void liveButtonsKeepTheirFullCaptionsAtCommonDockWidths() {
+        var panel = new HighwayReviewDialog.Panel(new Recording(),
+                new org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanOptions(25, 7));
+        panel.liveControls(true, true, false, "");
+        for (int width : List.of(200, 260, 440)) {
+            panel.setSize(width, 420);
+            layoutTree(panel);
+            for (String action : List.of("Verify OSM coverage", "Scan this view", "Explain map centre",
+                    "Clear marks in view", "Clear all marks", "Previous", "Next", "Ignore", "Done", "To review")) {
+                var button = findButton(panel, action);
+                assertTrue(button.getWidth() >= button.getPreferredSize().width,
+                        () -> action + " clipped at dock width " + width);
+            }
+        }
+    }
+
+    @Test void distancesKeepTheirOwnCaptionAndUnitAndFiltersNameTheirControl() {
+        var panel = new HighwayReviewDialog.Panel(new Recording(),
+                new org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanOptions(25, 7));
+        for (int width : List.of(200, 260, 440)) {
+            panel.setSize(width, 420);
+            layoutTree(panel);
+            for (var entry : Map.of("Minimum trace length", 25., "Highway tolerance", 7.).entrySet()) {
+                var caption = child(panel, javax.swing.JLabel.class, l -> entry.getKey().equals(l.getText()));
+                assertNotNull(caption, entry.getKey());
+                var spinner = assertInstanceOf(javax.swing.JSpinner.class, caption.getLabelFor());
+                assertEquals(entry.getValue(), spinner.getValue());
+                assertEquals(spinner.getPreferredSize().height, spinner.getHeight(), "Keep the numeric editor compact");
+                assertTrue(spinner.getY() + spinner.getHeight() <= spinner.getParent().getHeight(),
+                        "The hint must leave the entire editor visible");
+                var unit = child(spinner.getParent(), javax.swing.JLabel.class, l -> "m".equals(l.getText()));
+                assertNotNull(unit);
+                assertSame(unit.getParent(), spinner.getParent());
+                assertSame(caption.getParent(), spinner.getParent().getParent());
+                assertTrue(unit.getX() >= spinner.getX() + spinner.getWidth());
+                assertTrue(unit.getX() + unit.getWidth() <= unit.getParent().getWidth());
+                assertTrue(unit.getWidth() >= unit.getPreferredSize().width);
+                assertTrue(caption.getWidth() >= caption.getPreferredSize().width);
+            }
+            for (String name : List.of("Show findings", "Coverage overlay")) {
+                var caption = child(panel, javax.swing.JLabel.class, l -> name.equals(l.getText()));
+                assertNotNull(caption);
+                assertInstanceOf(javax.swing.JComboBox.class, caption.getLabelFor());
+            }
+            assertTrue(panel.coverageMode.getWidth() >= panel.coverageMode.getPreferredSize().width,
+                    "Every coverage choice must fit at dock width " + width);
+        }
     }
 
     private static javax.swing.JButton findButton(java.awt.Container parent, String text) {
@@ -59,21 +147,21 @@ class HighwayReviewDialogTest {
                 ReviewTilePreparation.Reason.NONE, area, area, area, area, new Footprint(new Area()),
                 Map.of(Coverage.ASSESSED, area), false, List.of(), List.of(), Optional.empty(),
                 new Actions(false, true, false, false, false, false)));
-        panel.coverageMode.setSelectedItem("Preparation uncovered");
+        panel.coverageMode.setSelectedItem("Imagery gaps");
         assertSame(area, operations.mask);
 
         panel.liveControls(true, true, false, "");
         assertNull(operations.mask);
-        assertEquals("No coverage overlay", panel.coverageMode.getSelectedItem());
+        assertEquals("Off", panel.coverageMode.getSelectedItem());
         for (int i = 0; i < panel.coverageMode.getItemCount(); i++)
-            assertFalse(panel.coverageMode.getItemAt(i).contains("Preparation"));
-        panel.coverageMode.setSelectedItem("Scan uncovered");
+            assertFalse(panel.coverageMode.getItemAt(i).equals("Imagery gaps"));
+        panel.coverageMode.setSelectedItem("Unassessed area");
         assertTrue(operations.mask.area().isEmpty());
-        panel.coverageMode.setSelectedItem("Scan: Area assessed");
+        panel.coverageMode.setSelectedItem("Assessed area");
         assertSame(area, operations.mask);
         panel.liveControls(false, true, false, "");
         assertNull(operations.mask);
-        assertEquals("Preparation uncovered", panel.coverageMode.getItemAt(1));
+        assertEquals("Imagery gaps", panel.coverageMode.getItemAt(1));
     }
 
     @Test void selectionCentersAndHighlightsExactAreaWithBothReasons() {
@@ -89,6 +177,85 @@ class HighwayReviewDialogTest {
         assertSame(row, operations.focused);
         assertTrue(panel.rows.getModel().getElementAt(0).contains("Missing"));
         assertTrue(panel.rows.getModel().getElementAt(0).contains("Suspicious deviations"));
+    }
+
+    @Test void clearingTheLastSelectedRowClearsTheOwnerSelection() {
+        var footprint = new Footprint(new Area(new Rectangle2D.Double(14, 49, .01, .01)));
+        var row = new Row(new AreaKey("one"), new FeatureScope("test", "test", "ride"), ReviewStatus.TO_REVIEW,
+                footprint, Set.of(), List.of());
+        var operations = new Recording();
+        var panel = new HighwayReviewDialog.Panel(operations, new org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanOptions(25, 10));
+        panel.update(view(List.of(row), Optional.empty()));
+        panel.rows.setSelectedIndex(0);
+        assertEquals(row.key(), operations.selected);
+        panel.rows.clearSelection();
+        assertNull(operations.selected);
+    }
+
+    @Test void rangeSelectionKeepsItsAnchorAcrossPassiveUpdatesAndFitsAllSelectedAreas() {
+        var scope = new FeatureScope("test", "test", "ride");
+        List<Row> findings = java.util.stream.IntStream.range(0, 5).mapToObj(index -> new Row(
+                new AreaKey("area" + index), scope, ReviewStatus.TO_REVIEW,
+                new Footprint(new Area(new Rectangle2D.Double(14 + index, 49, .01, .01))),
+                Set.of(Reason.MISSING_WAY), List.of())).toList();
+        var fits = new java.util.ArrayList<List<Row>>();
+        var marks = new java.util.ArrayList<ReviewStatus>();
+        var operations = new HighwayReviewDialog.Operations() {
+            HighwayReviewDialog.Panel panel;
+            @Override public void selectAreas(List<AreaKey> keys, AreaKey lead) {
+                panel.update(view(findings, findings.stream().filter(row -> row.key().equals(lead)).findFirst(),
+                        findings.stream().filter(row -> keys.contains(row.key())).toList()));
+            }
+            @Override public void focusRows(List<Row> rows) { fits.add(rows); }
+            @Override public void mark(ReviewStatus status) { marks.add(status); }
+        };
+        var panel = new HighwayReviewDialog.Panel(operations, new org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanOptions(25, 10));
+        operations.panel = panel;
+        panel.update(view(findings, Optional.empty()));
+        panel.rows.setSelectedIndex(1);
+        invokeListAction(panel.rows, "selectNextRowExtendSelection");
+        invokeListAction(panel.rows, "selectNextRowExtendSelection");
+        assertArrayEquals(new int[]{1, 2, 3}, panel.rows.getSelectedIndices());
+        assertEquals(findings.subList(1, 4), fits.get(fits.size() - 1));
+        var bounds = HighwayReviewDialog.MapHighlight.combinedBounds(fits.get(fits.size() - 1));
+        assertEquals(15, bounds.getMinX());
+        assertEquals(17.01, bounds.getMaxX(), 1e-8);
+        assertFalse(findButton(panel, "Done").isEnabled());
+        panel.runShortcut(HighwayReviewDialog.ReviewShortcut.DONE);
+        assertTrue(marks.isEmpty());
+
+        int before = fits.size();
+        panel.update(view(findings, Optional.of(findings.get(3)), findings.subList(1, 4)));
+        assertEquals(before, fits.size());
+        assertEquals(1, panel.rows.getAnchorSelectionIndex());
+        assertEquals(3, panel.rows.getLeadSelectionIndex());
+        invokeListAction(panel.rows, "selectPreviousRowExtendSelection");
+        assertArrayEquals(new int[]{1, 2}, panel.rows.getSelectedIndices());
+
+        panel.rows.setFixedCellWidth(200);
+        panel.rows.setFixedCellHeight(20);
+        panel.rows.setSize(200, 120);
+        var control = java.awt.event.InputEvent.CTRL_DOWN_MASK;
+        pressListRow(panel.rows, 0, control);
+        assertArrayEquals(new int[]{0, 1, 2}, panel.rows.getSelectedIndices());
+        pressListRow(panel.rows, 2, control);
+        assertArrayEquals(new int[]{0, 1}, panel.rows.getSelectedIndices());
+        pressListRow(panel.rows, 4, control | java.awt.event.InputEvent.SHIFT_DOWN_MASK);
+        assertArrayEquals(new int[]{0, 1, 2, 3, 4}, panel.rows.getSelectedIndices());
+        panel.rows.setSelectedIndex(4);
+        invokeListAction(panel.rows, "selectAll");
+        assertArrayEquals(new int[]{0, 1, 2, 3, 4}, panel.rows.getSelectedIndices());
+    }
+
+    private static void pressListRow(javax.swing.JList<?> rows, int index, int modifiers) {
+        rows.dispatchEvent(new java.awt.event.MouseEvent(rows, java.awt.event.MouseEvent.MOUSE_PRESSED,
+                System.currentTimeMillis(), modifiers, 10, 10 + index * 20, 1, false,
+                java.awt.event.MouseEvent.BUTTON1));
+    }
+
+    private static void invokeListAction(javax.swing.JList<?> rows, String action) {
+        rows.getActionMap().get(action).actionPerformed(new java.awt.event.ActionEvent(rows,
+                java.awt.event.ActionEvent.ACTION_PERFORMED, action));
     }
 
     @Test void refreshRetainsOwnerSelectionWithoutTriggeringNewSelection() {
@@ -336,7 +503,7 @@ class HighwayReviewDialogTest {
                         assertTrue(button.getVisibleRect().contains(button.getWidth() / 2, button.getHeight() / 2),
                                 "Review action must be visible in the dock: " + action);
                     }
-                    for (String action : List.of("Clear statuses in downloaded area", "Clear all statuses")) {
+                    for (String action : List.of("Clear area marks", "Clear all marks")) {
                         var button = child(dialog, javax.swing.JButton.class, value -> action.equals(value.getText()));
                         var target = new java.awt.Point(button.getWidth() / 2, button.getHeight() / 2);
                         button.scrollRectToVisible(new java.awt.Rectangle(target.x, target.y, 1, 1));
@@ -385,10 +552,15 @@ class HighwayReviewDialogTest {
     }
 
     private static View view(List<Row> rows, Optional<Row> selected) {
+        return view(rows, selected, selected.stream().toList());
+    }
+
+    private static View view(List<Row> rows, Optional<Row> selected, List<Row> allSelected) {
         var empty = new Footprint(new Area());
         return new View(Optional.empty(), ScanState.IDLE, Failure.NONE, ReviewTilePreparation.State.IDLE,
                 ReviewTilePreparation.Reason.NONE, empty, empty, empty, empty, empty, Map.of(), false,
-                rows, List.of(), selected, new Actions(false, false, false, false, false, false));
+                rows, List.of(), selected, new Actions(false, false, false, allSelected.size() == 1, false, false),
+                allSelected);
     }
 
     private static final class Recording implements HighwayReviewDialog.Operations {

@@ -125,6 +125,22 @@ class HighwayReviewControllerTest {
         assertEquals(ScanState.COMPLETE, controller.view().scanState());
     }
 
+    @Test void queuedProgressBelongsOnlyToTheCurrentScan() throws Exception {
+        open(ALLOWED);
+        prepare(State.READY, BOTH);
+        var updates = new java.util.ArrayList<Integer>();
+        controller.setProgressListener(ownerEvents::add, updates::add);
+        controller.requestScan();
+        workers.removeFirst().run(); // Progress and completion remain queued.
+        controller.cancelScan();
+        controller.requestScan();
+        pump();
+        assertEquals(List.of(0, 0), updates);
+        runWorker();
+        assertEquals(List.of(0, 0, 45), updates);
+        assertEquals(ScanState.COMPLETE, controller.view().scanState());
+    }
+
     @Test void cancellingPreparationDoesNotCancelLocalScan() throws Exception {
         open(ALLOWED);
         prepare(State.PREPARING, Map.of());
@@ -186,6 +202,44 @@ class HighwayReviewControllerTest {
         expected.subtract(new Area(marked));
         assertMask(new Footprint(expected), row.footprint());
         assertMask(new Footprint(new Area(marked)), controller.view().savedAreas().get(0).footprint());
+    }
+
+    @Test void multipleAreaSelectionIsReadOnlyAndDropsOnFilterOrStaleContext() throws Exception {
+        open(ALLOWED);
+        store.mark(SOURCE.scope(), LEFT_AREA, ReviewStatus.DONE).join();
+        store.mark(SOURCE.scope(), RIGHT_AREA, ReviewStatus.IGNORED).join();
+        controller.setFilter(Optional.empty());
+        settlePresentation();
+        var rows = controller.view().rows();
+        assertEquals(2, rows.size());
+        var keys = rows.stream().map(HighwayReviewController.Row::key).toList();
+        controller.selectAreas(keys, keys.get(1));
+        assertEquals(rows, controller.view().selectedRows());
+        assertEquals(keys.get(1), controller.view().selectedArea().orElseThrow().key());
+        assertFalse(controller.view().actions().canMarkSelected());
+        long revision = store.view().revision();
+        controller.markSelected(ReviewStatus.TO_REVIEW);
+        assertEquals(revision, store.view().revision());
+
+        controller.navigate(1);
+        assertEquals(List.of(rows.get(0)), controller.view().selectedRows());
+        controller.selectAreas(keys, keys.get(1));
+        controller.setFilter(Optional.of(ReviewStatus.DONE));
+        assertEquals(1, controller.view().selectedRows().size());
+        assertEquals(ReviewStatus.DONE, controller.view().selectedArea().orElseThrow().status());
+
+        controller.setFilter(Optional.empty());
+        controller.requestScan();
+        runWorker();
+        controller.selectAreas(keys, keys.get(1));
+        assertEquals(2, controller.view().selectedRows().size());
+        controller.setContext(context(layer, SOURCE, DOWNLOAD, 2));
+        assertTrue(controller.view().stale());
+        assertTrue(controller.view().selectedRows().isEmpty());
+        controller.selectAreas(keys, keys.get(1));
+        assertTrue(controller.view().selectedRows().isEmpty());
+        controller.selectAreas(List.of(), null);
+        assertTrue(controller.view().selectedArea().isEmpty());
     }
 
     @Test void selectedAreaCanBeMarkedAfterAnEditEvenWhenFilterHidesIt() throws Exception {
@@ -779,9 +833,9 @@ class HighwayReviewControllerTest {
     private void startLiveController(PreparedRasterReader reader) {
         controller = new HighwayReviewController(preparation, ReviewSourceCapabilities::resolve, reader,
                 (context, lease, token) -> { throw new AssertionError("Prepared capture is unrelated"); },
-                (input, lease, token) -> {
+                (input, lease, token, progress) -> {
                     detections++;
-                    return new HighwayGapDetector().detect(input, lease, token);
+                    return new HighwayGapDetector().detect(input, lease, token, progress);
                 }, allowCreation -> {
                     storeOpens++;
                     throw new AssertionError("A session scan must never open the persistent store");
@@ -966,8 +1020,9 @@ class HighwayReviewControllerTest {
                             new Footprint(covered), new Footprint(missing), empty(), empty(), empty(),
                             Optional.of(HighwayGapDetector.comparisonSupport(options())), List.of(),
                             context.requiredAddresses(), manifest, "detached-revision");
-                }, (input, selectedReader, token) -> {
+                }, (input, selectedReader, token, progress) -> {
                     detections++;
+                    progress.accept(45);
                     if (readOriginals) for (var identity : input.tileManifest().values()) {
                         assertTrue(selectedReader.read(identity, token).isPresent());
                     }

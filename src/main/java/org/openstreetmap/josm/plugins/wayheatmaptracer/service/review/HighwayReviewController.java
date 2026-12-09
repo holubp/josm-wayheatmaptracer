@@ -21,6 +21,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.IntConsumer;
 import org.openstreetmap.josm.data.osm.DataSet;
 import org.openstreetmap.josm.gui.layer.OsmDataLayer;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewArea.GeographicPoint;
@@ -96,11 +97,22 @@ public final class HighwayReviewController implements AutoCloseable {
                        State preparationState, ReviewTilePreparation.Reason preparationReason,
                        Footprint downloaded, Footprint preparationCovered, Footprint preparationUncovered,
                        Footprint scanFootprint, Footprint scanUncovered, Map<Coverage, Footprint> coverage,
-                       boolean stale, List<Row> rows, List<Row> savedAreas, Optional<Row> selectedArea, Actions actions) {
+                       boolean stale, List<Row> rows, List<Row> savedAreas, Optional<Row> selectedArea,
+                       Actions actions, List<Row> selectedRows) {
+        public View(Optional<ReviewSourceCapabilities> capabilities, ScanState scanState, Failure failure,
+                    State preparationState, ReviewTilePreparation.Reason preparationReason,
+                    Footprint downloaded, Footprint preparationCovered, Footprint preparationUncovered,
+                    Footprint scanFootprint, Footprint scanUncovered, Map<Coverage, Footprint> coverage,
+                    boolean stale, List<Row> rows, List<Row> savedAreas, Optional<Row> selectedArea, Actions actions) {
+            this(capabilities, scanState, failure, preparationState, preparationReason, downloaded,
+                    preparationCovered, preparationUncovered, scanFootprint, scanUncovered, coverage,
+                    stale, rows, savedAreas, selectedArea, actions, selectedArea.stream().toList());
+        }
         public View {
             coverage = Map.copyOf(coverage);
             rows = List.copyOf(rows);
             savedAreas = List.copyOf(savedAreas);
+            selectedRows = List.copyOf(selectedRows);
         }
     }
 
@@ -142,7 +154,8 @@ public final class HighwayReviewController implements AutoCloseable {
 
     @FunctionalInterface
     public interface Detector {
-        ReviewScanResult detect(ReviewScanInput input, PreparedRasterReader reader, CancellationToken token);
+        ReviewScanResult detect(ReviewScanInput input, PreparedRasterReader reader, CancellationToken token,
+                                IntConsumer progress);
     }
 
     private static final Footprint EMPTY = new Footprint(new Area());
@@ -158,6 +171,8 @@ public final class HighwayReviewController implements AutoCloseable {
     private final Executor presentationWorker;
     private final Executor owner;
     private final Consumer<View> listener;
+    private IntConsumer progressListener = percent -> { };
+    private Executor progressOwner;
     private final AutoCloseable preparationSubscription;
 
     private Context context;
@@ -181,6 +196,7 @@ public final class HighwayReviewController implements AutoCloseable {
     private Failure scopeFailure = Failure.NONE;
     private Optional<ReviewStatus> filter = Optional.of(ReviewStatus.TO_REVIEW);
     private AreaKey selection;
+    private List<AreaKey> selectionKeys = List.of();
     private ResetConfirmation heldReset;
     private Rows rows = new Rows(List.of(), List.of());
     private RowsInput renderedRows;
@@ -218,6 +234,7 @@ public final class HighwayReviewController implements AutoCloseable {
         this.worker = Objects.requireNonNull(worker);
         this.presentationWorker = Objects.requireNonNull(presentationWorker);
         this.owner = Objects.requireNonNull(owner);
+        this.progressOwner = this.owner;
         this.listener = Objects.requireNonNull(listener);
         view = composeView();
         preparationSubscription = preparation.subscribe(ignored -> post(this::onPreparationChanged));
@@ -238,6 +255,18 @@ public final class HighwayReviewController implements AutoCloseable {
 
     public View view() { return view; }
 
+    public String explainAt(double lon, double lat) {
+        if (closed || current != null || stale || published == null || scanState != ScanState.COMPLETE && scanState != ScanState.PARTIAL)
+            return "Scan this view first to inspect the result.";
+        return published.result().explain(lon, lat, published.context().options());
+    }
+
+    /** Progress does not republish selection, coverage or map overlays. */
+    public void setProgressListener(Executor displayQueue, IntConsumer listener) {
+        progressOwner = Objects.requireNonNull(displayQueue);
+        progressListener = Objects.requireNonNull(listener);
+    }
+
     /** A null context represents no active editable layer. */
     public void setContext(Context next) {
         setContext(next, false);
@@ -253,7 +282,7 @@ public final class HighwayReviewController implements AutoCloseable {
         if (live != liveMode || liveMode && (context != null && (next == null
                 || !sameLayerSource(context, next)))) {
             published = null;
-            selection = null;
+            setSelection(List.of(), null);
             stale = false;
             heldReset = null;
             if (current == null) stopScan(ScanState.IDLE, Failure.NONE);
@@ -271,7 +300,7 @@ public final class HighwayReviewController implements AutoCloseable {
             layerFootprintVersion++;
             heldReset = null;
         }
-        if (context != null && (next == null || !sameLayerSource(context, next))) selection = null;
+        if (context != null && (next == null || !sameLayerSource(context, next))) setSelection(List.of(), null);
         context = next;
         capabilities = nextCapabilities;
         if (!sameContext) {
@@ -389,6 +418,7 @@ public final class HighwayReviewController implements AutoCloseable {
     private void startScan(Attempt attempt) {
         scanState = ScanState.SCANNING;
         emit();
+        progressListener.accept(0);
         try {
             worker.execute(() -> {
                 boolean queued = false;
@@ -409,7 +439,7 @@ public final class HighwayReviewController implements AutoCloseable {
     public void invalidateLiveCoverage(Footprint replaced) {
         if (closed || !live || published == null || !intersects(replaced.area(), published.footprint())) return;
         published = null;
-        selection = null;
+        setSelection(List.of(), null);
         heldReset = null;
         stale = true;
         emit();
@@ -443,7 +473,9 @@ public final class HighwayReviewController implements AutoCloseable {
             return new Outcome(ScanState.NO_LOCAL_IMAGERY, Failure.NONE, null, null);
         }
         try {
-            var result = detector.detect(input, inputReader, attempt.token());
+            var result = detector.detect(input, inputReader, attempt.token(), percent -> progressOwner.execute(() -> {
+                if (!closed && current == attempt && !attempt.token().isCancelled()) progressListener.accept(percent);
+            }));
             if (result.coverage().containsKey(Coverage.CHANGED_IMAGERY)) return Outcome.failed(Failure.CHANGED_IMAGERY);
             if (result.coverage().containsKey(Coverage.CAPACITY)) return Outcome.failed(Failure.CAPACITY);
             if (attempt.live() != null) {
@@ -533,6 +565,7 @@ public final class HighwayReviewController implements AutoCloseable {
     public void setFilter(Optional<ReviewStatus> value) {
         if (closed) return;
         filter = Objects.requireNonNull(value);
+        setSelection(selectionKeys.stream().filter(key -> row(key).filter(this::matchesFilter).isPresent()).toList(), selection);
         emit();
     }
 
@@ -540,13 +573,29 @@ public final class HighwayReviewController implements AutoCloseable {
         if (closed) return;
         if (key == null || java.util.stream.Stream.concat(view.rows().stream(), view.savedAreas().stream())
                 .anyMatch(row -> row.key().equals(key))) {
-            selection = key;
+            setSelection(key == null ? List.of() : List.of(key), key);
             emit();
         }
     }
 
+    /** A list gesture addresses one set of currently visible rows. An empty set clears it. */
+    public void selectAreas(List<AreaKey> keys, AreaKey lead) {
+        if (closed) return;
+        var requested = keys.stream().distinct().toList();
+        if (requested.isEmpty() || (!stale || !live && requested.size() == 1) && view.rows().stream()
+                .map(Row::key).collect(java.util.stream.Collectors.toSet()).containsAll(requested)) {
+            setSelection(requested, lead);
+        }
+        emit();
+    }
+
+    private void setSelection(List<AreaKey> keys, AreaKey lead) {
+        selectionKeys = keys;
+        selection = keys.isEmpty() ? null : lead != null && keys.contains(lead) ? lead : keys.get(0);
+    }
+
     public void navigate(int direction) {
-        if (closed || direction == 0 || view.rows().isEmpty()) return;
+        if (closed || direction == 0 || live && stale || view.rows().isEmpty()) return;
         List<Row> rows = view.rows();
         for (int i = 0; i < rows.size(); i++) {
             if (rows.get(i).key().equals(selection)) {
@@ -675,6 +724,7 @@ public final class HighwayReviewController implements AutoCloseable {
     private void emit() {
         refreshRows();
         refreshMasks();
+        if (stale && selectionKeys.size() > 1) setSelection(List.of(), null);
         view = composeView();
         listener.accept(view);
     }
@@ -686,10 +736,13 @@ public final class HighwayReviewController implements AutoCloseable {
         List<Row> open = live && (renderedRows == null || renderedRows.evidence() != published
                 || !renderedRows.activeSource().equals(source)) ? List.of() : rows.open();
         Optional<Row> selected = row(selection).filter(row -> open.contains(row) || saved.contains(row));
+        Set<AreaKey> selectedKeys = Set.copyOf(selectionKeys);
+        List<Row> selectedRows = java.util.stream.Stream.concat(open.stream(), saved.stream())
+                .filter(row -> selectedKeys.contains(row.key())).toList();
         var decisions = statusView();
         boolean hasSavedMarks = decisions != null && !decisions.marks().isEmpty();
         boolean canKeepMark = live ? !stale && current == null : capabilities != null && capabilities.retention().allowed();
-        boolean mark = decisions != null && canKeepMark && capabilities != null && capabilities.localAnalysis().allowed() && selected.isPresent()
+        boolean mark = decisions != null && canKeepMark && capabilities != null && capabilities.localAnalysis().allowed() && selected.isPresent() && selectedRows.size() == 1
                 && source.map(ScanSource::scope).filter(selected.get().scope()::equals).isPresent()
                 && Objects.equals(renderedRows, rowsFor(published))
                 && (saved.contains(selected.get()) || published != null && sameLayerSource(published.context(), context));
@@ -726,7 +779,7 @@ public final class HighwayReviewController implements AutoCloseable {
         return new View(Optional.ofNullable(capabilities), scanState, visibleFailure, visiblePreparation,
                 visiblePreparationReason, downloaded, covered, uncovered,
                 published == null ? EMPTY : published.footprint(),
-                scanState == ScanState.NO_LOCAL_IMAGERY && !live ? downloaded : coverage.getOrDefault(Coverage.UNKNOWN_IMAGERY, EMPTY), coverage, stale, visible, saved, selected, actions);
+                scanState == ScanState.NO_LOCAL_IMAGERY && !live ? downloaded : coverage.getOrDefault(Coverage.UNKNOWN_IMAGERY, EMPTY), coverage, stale, visible, saved, selected, actions, selectedRows);
     }
 
     private Optional<ScanSource> activeSource() {
@@ -845,7 +898,13 @@ public final class HighwayReviewController implements AutoCloseable {
         rows = composed;
         renderedRows = input;
         failedRows = null;
-        if (Objects.equals(selection, previous)) selection = suggested;
+        if (selectionKeys.size() > 1) {
+            Set<AreaKey> survivingKeys = java.util.stream.Stream.concat(composed.open().stream(), composed.saved().stream())
+                    .filter(this::matchesFilter).map(Row::key).collect(java.util.stream.Collectors.toSet());
+            setSelection(selectionKeys.stream().filter(survivingKeys::contains).toList(), selection);
+        } else if (Objects.equals(selection, previous)) {
+            setSelection(suggested == null ? List.of() : List.of(suggested), suggested);
+        }
     }
 
     private static Rows composeRows(RowsInput input) {

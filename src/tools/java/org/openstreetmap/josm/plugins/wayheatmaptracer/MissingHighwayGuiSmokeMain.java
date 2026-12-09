@@ -352,7 +352,7 @@ public final class MissingHighwayGuiSmokeMain {
             click(panel, "Done");
             await("sample done", () -> rowTexts(panel).stream().anyMatch(row -> status(row, "Done")));
             require(edt(() -> MainApplication.getLayerManager().getEditLayer() == null), "Sample exposed an edit layer");
-            confirmReset(panel, "Clear all statuses", "all saved areas", 2);
+            confirmReset(panel, "Clear all marks", "all saved areas", 2);
             await("sample reset completed", () -> button(panel, "Scan for missing paths").isEnabled());
             click(panel, "Scan for missing paths");
             await("sample reset reopens findings", () -> matches(rowTexts(panel), "To review", "Missing way", SUSPICIOUS_DEVIATIONS));
@@ -433,7 +433,7 @@ public final class MissingHighwayGuiSmokeMain {
                 settleLiveDisplay(imagery, map);
                 require(edt(() -> hasLabel(panel, "Session-only marks")
                         && button(panel, "Scan this view").isShowing()
-                        && button(panel, "Verify OSM coverage for this view").isShowing()
+                        && button(panel, "Verify OSM coverage").isShowing()
                         && !button(panel, "Prepare imagery").isShowing()),
                         "Ordinary menu did not open the production session workflow");
                 if (!preexisting) passed(run, Check.LIVE_STOCK_DOWNLOAD_AND_MANAGED_DISPLAY);
@@ -443,7 +443,7 @@ public final class MissingHighwayGuiSmokeMain {
                 var afterFirstScan = liveQueries(api);
                 require(afterFirstScan.equals(beforeFirstScan), "Unverified Scan made a request: " + beforeFirstScan + " -> " + afterFirstScan);
 
-                click(panel, "Verify OSM coverage for this view");
+                click(panel, "Verify OSM coverage");
                 await("explicit verification identifies the witness-free hole", () -> hasLabel(panel, "OSM coverage partly verified")
                         && hasLabel(panel, "unchanged mapped highway node"));
                 var beforeVerifiedScan = liveQueries(api);
@@ -567,7 +567,7 @@ public final class MissingHighwayGuiSmokeMain {
                 imagery.captureReviewDisplay(map).filter(display ->
                         display.viewport().area().contains(witness.lon(), witness.lat())
                         && display.tiles().containsKey(LiveScene.address(0, 0))).isPresent());
-        click(panel, "Verify OSM coverage for this view");
+        click(panel, "Verify OSM coverage");
         await("verified narrow view", () -> hasLabel(panel, "OSM coverage verified for this view"));
         click(panel, "Scan this view");
         await("narrow view is entirely comparison margin", () -> hasLabel(panel, "Boundary margin")
@@ -586,7 +586,7 @@ public final class MissingHighwayGuiSmokeMain {
         await("selected assessed row can be marked", () -> button(panel, "Done").isEnabled());
         settleLiveDisplay(imagery, map);
         api.addUnexplainedHighway = true;
-        click(panel, "Verify OSM coverage for this view");
+        click(panel, "Verify OSM coverage");
         await("reverification revokes old assessments", () -> hasLabel(panel, "Download the visible area from the active OSM API")
                 && hasLabel(panel, "Results stale") && !button(panel, "Done").isEnabled()
                 && !button(panel, "Ignore").isEnabled() && !button(panel, "To review").isEnabled()
@@ -656,23 +656,31 @@ public final class MissingHighwayGuiSmokeMain {
 
     private static void verifyLiveFindings(Path run, HighwayReviewDialog panel, MapView map) throws Exception {
         edt(() -> {
-            setCoverageOverlay(panel, "Scan: OSM coverage unknown");
+            setCoverageOverlay(panel, "Unverified OSM");
             require(overlayColor(map, LiveScene.OSM_HOLE, new Color(50, 120, 255, 80), 0)
                     && !overlayColor(map, LiveScene.ALIGNED, new Color(50, 120, 255, 80), 0),
                     "OSM coverage overlay missed the interior gap or included the aligned control");
-            setCoverageOverlay(panel, "Scan: Imagery unavailable");
+            setCoverageOverlay(panel, "Missing imagery");
             require(overlayColor(map, LiveScene.MISSING_TILE, new Color(50, 120, 255, 80), 0)
                     && !overlayColor(map, LiveScene.ALIGNED, new Color(50, 120, 255, 80), 0),
                     "Imagery coverage overlay missed the unavailable tile or included the aligned control");
-            setCoverageOverlay(panel, "Scan: Area assessed");
+            setCoverageOverlay(panel, "Assessed area");
             require(overlayColor(map, LiveScene.ALIGNED, new Color(50, 120, 255, 80), 0),
                     "Aligned negative control was not assessed");
-            setCoverageOverlay(panel, "No coverage overlay");
+            setCoverageOverlay(panel, "Off");
             return null;
         });
         passed(run, Check.LIVE_COVERAGE_HOLE_AND_MISSING_TILE);
 
         var robot = new Robot();
+        edt(() -> {
+            rows(panel).setSelectionInterval(0, 1);
+            return null;
+        });
+        await("both selected findings visible together", () -> rows(panel).getSelectedIndices().length == 2
+                && overlayColor(map, LiveScene.MISSING, Color.MAGENTA, 6)
+                && overlayColor(map, LiveScene.DEVIATION, Color.CYAN, 6)
+                && !button(panel, "Ignore").isEnabled());
         clickRow(robot, panel, row -> normalize(row).contains("missing way"));
         await("selected Missing way highlighted the separate ridge", () -> selected(panel, "Missing way")
                 && overlayColor(map, LiveScene.MISSING, Color.MAGENTA, 6));
@@ -691,7 +699,7 @@ public final class MissingHighwayGuiSmokeMain {
 
     private static void setCoverageOverlay(HighwayReviewDialog panel, String mode) {
         descendants(panel, JComboBox.class).stream().filter(combo -> combo.getItemCount() > 0
-                && "No coverage overlay".equals(combo.getItemAt(0))).findFirst().orElseThrow().setSelectedItem(mode);
+                && "Off".equals(combo.getItemAt(0))).findFirst().orElseThrow().setSelectedItem(mode);
     }
 
     private static boolean overlayColor(MapView map, LatLon location, Color color, int tolerance) {
@@ -841,8 +849,8 @@ public final class MissingHighwayGuiSmokeMain {
             map().zoomTo(missing.viewport());
             return null;
         });
-        await("area reset enabled in subset layer", () -> button(panel, "Clear statuses in downloaded area").isEnabled());
-        confirmReset(panel, "Clear statuses in downloaded area", "active downloaded area", 1);
+        await("area reset enabled in subset layer", () -> button(panel, "Clear area marks").isEnabled());
+        confirmReset(panel, "Clear area marks", "active downloaded area", 1);
         await("area reset cleared the inside mark and retained the outside mark",
                 () -> onlyOutsideMarkRemains(rowTexts(panel)));
         edt(() -> { MainApplication.getLayerManager().setActiveLayer(fixture.full()); return null; });
@@ -855,7 +863,7 @@ public final class MissingHighwayGuiSmokeMain {
                 && rowTexts(panel).stream().anyMatch(row -> status(row, "Done") && deviationRow(row)));
         passed(run, Check.DOWNLOADED_AREA_RESET);
 
-        confirmReset(panel, "Clear all statuses", "all saved areas, sources and activities", 1);
+        confirmReset(panel, "Clear all marks", "all saved areas, sources and activities", 1);
         await("global reset reopens both areas without scanning", () ->
                 hasLabel(panel, "Scan: COMPLETE") && matches(rowTexts(panel), "To review", "Missing way", SUSPICIOUS_DEVIATIONS));
         passed(run, Check.GLOBAL_RESET);
@@ -865,7 +873,7 @@ public final class MissingHighwayGuiSmokeMain {
                 hasLabel(panel, "No known downloaded OSM area in the active layer")
                 && !button(panel, "Prepare imagery").isEnabled()
                 && !button(panel, "Scan for missing paths").isEnabled()
-                && !button(panel, "Clear statuses in downloaded area").isEnabled());
+                && !button(panel, "Clear area marks").isEnabled());
         require(fixture.noFootprint().getDataSet().getDataSources().isEmpty(), "No-footprint fixture has source bounds");
         passed(run, Check.NO_DOWNLOAD_FOOTPRINT);
         require(calls.get() == 0, "Cached prepare or local scan triggered transport after restart");

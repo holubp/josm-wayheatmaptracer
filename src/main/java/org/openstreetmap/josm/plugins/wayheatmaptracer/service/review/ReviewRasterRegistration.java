@@ -47,7 +47,11 @@ public record ReviewRasterRegistration(String projectionCode, double east, doubl
         var coverage = new java.util.EnumMap<ReviewScanResult.Coverage, ReviewScanInput.Footprint>(
                 ReviewScanResult.Coverage.class);
         result.coverage().forEach((kind, footprint) -> coverage.put(kind, toMap(footprint)));
-        return new ReviewScanResult(areas, coverage);
+        var nativeRidges = result.ridges();
+        return new ReviewScanResult(areas, coverage, (lon, lat) -> {
+            var nativePoint = toRaster(new LatLon(lat, lon));
+            return nativeRidges.nearest(nativePoint.lon(), nativePoint.lat());
+        });
     }
 
     private ReviewScanInput.Footprint toMap(ReviewScanInput.Footprint footprint) {

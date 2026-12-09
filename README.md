@@ -313,8 +313,7 @@ The shortcut keys below are requested defaults. JOSM may reassign a conflict or 
 With an editable OSM layer and one visible managed heatmap, open
 **More tools → Missing Highway Review** in Web Mercator. Click **Scan this
 view** to review the current map viewport using the heatmap tiles already
-displayed. If OSM coverage is unknown, click **Verify OSM coverage for this
-view**, then scan again. Verification reads the active OSM API and compares
+displayed. If OSM coverage is unknown, click **Verify OSM coverage**, then scan again. Verification reads the active OSM API and compares
 its response with the open layer. It leaves the edit layer unchanged.
 Imagery gaps, unverified OSM and areas without enough comparison context
 appear as separate coverage reasons. Wait for more imagery to load normally
@@ -323,11 +322,27 @@ and click Scan again to include it.
 **Missing way** identifies a sustained ridge with no plausible mapped
 highway, or a separate ridge where the nearby highway has its own support.
 **Suspicious deviations** identify a sustained displaced ridge that may
-correspond to the mapped highway. Select a row to
-centre the map and see the evidence. Adjust **Minimum outside length (m)**
-and **Highway tolerance (m)** for the area you are reviewing. **Ignore**,
+correspond to the mapped highway. Click a finding to centre the map. Ctrl-click
+to add or remove individual areas, or Shift-click to select a range. The map
+fits the selected areas together. Select one area to mark it. **Ignore**,
 **Done**, and **To review** update geographic marks for the current session.
 The review leaves OSM data and Undo/Redo history intact.
+
+Under **Scan thresholds**, both settings show ground metres beside the value.
+**Minimum trace length** defaults to
+25 m of supported length along one linked trace outside a plausible mapped
+highway. The scanner can bridge a small interruption, but the gap contributes
+zero metres. Separate traces are measured independently. **Highway tolerance**
+defaults to 7 m sideways. A trace running 3 m alongside a mapped
+track should count as mapped. A different trace that crosses the same track
+can still qualify on either side.
+
+To compare two similar places, pan each one to the centre of the map and
+click **Explain map centre**. The last scan reports the local coverage and,
+where available, the nearest measured stretch within 5 m. It distinguishes a
+mapped trace, a short stretch, and a qualifying finding. When the detector
+could not link a line there, the image can still contain visible marks.
+Use **Coverage overlay** to see how far an unassessed region extends.
 
 Use **Alt+Shift+Right** and **Alt+Shift+Left** to navigate, **Alt+Shift+I**
 to ignore a finding, and **Alt+Shift+E** to mark it done. The shortcuts

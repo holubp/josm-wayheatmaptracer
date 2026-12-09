@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CancellationException;
+import java.util.function.IntConsumer;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.IntensitySamplingMode;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.ManagedModernPreviewSource;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewArea.GeographicPoint;
@@ -34,6 +35,8 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScan
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanInput.HighwaySegment;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanInput.TileIdentity;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanResult.Coverage;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanResult.RidgeDecision;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanResult.RidgeMeasurement;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.CancellationToken;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileAddress;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.TileDecoderClassifier;
@@ -54,6 +57,7 @@ public final class HighwayGapDetector {
     private static final double ROAD_DIRECTION = Math.cos(Math.toRadians(32));
     private static final double CONNECTION_DIRECTION = Math.cos(Math.toRadians(52));
     private static final double MAX_GAP_METRES = 2;
+    private static final double MAX_VERTEX_GAP_METRES = 2;
     private static final double MIN_COMPARISON_OVERLAP_METRES = 6;
     private static final double MIN_GROUP_OVERLAP_METRES = 8;
     private static final double GROUP_DIRECTION = Math.cos(Math.toRadians(18));
@@ -90,6 +94,12 @@ public final class HighwayGapDetector {
      * @throws CancellationException if the caller cancels before completion
      */
     public ReviewScanResult detect(ReviewScanInput input, PreparedRasterReader reader, CancellationToken token) {
+        return detect(input, reader, token, percent -> { });
+    }
+
+    ReviewScanResult detect(ReviewScanInput input, PreparedRasterReader reader, CancellationToken token,
+            IntConsumer reportPercent) {
+        ScanProgress progress = new ScanProgress(reportPercent);
         Objects.requireNonNull(input);
         Objects.requireNonNull(reader);
         Objects.requireNonNull(token);
@@ -112,6 +122,7 @@ public final class HighwayGapDetector {
             // Validate every prepared original, including tiles outside the sampling footprint.
             Area missing = new Area(coverage.downloaded);
             Area coarse = new Area();
+            int validated = 0;
             for (ManagedTileAddress address : addresses) {
                 check(token);
                 TileIdentity identity = input.tileManifest().get(address);
@@ -125,13 +136,14 @@ public final class HighwayGapDetector {
                 raster.validate(identity, !tooCoarse);
                 if (tooCoarse) coarse.add(tileArea);
                 missing.subtract(tileArea);
+                progress.update(0, 10, ++validated, addresses.size());
             }
             coverage.excludeCoarse(coarse, halo);
             coverage.excludeMissing(missing, halo);
             if (coverage.assessed.isEmpty()) return coverage.result(List.of());
 
-            RidgeGraph graph = RidgeGraph.extract(raster, addresses, coverage.assessed, token);
-            List<List<RidgePoint>> paths = graph.paths(raster, coverage.assessed, token);
+            RidgeGraph graph = RidgeGraph.extract(raster, addresses, coverage.assessed, token, progress);
+            List<List<RidgePoint>> paths = graph.paths(raster, coverage.assessed, token, progress);
             ComparisonWork work = new ComparisonWork(token);
             List<Road> segments = new ArrayList<>();
             for (HighwaySegment highway : input.highways()) {
@@ -140,10 +152,13 @@ public final class HighwayGapDetector {
                 if (!Double.isFinite(road.length)) return coverage.refused(UNKNOWN_OSM);
                 if (road.length > 0) segments.add(road);
             }
-            RoadIndex roads = new RoadIndex(segments, work);
-            List<ReviewArea> results = compare(paths, roads, raster, coverage, input.options(), token);
+            RoadIndex roads = new RoadIndex(segments, work, true);
+            coverage.notes = new RidgeNotes(frame, paths.stream().mapToInt(path -> path.size() - 1).sum());
+            List<ReviewArea> results = compare(paths, roads, raster, coverage, input.options(), token, progress);
+            progress.update(95, 95, 0, 1);
             results = groupAreas(results, frame, coverage.assessed, work);
             check(token);
+            progress.update(99, 99, 0, 1);
             return coverage.result(results);
         } catch (ChangedImagery exception) {
             check(token);
@@ -151,6 +166,24 @@ public final class HighwayGapDetector {
         } catch (CapacityExceeded exception) {
             check(token);
             return coverage.refused(CAPACITY);
+        }
+    }
+
+    /** Fixed stage weights; count actual work within each stage. The owner publishes completion. */
+    private static final class ScanProgress {
+        private final IntConsumer listener;
+        private int last;
+
+        ScanProgress(IntConsumer listener) {
+            this.listener = Objects.requireNonNull(listener);
+        }
+
+        void update(int start, int end, long done, long total) {
+            int percent = start + (int) ((end - start) * done / Math.max(1L, total));
+            if (percent > last) {
+                last = percent;
+                listener.accept(percent);
+            }
         }
     }
 
@@ -166,6 +199,7 @@ public final class HighwayGapDetector {
         private final Area available;
         private final Area assessed;
         private final EnumMap<Coverage, Area> exclusions = new EnumMap<>(Coverage.class);
+        private RidgeNotes notes;
 
         ScanCoverage(ReviewScanInput input) {
             downloaded = input.downloaded().area();
@@ -221,7 +255,7 @@ public final class HighwayGapDetector {
             EnumMap<Coverage, Footprint> result = new EnumMap<>(Coverage.class);
             result.put(ASSESSED, new Footprint(assessed));
             exclusions.forEach((reason, area) -> result.put(reason, new Footprint(area)));
-            return new ReviewScanResult(areas, result);
+            return notes == null ? new ReviewScanResult(areas, result) : new ReviewScanResult(areas, result, notes);
         }
     }
 
@@ -402,9 +436,11 @@ public final class HighwayGapDetector {
         private final List<RidgePoint> ordered = new ArrayList<>();
 
         static RidgeGraph extract(Raster raster, List<ManagedTileAddress> addresses, Area assessed,
-                CancellationToken token) {
+                CancellationToken token, ScanProgress progress) {
             RidgeGraph graph = new RidgeGraph();
-            for (ManagedTileAddress address : addresses) {
+            long totalRows = (long) addresses.size() * TILE;
+            for (int tileIndex = 0; tileIndex < addresses.size(); tileIndex++) {
+                ManagedTileAddress address = addresses.get(tileIndex);
                 check(token);
                 if (!assessed.intersects(raster.frame.tileBounds(address))) continue;
                 // Keep the owning tile while sampling its neighbours through the cache.
@@ -413,6 +449,7 @@ public final class HighwayGapDetector {
                 long left = address.x() * (long) TILE, top = address.y() * (long) TILE;
                 for (int y = 0; y < TILE; y++) {
                     check(token);
+                    progress.update(10, 65, (long) tileIndex * TILE + y, totalRows);
                     double pitch = raster.frame.pitch(top + y + .5);
                     for (int x = 0; x < TILE; x++) {
                         double centre = (tile[y * TILE + x] & 255) / 255.0;
@@ -460,9 +497,12 @@ public final class HighwayGapDetector {
             return new RidgePoint(new Pixel(x, y), px, py, -ny, nx, peak);
         }
 
-        List<List<RidgePoint>> paths(Raster raster, Area assessed, CancellationToken token) {
+        List<List<RidgePoint>> paths(Raster raster, Area assessed, CancellationToken token, ScanProgress progress) {
+            progress.update(65, 65, 0, 1);
             connect(raster, assessed, false, token);
+            progress.update(72, 72, 0, 1);
             connect(raster, assessed, true, token);
+            progress.update(79, 79, 0, 1);
             List<List<RidgePoint>> paths = new ArrayList<>();
             for (RidgePoint point : ordered) {
                 check(token);
@@ -563,11 +603,31 @@ public final class HighwayGapDetector {
             // A projected station only witnesses road geometry within the segment's extent.
             if (position < 0 || position > 1) return null;
             double px = ax + position * dx, py = ay + position * dy;
-            return new RoadHit(px, py, dx / length, dy / length, Math.hypot(x - px, y - py));
+            return new RoadHit(this, px, py, dx / length, dy / length, Math.hypot(x - px, y - py));
+        }
+
+        private boolean endsAt(double x, double y) {
+            return (x == ax && y == ay) || (x == bx && y == by);
+        }
+
+        private boolean nearestIsVertex(RoadVertex vertex, RidgeEdge edge) {
+            return nearestIsVertex(vertex, edge.x, edge.y);
+        }
+
+        private boolean nearestIsVertex(RoadVertex vertex, double x, double y) {
+            double along = (x - vertex.x) * dx + (y - vertex.y) * dy;
+            return vertex.x == ax && vertex.y == ay ? along <= 0 : along >= 0;
+        }
+
+        private double directionFrom(RoadVertex vertex, double tx, double ty) {
+            double alignment = (tx * dx + ty * dy) / length;
+            return vertex.x == ax && vertex.y == ay ? alignment : -alignment;
         }
     }
 
-    private record RoadHit(double x, double y, double tx, double ty, double distance) { }
+    private record RoadVertex(double x, double y) { }
+
+    private record RoadHit(Road road, double x, double y, double tx, double ty, double distance) { }
 
     private static final class ComparisonWork {
         private final CancellationToken token;
@@ -589,11 +649,27 @@ public final class HighwayGapDetector {
         private final Road[] roads;
         private final RoadNode root;
         private final ComparisonWork work;
+        private final Map<RoadVertex, List<Road>> joins;
 
         RoadIndex(List<Road> segments, ComparisonWork work) {
+            this(segments, work, false);
+        }
+
+        RoadIndex(List<Road> segments, ComparisonWork work, boolean matchVertices) {
             this.work = work;
             roads = segments.toArray(Road[]::new);
             root = build(0, roads.length);
+            if (matchVertices) {
+                joins = new HashMap<>();
+                for (Road road : roads) {
+                    check(work.token);
+                    joins.computeIfAbsent(new RoadVertex(road.ax, road.ay), ignored -> new ArrayList<>()).add(road);
+                    joins.computeIfAbsent(new RoadVertex(road.bx, road.by), ignored -> new ArrayList<>()).add(road);
+                }
+                joins.values().removeIf(incident -> incident.size() == 1);
+            } else {
+                joins = Map.of();
+            }
         }
 
         private RoadNode build(int start, int end) {
@@ -619,25 +695,54 @@ public final class HighwayGapDetector {
         }
 
         RoadHit match(double x, double y, double tx, double ty, double radius, double direction) {
-            return match(root, x, y, tx, ty, radius, direction, null);
+            return match(x, y, tx, ty, radius, direction, 0);
+        }
+
+        RoadHit match(double x, double y, double tx, double ty, double radius, double direction, double vertexRadius) {
+            return match(root, x, y, tx, ty, radius, direction, vertexRadius, null);
         }
 
         private RoadHit match(RoadNode node, double x, double y, double tx, double ty, double limit,
-                double direction, RoadHit best) {
+                double direction, double vertexLimit, RoadHit best) {
             if (node == null) return best;
             work.visit();
             double radius = best == null ? limit : best.distance;
             if (x + radius < node.left || x - radius > node.right
                     || y + radius < node.top || y - radius > node.bottom) return best;
             if (node.first != null) {
-                best = match(node.first, x, y, tx, ty, limit, direction, best);
-                return match(node.second, x, y, tx, ty, limit, direction, best);
+                best = match(node.first, x, y, tx, ty, limit, direction, vertexLimit, best);
+                return match(node.second, x, y, tx, ty, limit, direction, vertexLimit, best);
             }
             for (int i = node.start; i < node.end; i++) {
-                RoadHit hit = roads[i].hit(x, y, tx, ty, direction);
+                Road road = roads[i];
+                RoadHit hit = road.hit(x, y, tx, ty, direction);
+                if (hit == null && vertexLimit > 0) {
+                    double radiusForVertex = best == null ? vertexLimit : Math.min(vertexLimit, best.distance);
+                    hit = vertexHit(road, x, y, tx, ty, direction, radiusForVertex);
+                }
                 if (hit != null && hit.distance <= limit && preferred(hit, best, tx, ty)) best = hit;
             }
             return best;
+        }
+
+        private RoadHit vertexHit(Road road, double x, double y, double tx, double ty, double direction, double limit) {
+            double alignment = (tx * road.dx + ty * road.dy) / road.length;
+            if (Math.abs(alignment) < direction) return null;
+            boolean before = (x - road.ax) * road.dx + (y - road.ay) * road.dy < 0;
+            RoadVertex vertex = before ? new RoadVertex(road.ax, road.ay) : new RoadVertex(road.bx, road.by);
+            double distance = Math.hypot(vertex.x - x, vertex.y - y);
+            if (distance > limit) return null;
+            var incident = joins.get(vertex);
+            if (incident == null) return null;
+            double directionFrom = road.directionFrom(vertex, tx, ty);
+            for (Road other : incident) {
+                work.visit();
+                if (other != road && other.directionFrom(vertex, tx, ty) * Math.signum(directionFrom) <= -direction
+                        && other.nearestIsVertex(vertex, x, y)) {
+                    return new RoadHit(road, vertex.x, vertex.y, road.dx / road.length, road.dy / road.length, distance);
+                }
+            }
+            return null;
         }
 
         private static boolean preferred(RoadHit hit, RoadHit best, double tx, double ty) {
@@ -666,29 +771,176 @@ public final class HighwayGapDetector {
             double pixels, double pitch, boolean direct, RoadHit road) {
         double length() { return pixels * pitch; }
         double supportedLength() { return direct ? length() : 0; }
+        boolean withinTolerance(ReviewScanOptions options) {
+            return road != null && road.distance * pitch <= options.highwayToleranceMetres();
+        }
+        RidgeEdge withRoad(RoadHit hit) {
+            return new RidgeEdge(a, b, x, y, dx, dy, pixels, pitch, direct, hit);
+        }
     }
 
     private record MeasuredPath(List<RidgeEdge> edges, Evidence[] labels) { }
 
-    private static List<ReviewArea> compare(List<List<RidgePoint>> paths, RoadIndex roads, Raster raster,
-            ScanCoverage coverage, ReviewScanOptions options, CancellationToken token) {
-        List<MeasuredPath> measuredPaths = new ArrayList<>();
-        for (List<RidgePoint> path : paths) {
-            check(token);
-            List<RidgeEdge> edges = new ArrayList<>();
-            double length = 0;
-            for (int i = 1; i < path.size(); i++) {
-                check(token);
-                RidgePoint a = path.get(i - 1), b = path.get(i);
-                double x = (a.x + b.x) / 2, y = (a.y + b.y) / 2;
-                double dx = b.x - a.x, dy = b.y - a.y;
-                double pixels = Math.hypot(dx, dy), pitch = raster.frame.pitch(y);
-                boolean direct = a.adjacent(b) && raster.sample(x, y) >= MIN_PEAK;
-                length += direct ? pixels * pitch : 0;
-                edges.add(new RidgeEdge(a, b, x, y, dx / pixels, dy / pixels, pixels, pitch, direct,
-                        roads.match(x, y, dx / pixels, dy / pixels, roadNeighbourhood(options) / pitch, ROAD_DIRECTION)));
+    /** One midpoint per directly supported edge at most, bounded by the ridge graph's centre limit.
+     * The completed scan keeps these small arrays in memory for explicit point inspection.
+     */
+    private static final class RidgeNotes implements ReviewScanResult.RidgeLookup {
+        private final Frame frame;
+        private final double[] xs, ys;
+        private final RidgeMeasurement[] measurements;
+        private int size;
+
+        RidgeNotes(Frame frame, int capacity) {
+            this.frame = frame;
+            xs = new double[capacity];
+            ys = new double[capacity];
+            measurements = new RidgeMeasurement[capacity];
+        }
+
+        void record(List<RidgeEdge> edges, int start, int end, RidgeDecision decision, double length) {
+            var measurement = new RidgeMeasurement(decision, length);
+            for (int i = start; i < end; i++) {
+                RidgeEdge edge = edges.get(i);
+                if (!edge.direct) continue;
+                xs[size] = edge.x;
+                ys[size] = edge.y;
+                measurements[size++] = measurement;
             }
-            if (length < options.minimumOutsideLengthMetres()) continue;
+        }
+
+        @Override public java.util.Optional<RidgeMeasurement> nearest(double lon, double lat) {
+            double x = frame.x(lon), y = frame.y(lat);
+            double radius = 5 / frame.pitch(y);
+            double best = radius * radius;
+            RidgeMeasurement found = null;
+            for (int i = 0; i < size; i++) {
+                double dx = xs[i] - x, dy = ys[i] - y, distance = dx * dx + dy * dy;
+                if (distance < best) {
+                    best = distance;
+                    found = measurements[i];
+                }
+            }
+            return java.util.Optional.ofNullable(found);
+        }
+    }
+
+    private static List<RidgeEdge> measureRoadOverlap(List<RidgePoint> path, RoadIndex roads, Raster raster,
+            ReviewScanOptions options, CancellationToken token) {
+        var edges = new ArrayList<RidgeEdge>(path.size() - 1);
+        var stations = new double[path.size()];
+        for (int i = 1; i < path.size(); i++) {
+            check(token);
+            RidgePoint a = path.get(i - 1), b = path.get(i);
+            double x = (a.x + b.x) / 2, y = (a.y + b.y) / 2;
+            double dx = b.x - a.x, dy = b.y - a.y;
+            double pixels = Math.hypot(dx, dy), pitch = raster.frame.pitch(y);
+            boolean direct = a.adjacent(b) && raster.sample(x, y) >= MIN_PEAK;
+            stations[i] = stations[i - 1] + pixels * pitch;
+            edges.add(new RidgeEdge(a, b, x, y, dx / pixels, dy / pixels, pixels, pitch, direct, null));
+        }
+
+        double halfSpan = MIN_COMPARISON_OVERLAP_METRES / 2;
+        double neighbourhood = roadNeighbourhood(options);
+        int left = 0, right = 0;
+        for (int i = 0; i < edges.size(); i++) {
+            check(token);
+            RidgeEdge edge = edges.get(i);
+            double station = (stations[i] + stations[i + 1]) / 2;
+            right = Math.max(right, i + 1);
+            while (right < edges.size() && edges.get(right).direct && stations[right + 1] <= station + halfSpan) {
+                right++;
+            }
+            while (left < i && stations[left] < station - halfSpan) left++;
+
+            double tolerance = options.highwayToleranceMetres() / edge.pitch;
+            RoadHit road = roads.match(edge.x, edge.y, edge.dx, edge.dy, neighbourhood / edge.pitch, ROAD_DIRECTION,
+                    edge.direct ? tolerance : 0);
+            // Compare short lateral variations with the direction of their sustained stretch.
+            // Keep the original measured sample, and require near-parallel advancing road hits.
+            if (edge.direct && right - left > 1 && (road == null || road.distance > tolerance)) {
+                double dx = path.get(right).x - path.get(left).x;
+                double dy = path.get(right).y - path.get(left).y;
+                double chord = Math.hypot(dx, dy);
+                // A pronounced bend or reversal cannot establish a second matching direction.
+                if (chord * edge.pitch >= ROAD_DIRECTION * (stations[right] - stations[left])) {
+                    RoadHit sustained = roads.match(edge.x, edge.y, dx / chord, dy / chord, tolerance, ROAD_DIRECTION, tolerance);
+                    if (sustained != null) road = sustained;
+                }
+            }
+            edges.set(i, edge.withRoad(road));
+            if (!edge.direct) left = i + 1;
+        }
+        matchSharedRoadVertices(edges, options, token);
+        return edges;
+    }
+
+    private static void matchSharedRoadVertices(List<RidgeEdge> edges, ReviewScanOptions options, CancellationToken token) {
+        for (int i = 1; i < edges.size() - 1;) {
+            check(token);
+            var before = edges.get(i - 1);
+            if (!before.direct || !before.withinTolerance(options) || edges.get(i).withinTolerance(options)) {
+                i++;
+                continue;
+            }
+            int end = i;
+            double span = 0;
+            while (end < edges.size() && edges.get(end).direct && !edges.get(end).withinTolerance(options)
+                    && span <= MAX_VERTEX_GAP_METRES) {
+                span += edges.get(end++).length();
+            }
+            if (end > i && end < edges.size() && span <= MAX_VERTEX_GAP_METRES) {
+                matchSharedRoadVertex(edges, i, end, before, edges.get(end), options);
+            }
+            i = Math.max(end, i + 1);
+        }
+    }
+
+    private static void matchSharedRoadVertex(List<RidgeEdge> edges, int start, int end, RidgeEdge before,
+            RidgeEdge after, ReviewScanOptions options) {
+        if (!after.direct || !after.withinTolerance(options)) return;
+        Road first = before.road.road, second = after.road.road;
+        RoadVertex vertex = sharedVertex(first, second);
+        if (vertex == null || !passesThroughVertex(before, after, vertex)) return;
+        for (int i = start; i < end; i++) {
+            RidgeEdge edge = edges.get(i);
+            double distance = Math.hypot(vertex.x - edge.x, vertex.y - edge.y);
+            if (distance * edge.pitch > options.highwayToleranceMetres()
+                    || !first.nearestIsVertex(vertex, edge) || !second.nearestIsVertex(vertex, edge)) return;
+        }
+        // The common vertex is an observed point on both segments. Repeated matches to it
+        // add no advance, and isolated road ends cannot explain adjacent ridge stations.
+        for (int i = start; i < end; i++) {
+            RidgeEdge edge = edges.get(i);
+            var hit = new RoadHit(first, vertex.x, vertex.y, before.road.tx, before.road.ty,
+                    Math.hypot(vertex.x - edge.x, vertex.y - edge.y));
+            edges.set(i, edge.withRoad(hit));
+        }
+    }
+
+    private static RoadVertex sharedVertex(Road first, Road second) {
+        boolean atStart = second.endsAt(first.ax, first.ay), atEnd = second.endsAt(first.bx, first.by);
+        if (atStart == atEnd) return null;
+        return atStart ? new RoadVertex(first.ax, first.ay) : new RoadVertex(first.bx, first.by);
+    }
+
+    private static boolean passesThroughVertex(RidgeEdge before, RidgeEdge after, RoadVertex vertex) {
+        return (vertex.x - before.road.x) * before.dx + (vertex.y - before.road.y) * before.dy >= -1e-7
+                && (after.road.x - vertex.x) * after.dx + (after.road.y - vertex.y) * after.dy >= -1e-7;
+    }
+
+    private static List<ReviewArea> compare(List<List<RidgePoint>> paths, RoadIndex roads, Raster raster,
+            ScanCoverage coverage, ReviewScanOptions options, CancellationToken token, ScanProgress progress) {
+        List<MeasuredPath> measuredPaths = new ArrayList<>();
+        for (int pathIndex = 0; pathIndex < paths.size(); pathIndex++) {
+            check(token);
+            progress.update(80, 95, pathIndex, paths.size());
+            List<RidgePoint> path = paths.get(pathIndex);
+            List<RidgeEdge> edges = measureRoadOverlap(path, roads, raster, options, token);
+            double length = edges.stream().mapToDouble(RidgeEdge::supportedLength).sum();
+            if (length < options.minimumOutsideLengthMetres()) {
+                coverage.notes.record(edges, 0, edges.size(), RidgeDecision.SHORT, length);
+                continue;
+            }
             Evidence[] labels = classify(edges, raster, options, token);
             MeasuredPath measured = new MeasuredPath(edges, labels);
             markUnknownComparison(measured, raster.frame, coverage, token);
@@ -699,7 +951,7 @@ public final class HighwayGapDetector {
         for (MeasuredPath measured : measuredPaths) {
             keepAssessedEvidence(measured, raster.frame, coverage.assessed, token);
             totalPortions += appendAreas(areas, measured, raster.frame, coverage.assessed, options,
-                    MAX_PORTIONS - totalPortions, token);
+                    MAX_PORTIONS - totalPortions, token, coverage.notes);
         }
         return areas;
     }
@@ -714,7 +966,7 @@ public final class HighwayGapDetector {
                 labels[i++] = Evidence.MISSING;
                 continue;
             }
-            boolean explained = first.road.distance * first.pitch <= options.highwayToleranceMetres();
+            boolean explained = first.withinTolerance(options);
             int end = i + 1;
             double overlap = 0;
             while (end < edges.size() && coherentRoad(edges.get(end - 1), edges.get(end), options, explained)) {
@@ -797,13 +1049,25 @@ public final class HighwayGapDetector {
     }
 
     private static boolean coherentRoad(RidgeEdge previous, RidgeEdge next, ReviewScanOptions options, boolean explained) {
-        if (next.road == null || (next.road.distance * next.pitch <= options.highwayToleranceMetres()) != explained) {
+        if (next.road == null || next.withinTolerance(options) != explained) {
             return false;
         }
         double dx = next.road.x - previous.road.x, dy = next.road.y - previous.road.y;
         double pitch = (previous.pitch + next.pitch) / 2;
-        return Math.hypot(dx, dy) * pitch <= Math.max(2, (previous.length() + next.length()) * 1.4)
-                && (dx * next.dx + dy * next.dy) * pitch >= -.35;
+        if ((dx * next.dx + dy * next.dy) * pitch < -.35) return false;
+        if (Math.hypot(dx, dy) * pitch <= Math.max(2, (previous.length() + next.length()) * 1.4)) return true;
+        if (!explained || !previous.direct || !next.direct || supportedRoadAdvance(previous, next) <= 0) return false;
+
+        // The closest point can jump across the inside of a bend. Continue only across the
+        // actual local join, while supportedRoadAdvance still caps credit to measured ridge length.
+        RoadVertex vertex = sharedVertex(previous.road.road, next.road.road);
+        return vertex != null && passesThroughVertex(previous, next, vertex)
+                && nearVertex(previous, vertex, options) && nearVertex(next, vertex, options);
+    }
+
+    private static boolean nearVertex(RidgeEdge edge, RoadVertex vertex, ReviewScanOptions options) {
+        return Math.hypot(vertex.x - edge.road.x, vertex.y - edge.road.y) * edge.pitch <= MIN_COMPARISON_OVERLAP_METRES / 2
+                && Math.hypot(vertex.x - edge.x, vertex.y - edge.y) * edge.pitch <= options.highwayToleranceMetres();
     }
 
     private static OnRoad onRoad(RidgeEdge edge, Raster raster, ReviewScanOptions options) {
@@ -883,7 +1147,7 @@ public final class HighwayGapDetector {
     }
 
     private static int appendAreas(List<ReviewArea> areas, MeasuredPath path, Frame frame, Area assessed,
-            ReviewScanOptions options, int remainingPortions, CancellationToken token) {
+            ReviewScanOptions options, int remainingPortions, CancellationToken token, RidgeNotes notes) {
         List<RidgeEdge> edges = path.edges;
         Evidence[] labels = path.labels;
         List<SupportedPortion> portions = new ArrayList<>();
@@ -897,6 +1161,12 @@ public final class HighwayGapDetector {
             while (end < labels.length && labels[end] == label) {
                 length += edges.get(end++).supportedLength();
                 if ((end & 255) == 0) check(token);
+            }
+            if (label != Evidence.UNKNOWN) {
+                RidgeDecision decision = label == Evidence.EXPLAINED ? RidgeDecision.MATCHED :
+                        length < options.minimumOutsideLengthMetres() ? RidgeDecision.SHORT :
+                        label == Evidence.MISSING ? RidgeDecision.MISSING : RidgeDecision.DEVIATION;
+                notes.record(edges, i, end, decision, length);
             }
             if ((label == Evidence.MISSING || label == Evidence.DEVIATION)
                     && length >= options.minimumOutsideLengthMetres()) {

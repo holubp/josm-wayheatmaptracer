@@ -4,8 +4,9 @@ import java.awt.BorderLayout;
 import java.awt.Component;
 import java.awt.Dimension;
 import java.awt.FlowLayout;
-import java.awt.GridLayout;
+import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import javax.swing.*;
 import javax.swing.text.JTextComponent;
 import org.openstreetmap.josm.gui.dialogs.ToggleDialog;
@@ -32,14 +33,20 @@ public final class HighwayReviewDialog extends ToggleDialog {
         default void options(ReviewScanOptions options) { }
         default void filter(Optional<ReviewStatus> status) { }
         default void select(AreaKey key) { }
+        default void selectAreas(List<AreaKey> keys, AreaKey lead) { select(lead); }
         default void navigate(int direction) { }
         default void mark(ReviewStatus status) { }
         default Optional<ResetConfirmation> previewReset(ResetScope scope) { return Optional.empty(); }
         default void confirmReset(ResetConfirmation confirmation) { }
         default void focus(Row row) { }
+        default void focusRows(List<Row> selected) { if (selected.size() == 1) focus(selected.get(0)); }
         default void refreshHighlight(Row row) { }
+        default void refreshHighlightRows(List<Row> selected) {
+            if (selected.size() == 1) refreshHighlight(selected.get(0));
+        }
         default void coverage(Footprint footprint) { }
         default void clearHighlight() { }
+        default String explainMapCentre() { return ""; }
     }
 
     private final Panel panel;
@@ -62,6 +69,9 @@ public final class HighwayReviewDialog extends ToggleDialog {
 
     /** Publish the latest immutable owner view on the EDT. */
     public void update(View view) { panel.update(view); }
+
+    /** Publish scan progress for the current scan. */
+    public void scanProgress(int percent) { panel.scanProgress(percent); }
 
     public void liveControls(boolean live, boolean hasLayer, boolean verifying, String notice) {
         panel.liveControls(live, hasLayer, verifying, notice);
@@ -110,8 +120,23 @@ public final class HighwayReviewDialog extends ToggleDialog {
                 boolean inside = index >= 0 && getCellBounds(index, index) != null
                         && getCellBounds(index, index).contains(event.getPoint());
                 if (event.getID() == java.awt.event.MouseEvent.MOUSE_PRESSED) {
-                    selectedAtPress = SwingUtilities.isLeftMouseButton(event) && inside && index == getSelectedIndex()
-                            && index < displayed.size() ? displayed.get(index).key() : null;
+                    boolean leftCell = SwingUtilities.isLeftMouseButton(event) && inside && index < displayed.size();
+                    if (SwingUtilities.isLeftMouseButton(event) && !leftCell) {
+                        selectedAtPress = null;
+                        return;
+                    }
+                    if (leftCell && event.isControlDown()) {
+                        selectedAtPress = null;
+                        requestFocusInWindow();
+                        int anchor = getAnchorSelectionIndex();
+                        if (event.isShiftDown()) addSelectionInterval(anchor >= 0 ? anchor : index, index);
+                        else if (isSelectedIndex(index)) removeSelectionInterval(index, index);
+                        else addSelectionInterval(index, index);
+                        return;
+                    }
+                    selectedAtPress = leftCell && !event.isControlDown() && !event.isMetaDown() && !event.isShiftDown()
+                            && getSelectedIndices().length == 1 && index == getSelectedIndex()
+                            ? displayed.get(index).key() : null;
                 }
                 super.processMouseEvent(event);
                 if (event.getID() == java.awt.event.MouseEvent.MOUSE_CLICKED) {
@@ -119,20 +144,24 @@ public final class HighwayReviewDialog extends ToggleDialog {
                     selectedAtPress = null;
                     if (prior != null && SwingUtilities.isLeftMouseButton(event) && inside && index < displayed.size()
                             && prior.equals(displayed.get(index).key()) && currentView != null
-                            && currentView.selectedArea().map(row -> row.key().equals(prior)).orElse(false)) {
-                        operations.focus(currentView.selectedArea().orElseThrow());
+                            && !currentView.stale() && currentView.selectedRows().size() == 1
+                            && currentView.selectedRows().get(0).key().equals(prior)) {
+                        operations.focusRows(currentView.selectedRows());
                     }
                 }
             }
         };
         private final Operations operations;
-        private final JLabel preparation = new JLabel();
-        private final JLabel scanState = new JLabel();
-        private final JLabel coverage = new JLabel();
-        private final JLabel scope = new JLabel();
-        private final JLabel permission = new JLabel();
-        private final JLabel liveNotice = new JLabel();
-        private final JButton verify = new JButton("Verify OSM coverage for this view");
+        private final JLabel preparation = new WrappingLabel();
+        private final JLabel scanState = new WrappingLabel();
+        private final JLabel coverage = new WrappingLabel();
+        private final JLabel scope = new WrappingLabel();
+        private final JLabel permission = new WrappingLabel();
+        private final JLabel liveNotice = new WrappingLabel();
+        private final JProgressBar progress = new JProgressBar(0, 100);
+        private final JLabel inspection = new WrappingLabel();
+        private final JButton inspect = new JButton("Explain map centre");
+        private final JButton verify = new JButton("Verify OSM coverage");
         private final JButton prepare = new JButton("Prepare imagery");
         private final JButton cancelPreparation = new JButton("Cancel preparation");
         private final JButton scan = new JButton("Scan for missing paths");
@@ -140,14 +169,15 @@ public final class HighwayReviewDialog extends ToggleDialog {
         private final JButton ignored = new JButton("Ignore");
         private final JButton done = new JButton("Done");
         private final JButton reopen = new JButton("To review");
-        private final JButton clearArea = new JButton("Clear statuses in downloaded area");
-        private final JButton clearAll = new JButton("Clear all statuses");
+        private final JButton clearArea = new JButton("Clear area marks");
+        private final JButton clearAll = new JButton("Clear all marks");
         private final JSpinner minimum;
         private final JSpinner tolerance;
         private java.util.List<Row> displayed = java.util.List.of();
         private boolean updating;
-        private AreaKey highlighted;
-        private boolean pendingFocus;
+        private boolean highlighted;
+        private boolean pendingNavigation;
+        private List<AreaKey> pendingFocus = List.of();
         private View currentView;
         private Footprint displayedCoverage;
         private boolean live;
@@ -160,44 +190,80 @@ public final class HighwayReviewDialog extends ToggleDialog {
             this.operations = operations;
             minimum = distanceSpinner(options.minimumOutsideLengthMetres());
             tolerance = distanceSpinner(options.highwayToleranceMetres());
-            JPanel controls = new JPanel();
+            JPanel controls = new WidthTrackingPanel();
             controls.setLayout(new BoxLayout(controls, BoxLayout.Y_AXIS));
-            controls.add(line(new JLabel("Minimum outside length (m)"), minimum));
-            controls.add(line(new JLabel("Highway tolerance (m)"), tolerance));
+            minimum.setToolTipText("Minimum supported length along one linked trace outside the highway tolerance, in ground metres. Small bridged gaps add no length.");
+            tolerance.setToolTipText("A trace following a highway within this sideways distance counts as mapped. Measured in ground metres.");
+            controls.add(liveNotice);
+            controls.add(preparation);
+            controls.add(scanState);
+            controls.add(scope);
+            JPanel thresholds = new JPanel();
+            thresholds.setLayout(new BoxLayout(thresholds, BoxLayout.Y_AXIS));
+            thresholds.setBorder(BorderFactory.createTitledBorder("Scan thresholds"));
+            thresholds.add(distanceField("Minimum trace length", minimum, "Along the trace"));
+            thresholds.add(distanceField("Highway tolerance", tolerance, "Sideways from road"));
+            controls.add(thresholds);
             controls.add(buttonRow(cancelPreparation, cancelScan));
             JComboBox<String> filter = new JComboBox<>(new String[]{"To review", "All", "Ignored", "Done"});
-            controls.add(line(new JLabel("Show"), filter));
-            coverageMode.addItem("No coverage overlay");
-            coverageMode.addItem("Preparation uncovered");
-            coverageMode.addItem("Scan uncovered");
-            for (Coverage reason : Coverage.values()) coverageMode.addItem("Scan: " + coverageLabel(reason));
-            controls.add(line(new JLabel("Coverage overlay"), coverageMode));
+            controls.add(labelledField("Show findings", filter, filter));
+            coverageMode.addItem("Off");
+            coverageMode.addItem("Imagery gaps");
+            coverageMode.addItem("Unassessed area");
+            for (Coverage reason : Coverage.values()) coverageMode.addItem(switch (reason) {
+                case ASSESSED -> "Assessed area";
+                case CHANGED_IMAGERY -> "Changed imagery";
+                case UNKNOWN_IMAGERY -> "Missing imagery";
+                case UNKNOWN_OSM -> "Unverified OSM";
+                case UNKNOWN_COMPARISON_SUPPORT -> "Limited context";
+                case BOUNDARY_MARGIN -> "Scan boundary";
+                case CAPACITY -> "Capacity limit";
+            });
+            controls.add(labelledField("Coverage overlay", coverageMode, coverageMode));
             controls.add(coverage);
+            controls.add(buttonRow(inspect));
+            inspection.setVisible(false);
+            controls.add(inspection);
+            inspect.setToolTipText("Pan the map to centre a location, then inspect the last scan there.");
+            inspect.addActionListener(e -> {
+                inspection.setText(operations.explainMapCentre());
+                inspection.setVisible(true);
+                inspection.scrollRectToVisible(new java.awt.Rectangle(0, 0, 1, 1));
+            });
+            controls.add(permission);
             controls.add(buttonRow(clearArea));
             controls.add(buttonRow(clearAll));
-            controls.add(new JLabel("Magenta: missing; cyan: deviation; amber: review area; blue: selected coverage"));
-            controls.add(new JLabel("Use the configured JOSM review shortcuts"));
+            var legend = new WrappingLabel();
+            legend.setText("Magenta marks a missing way, cyan a deviation, amber the review area and blue the chosen coverage overlay.");
+            controls.add(legend);
             coverageMode.addActionListener(e -> updateCoverage());
             var secondary = new JScrollPane(controls);
-            secondary.setPreferredSize(new Dimension(0, 60));
+            secondary.setHorizontalScrollBarPolicy(ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER);
+            secondary.setPreferredSize(new Dimension(0, 100));
+            secondary.setMinimumSize(new Dimension(0, 28));
 
             JPanel header = new JPanel();
             header.setLayout(new BoxLayout(header, BoxLayout.Y_AXIS));
             header.add(buttonRow(prepare, scan));
             header.add(buttonRow(verify));
+            verify.setToolTipText("Verify downloaded OSM coverage for the current map view.");
             verify.setVisible(false);
             verify.getParent().setVisible(false);
-            header.add(liveNotice);
             liveNotice.setVisible(false);
-            header.add(preparation);
-            header.add(scanState);
-            header.add(scope);
-            header.add(permission);
-            header.add(secondary);
+            progress.setStringPainted(true);
+            progress.setVisible(false);
+            header.add(progress);
             add(header, BorderLayout.NORTH);
 
-            add(new JScrollPane(rows), BorderLayout.CENTER);
-            JPanel actions = new JPanel(new GridLayout(0, 1, 0, 2));
+            var findings = new JScrollPane(rows);
+            findings.setMinimumSize(new Dimension(0, 38));
+            var split = new JSplitPane(JSplitPane.VERTICAL_SPLIT, secondary, findings);
+            split.setResizeWeight(.45);
+            split.setContinuousLayout(true);
+            split.setBorder(null);
+            add(split, BorderLayout.CENTER);
+            JPanel actions = new JPanel();
+            actions.setLayout(new BoxLayout(actions, BoxLayout.Y_AXIS));
             JButton previous = new JButton("Previous"), next = new JButton("Next");
             actions.add(buttonRow(previous, next));
             actions.add(buttonRow(ignored, done, reopen));
@@ -210,24 +276,58 @@ public final class HighwayReviewDialog extends ToggleDialog {
             filter.addActionListener(e -> operations.filter(switch (filter.getSelectedIndex()) {
                 case 0 -> Optional.of(ReviewStatus.TO_REVIEW); case 2 -> Optional.of(ReviewStatus.IGNORED);
                 case 3 -> Optional.of(ReviewStatus.DONE); default -> Optional.empty(); }));
+            rows.setSelectionMode(ListSelectionModel.MULTIPLE_INTERVAL_SELECTION);
+            rows.setToolTipText("Ctrl-click to toggle individual findings. Shift-click to select a range.");
             rows.addListSelectionListener(e -> {
-                if (!updating && !e.getValueIsAdjusting() && rows.getSelectedIndex() >= 0) {
-                    Row row = displayed.get(rows.getSelectedIndex()); pendingFocus = true; operations.select(row.key());
-                }
+                if (updating || e.getValueIsAdjusting()) return;
+                List<AreaKey> selected = selectedKeys();
+                AreaKey lead = keyAt(rows.getLeadSelectionIndex());
+                if (!selected.isEmpty() && currentView != null
+                        && selected.equals(currentView.selectedRows().stream().map(Row::key).toList())
+                        && (lead == null || !selected.contains(lead)
+                        || currentView.selectedArea().map(Row::key).filter(lead::equals).isPresent())) return;
+                pendingFocus = selected;
+                operations.selectAreas(selected, lead != null && selected.contains(lead) ? lead
+                        : selected.isEmpty() ? null : selected.get(0));
             });
             previous.addActionListener(e -> runShortcut(ReviewShortcut.PREVIOUS)); next.addActionListener(e -> runShortcut(ReviewShortcut.NEXT));
-            ignored.addActionListener(e -> operations.mark(ReviewStatus.IGNORED)); done.addActionListener(e -> operations.mark(ReviewStatus.DONE));
-            reopen.addActionListener(e -> operations.mark(ReviewStatus.TO_REVIEW));
+            ignored.addActionListener(e -> mark(ReviewStatus.IGNORED)); done.addActionListener(e -> mark(ReviewStatus.DONE));
+            reopen.addActionListener(e -> mark(ReviewStatus.TO_REVIEW));
             clearArea.addActionListener(e -> reset(ResetScope.DOWNLOADED_AREA)); clearAll.addActionListener(e -> reset(ResetScope.ALL));
+        }
+        void scanProgress(int percent) {
+            progress.setIndeterminate(false);
+            progress.setValue(Math.max(0, Math.min(100, percent)));
+            progress.setString("Scanning: " + progress.getValue() + "%");
+            progress.setVisible(true);
         }
         void runShortcut(ReviewShortcut shortcut) {
             switch (shortcut) {
-                case NEXT -> { pendingFocus = true; operations.navigate(1); }
-                case PREVIOUS -> { pendingFocus = true; operations.navigate(-1); }
-                case IGNORE -> operations.mark(ReviewStatus.IGNORED);
-                case DONE -> operations.mark(ReviewStatus.DONE);
+                case NEXT -> navigate(1);
+                case PREVIOUS -> navigate(-1);
+                case IGNORE -> mark(ReviewStatus.IGNORED);
+                case DONE -> mark(ReviewStatus.DONE);
             }
         }
+        private void navigate(int direction) {
+            if (currentView == null || rows.getModel().getSize() == 0 || live && currentView.stale()) return;
+            pendingNavigation = true;
+            operations.navigate(direction);
+        }
+
+        private void mark(ReviewStatus status) {
+            if (currentView != null && currentView.selectedRows().size() == 1
+                    && currentView.actions().canMarkSelected()) operations.mark(status);
+        }
+
+        private AreaKey keyAt(int index) {
+            return index >= 0 && index < displayed.size() ? displayed.get(index).key() : null;
+        }
+
+        private List<AreaKey> selectedKeys() {
+            return java.util.Arrays.stream(rows.getSelectedIndices()).mapToObj(this::keyAt).toList();
+        }
+
         private void updateCoverage() {
             if (currentView == null) return;
             int index = coverageMode.getSelectedIndex();
@@ -240,6 +340,42 @@ public final class HighwayReviewDialog extends ToggleDialog {
                 displayedCoverage = mask;
                 operations.coverage(mask);
             }
+        }
+        /** Detail text follows the available dock width and can grow vertically in the scroller. */
+        private static final class WrappingLabel extends JLabel {
+            private JLabel measurement;
+
+            @Override public void setText(String value) {
+                super.setText(value == null || value.startsWith("<html>") ? value : "<html>" + escape(value) + "</html>");
+            }
+            @Override public Dimension getPreferredSize() {
+                if (getText() == null || getText().isEmpty() || "<html></html>".equals(getText())) {
+                    return new Dimension(0, 0);
+                }
+                // Swing also sizes the displayed HTML view when it paints. Measuring that same
+                // view at a different width can invalidate the panel on every layout/paint cycle.
+                if (measurement == null) measurement = new JLabel();
+                if (!getFont().equals(measurement.getFont())) measurement.setFont(getFont());
+                if (!getText().equals(measurement.getText())) measurement.setText(getText());
+                Object html = measurement.getClientProperty(javax.swing.plaf.basic.BasicHTML.propertyKey);
+                java.awt.Container viewport = SwingUtilities.getAncestorOfClass(JViewport.class, this);
+                int width = viewport == null || viewport.getWidth() <= 0 ? 220 : Math.max(40, viewport.getWidth() - 24);
+                if (html instanceof javax.swing.text.View view) {
+                    view.setSize(width, 0);
+                    return new Dimension(width, (int) Math.ceil(view.getPreferredSpan(javax.swing.text.View.Y_AXIS)));
+                }
+                return measurement.getPreferredSize();
+            }
+            @Override public Dimension getMaximumSize() {
+                return new Dimension(Integer.MAX_VALUE, getPreferredSize().height);
+            }
+        }
+        private static final class WidthTrackingPanel extends JPanel implements Scrollable {
+            @Override public Dimension getPreferredScrollableViewportSize() { return getPreferredSize(); }
+            @Override public int getScrollableUnitIncrement(java.awt.Rectangle visible, int orientation, int direction) { return 16; }
+            @Override public int getScrollableBlockIncrement(java.awt.Rectangle visible, int orientation, int direction) { return Math.max(16, visible.height - 16); }
+            @Override public boolean getScrollableTracksViewportWidth() { return true; }
+            @Override public boolean getScrollableTracksViewportHeight() { return false; }
         }
         private static JSpinner distanceSpinner(double value) {
             SpinnerNumberModel model = new SpinnerNumberModel(value, Double.MIN_VALUE, Double.MAX_VALUE, 1.) {
@@ -254,13 +390,78 @@ public final class HighwayReviewDialog extends ToggleDialog {
             return spinner;
         }
         private static JPanel buttonRow(JButton... buttons) {
-            JPanel row = new JPanel(new GridLayout(1, 0, 2, 0));
+            // JOSM's dock changes width independently of the dialog, including at large font sizes.
+            JPanel row = new JPanel(null) {
+                private int visibleButtons() {
+                    int count = 0;
+                    for (JButton button : buttons) if (button.isVisible()) count++;
+                    return count;
+                }
+
+                private int columns(int width) {
+                    int widest = 1;
+                    for (JButton button : buttons) {
+                        if (button.isVisible()) widest = Math.max(widest, button.getPreferredSize().width);
+                    }
+                    return Math.max(1, Math.min(visibleButtons(), (width + 2) / (widest + 2)));
+                }
+
+                private int buttonHeight() {
+                    int height = 0;
+                    for (JButton button : buttons) if (button.isVisible()) height = Math.max(height, button.getPreferredSize().height);
+                    return height;
+                }
+
+                @Override public Dimension getPreferredSize() {
+                    var dock = SwingUtilities.getAncestorOfClass(Panel.class, this);
+                    int width = dock != null && dock.getWidth() > 0 ? dock.getWidth() : 260;
+                    int cols = columns(width);
+                    int lines = (visibleButtons() + cols - 1) / cols;
+                    return new Dimension(width, lines * buttonHeight() + Math.max(0, lines - 1) * 2);
+                }
+
+                @Override public Dimension getMaximumSize() { return new Dimension(Integer.MAX_VALUE, getPreferredSize().height); }
+                @Override public Dimension getMinimumSize() { return new Dimension(0, getPreferredSize().height); }
+                @Override public void doLayout() {
+                    int cols = columns(getWidth()), index = 0;
+                    int cell = (getWidth() + 2) / cols, height = buttonHeight();
+                    for (JButton button : buttons) {
+                        if (!button.isVisible()) continue;
+                        int column = index % cols;
+                        int width = column == cols - 1 ? getWidth() - column * cell : cell - 2;
+                        button.setBounds(column * cell, index / cols * (height + 2), Math.max(0, width), height);
+                        index++;
+                    }
+                }
+            };
             for (JButton button : buttons) row.add(button);
             return row;
         }
-        private static JPanel line(Component... components) {
-            JPanel result = new JPanel(new FlowLayout(FlowLayout.LEADING));
-            for (Component component : components) result.add(component);
+        private static JPanel distanceField(String caption, JSpinner spinner, String meaning) {
+            JPanel value = new JPanel(new FlowLayout(FlowLayout.LEADING, 0, 0));
+            value.add(spinner);
+            value.add(Box.createHorizontalStrut(4));
+            value.add(new JLabel("m"));
+            JPanel result = labelledField(caption, spinner, value);
+            var hint = new JLabel(meaning);
+            result.add(hint, BorderLayout.SOUTH);
+            spinner.getAccessibleContext().setAccessibleName(caption + " in metres");
+            spinner.getAccessibleContext().setAccessibleDescription(spinner.getToolTipText());
+            return result;
+        }
+
+        private static JPanel labelledField(String caption, JComponent control, JComponent editor) {
+            var label = new JLabel(caption);
+            label.setLabelFor(control);
+            label.setToolTipText(control.getToolTipText());
+            JPanel result = new JPanel(new BorderLayout(0, 1)) {
+                @Override public Dimension getMaximumSize() {
+                    return new Dimension(Integer.MAX_VALUE, getPreferredSize().height);
+                }
+            };
+            result.setBorder(BorderFactory.createEmptyBorder(2, 4, 4, 4));
+            result.add(label, BorderLayout.NORTH);
+            result.add(editor, BorderLayout.CENTER);
             return result;
         }
         private void updateOptions() {
@@ -314,7 +515,7 @@ public final class HighwayReviewDialog extends ToggleDialog {
                 coverageMode.setSelectedIndex(0);
                 live = mode;
                 if (live) coverageMode.removeItemAt(1);
-                else coverageMode.insertItemAt("Preparation uncovered", 1);
+                else coverageMode.insertItemAt("Imagery gaps", 1);
             }
             hasLayer = layer;
             verifying = verifyingCoverage;
@@ -326,14 +527,24 @@ public final class HighwayReviewDialog extends ToggleDialog {
             verify.setEnabled(live && hasLayer && !verifying);
             scan.setText(live ? "Scan this view" : "Scan for missing paths");
             cancelScan.setText(live && verifying ? "Cancel verification" : "Cancel scan");
-            clearArea.setText(live ? "Clear session marks in last scan view" : "Clear statuses in downloaded area");
-            clearAll.setText(live ? "Clear all session marks" : "Clear all statuses");
+            clearArea.setText(live ? "Clear marks in view" : "Clear area marks");
+            clearArea.setToolTipText(live ? "Clear session marks in the last scanned view." : "Clear marks in the downloaded area.");
+            clearAll.setToolTipText(live ? "Clear every mark made in this session." : "Clear all saved marks.");
             liveNotice.setText(notice.isEmpty() ? "" : "<html>" + escape(notice) + "</html>");
             liveNotice.setVisible(live && !notice.isEmpty());
             if (currentView != null) updateStatus(currentView);
         }
 
         private void updateStatus(View view) {
+            boolean inspectable = !view.stale() && (view.scanState() == ScanState.COMPLETE || view.scanState() == ScanState.PARTIAL);
+            inspect.setEnabled(inspectable);
+            if (!inspectable) inspection.setVisible(false);
+            if (view.scanState() != ScanState.SCANNING) progress.setVisible(false);
+            else if (!progress.isVisible()) {
+                progress.setIndeterminate(true);
+                progress.setString("Scanning…");
+                progress.setVisible(true);
+            }
             preparation.setText("Preparation: " + view.preparationState() + " (" + view.preparationReason() + ")");
             if (live) {
                 scanState.setText(liveScanText(view));
@@ -358,9 +569,10 @@ public final class HighwayReviewDialog extends ToggleDialog {
             cancelPreparation.setEnabled(view.preparationState().active());
             scan.setEnabled(live ? hasLayer : actions.canScan());
             cancelScan.setEnabled(actions.canCancelScan() || live && verifying);
-            ignored.setEnabled(actions.canMarkSelected());
-            done.setEnabled(actions.canMarkSelected());
-            reopen.setEnabled(actions.canMarkSelected());
+            boolean canMark = view.selectedRows().size() == 1 && actions.canMarkSelected();
+            ignored.setEnabled(canMark);
+            done.setEnabled(canMark);
+            reopen.setEnabled(canMark);
             clearArea.setEnabled(actions.canClearDownloaded());
             clearAll.setEnabled(actions.canClearAll());
         }
@@ -406,71 +618,136 @@ public final class HighwayReviewDialog extends ToggleDialog {
             try {
                 currentView = view;
                 updateCoverage();
-                displayed = view.rows();
-                DefaultListModel<String> model = (DefaultListModel<String>) rows.getModel(); model.clear();
-                int selected = -1;
-                for (int i = 0; i < displayed.size(); i++) {
-                    Row row = displayed.get(i);
+                updateRows(view);
+                List<Row> selected = view.selectedRows();
+                boolean fit = !view.stale() && (pendingNavigation
+                        || !pendingFocus.isEmpty() && pendingFocus.equals(selected.stream().map(Row::key).toList()));
+                pendingNavigation = false;
+                pendingFocus = List.of();
+                boolean previouslyHighlighted = highlighted;
+                highlighted = !selected.isEmpty();
+                updateStatus(view);
+                if (selected.isEmpty()) {
+                    if (previouslyHighlighted) operations.clearHighlight();
+                } else if (fit) {
+                    operations.focusRows(selected);
+                } else {
+                    operations.refreshHighlightRows(selected);
+                }
+            } finally { updating = false; }
+        }
+
+        private void updateRows(View view) {
+            List<AreaKey> before = selectedKeys();
+            AreaKey anchor = keyAt(rows.getAnchorSelectionIndex());
+            AreaKey lead = keyAt(rows.getLeadSelectionIndex());
+            List<Row> next = view.rows();
+            DefaultListModel<String> model = (DefaultListModel<String>) rows.getModel();
+            if (!next.equals(displayed)) {
+                displayed = next;
+                model.clear();
+                for (Row row : displayed) {
                     String reasons = row.reasons().isEmpty() ? (live ? "Marked area" : "Saved footprint") :
                         (row.reasons().contains(Reason.MISSING_WAY) ? "Missing way" : "") +
                         (row.reasons().contains(Reason.SUSPICIOUS_DEVIATION) ? " Suspicious deviations" : "");
-                    model.addElement(row.status() + ": " + reasons);
-                    if (view.selectedArea().map(r -> r.key().equals(row.key())).orElse(false)) selected = i;
+                    String status = switch (row.status()) {
+                        case TO_REVIEW -> "To review";
+                        case IGNORED -> "Ignored";
+                        case DONE -> "Done";
+                    };
+                    model.addElement(status + " · " + reasons.trim());
                 }
-                rows.setSelectedIndex(selected);
-                AreaKey nextHighlight = view.selectedArea().map(Row::key).orElse(null);
-                if (view.selectedArea().isPresent()) {
-                    if (pendingFocus) operations.focus(view.selectedArea().get());
-                    else operations.refreshHighlight(view.selectedArea().get());
-                } else if (highlighted != null) operations.clearHighlight();
-                highlighted = nextHighlight;
-                pendingFocus = false;
-                updateStatus(view);
-            } finally { updating = false; }
+            }
+            Set<AreaKey> selected = view.selectedRows().stream().map(Row::key).collect(java.util.stream.Collectors.toSet());
+            int[] indices = java.util.stream.IntStream.range(0, displayed.size())
+                    .filter(i -> selected.contains(keyAt(i))).toArray();
+            if (!java.util.Arrays.equals(rows.getSelectedIndices(), indices)) rows.setSelectedIndices(indices);
+
+            // Swing's model uses row indices. Retain the gesture endpoints by identity across owner updates.
+            var selectionModel = (DefaultListSelectionModel) rows.getSelectionModel();
+            AreaKey ownerLead = view.selectedArea().map(Row::key).orElse(null);
+            boolean retainedSelection = !view.stale() && !pendingNavigation
+                    && (selected.isEmpty() ? before.isEmpty() : before.containsAll(selected));
+            int nextAnchor = retainedSelection ? indexOf(anchor) : -1;
+            int nextLead = retainedSelection ? indexOf(lead) : -1;
+            int fallback = indexOf(ownerLead);
+            if (pendingNavigation && fallback >= 0) rows.ensureIndexIsVisible(fallback);
+            int anchored = nextAnchor >= 0 ? nextAnchor : fallback;
+            int led = nextLead >= 0 ? nextLead : fallback;
+            selectionModel.setAnchorSelectionIndex(anchored);
+            if (led >= 0 || anchored < 0) selectionModel.moveLeadSelectionIndex(led);
         }
+
+        private int indexOf(AreaKey key) {
+            if (key == null) return -1;
+            for (int i = 0; i < displayed.size(); i++) {
+                if (key.equals(keyAt(i))) return i;
+            }
+            return -1;
+        }
+
     }
     /** Exact geographic footprint and classified lines, rendered without editing OSM. */
     public static final class MapHighlight implements org.openstreetmap.josm.gui.layer.MapViewPaintable, AutoCloseable {
         private final org.openstreetmap.josm.gui.MapView map;
-        private Row row;
+        private List<Row> selectedRows = List.of();
         private Footprint coverage;
         public MapHighlight(org.openstreetmap.josm.gui.MapView map) { this.map = java.util.Objects.requireNonNull(map); }
-        public void focus(Row selected) {
-            refresh(java.util.Objects.requireNonNull(selected));
-            java.awt.geom.Rectangle2D b = selected.footprint().area().getBounds2D();
-            if (!b.isEmpty()) map.zoomTo(new org.openstreetmap.josm.data.Bounds(b.getMinY(), b.getMinX(), b.getMaxY(), b.getMaxX()));
+        public void focusRows(List<Row> selected) {
+            refreshRows(selected);
+            java.awt.geom.Rectangle2D bounds = combinedBounds(selected);
+            if (!bounds.isEmpty()) map.zoomTo(new org.openstreetmap.josm.data.Bounds(
+                    bounds.getMinY(), bounds.getMinX(), bounds.getMaxY(), bounds.getMaxX()));
         }
 
-        public void refresh(Row selected) {
-            boolean changed = row != selected && (row == null || selected == null
-                    || !sameGeometry(row.footprint(), selected.footprint()) || !row.portions().equals(selected.portions()));
-            update(selected, coverage, changed);
+        static java.awt.geom.Rectangle2D combinedBounds(List<Row> selected) {
+            java.awt.geom.Rectangle2D bounds = new java.awt.geom.Rectangle2D.Double();
+            for (Row row : selected) {
+                java.awt.geom.Rectangle2D next = row.footprint().area().getBounds2D();
+                if (next.isEmpty()) continue;
+                if (bounds.isEmpty()) bounds.setRect(next);
+                else bounds.add(next);
+            }
+            return bounds;
+        }
+
+        public void refreshRows(List<Row> selected) {
+            update(List.copyOf(selected), coverage, !sameRows(selectedRows, selected));
         }
 
         public void coverage(Footprint value) {
             if (value != null && value != coverage && value.area().isEmpty()) value = null;
-            update(row, value, !sameGeometry(coverage, value));
+            update(selectedRows, value, !sameGeometry(coverage, value));
         }
 
-        private void update(Row selected, Footprint mask, boolean changed) {
-            boolean attached = row != null || coverage != null;
-            row = selected;
+        private void update(List<Row> selected, Footprint mask, boolean changed) {
+            boolean attached = !selectedRows.isEmpty() || coverage != null;
+            selectedRows = selected;
             coverage = mask;
             if (!changed) return;
             if (!attached) map.addTemporaryLayer(this);
-            else if (row == null && coverage == null) map.removeTemporaryLayer(this);
+            else if (selectedRows.isEmpty() && coverage == null) map.removeTemporaryLayer(this);
             else map.repaint();
+        }
+
+        private static boolean sameRows(List<Row> first, List<Row> second) {
+            if (first.size() != second.size()) return false;
+            for (int i = 0; i < first.size(); i++) {
+                Row a = first.get(i), b = second.get(i);
+                if (a != b && (!sameGeometry(a.footprint(), b.footprint()) || !a.portions().equals(b.portions()))) return false;
+            }
+            return true;
         }
 
         private static boolean sameGeometry(Footprint first, Footprint second) {
             return first == second || first != null && second != null && first.area().equals(second.area());
         }
 
-        public void clear() { refresh(null); }
-        @Override public void close() { update(null, null, row != null || coverage != null); }
+        public void clear() { refreshRows(List.of()); }
+        @Override public void close() { update(List.of(), null, !selectedRows.isEmpty() || coverage != null); }
         @Override public void paint(java.awt.Graphics2D graphics, org.openstreetmap.josm.gui.MapView view,
                                     org.openstreetmap.josm.data.Bounds bounds) {
-            if (row == null && coverage == null) return;
+            if (selectedRows.isEmpty() && coverage == null) return;
             java.awt.Graphics2D g = (java.awt.Graphics2D) graphics.create();
             try {
                 if (coverage != null) {
@@ -478,22 +755,26 @@ public final class HighwayReviewDialog extends ToggleDialog {
                     g.fill(screenPath(coverage, view));
                     g.setColor(new java.awt.Color(50, 120, 255)); g.draw(screenPath(coverage, view));
                 }
-                if (row == null) return;
-                java.awt.geom.Path2D path = screenPath(row.footprint(), view);
-                g.setColor(new java.awt.Color(255, 190, 0, 50)); g.fill(path);
-                g.setColor(new java.awt.Color(255, 190, 0)); g.setStroke(new java.awt.BasicStroke(2)); g.draw(path);
-                for (var portion : row.portions()) {
-                    g.setColor(portion.reason() == Reason.MISSING_WAY ? java.awt.Color.MAGENTA : java.awt.Color.CYAN);
-                    g.setStroke(new java.awt.BasicStroke(4));
-                    java.awt.geom.Path2D line = new java.awt.geom.Path2D.Double(); boolean first = true;
-                    for (var point : portion.points()) {
-                        var q = view.getPoint2D(new org.openstreetmap.josm.data.coor.LatLon(point.lat(), point.lon()));
-                        if (first) { line.moveTo(q.getX(), q.getY()); first = false; } else line.lineTo(q.getX(), q.getY());
-                    }
-                    g.draw(line);
-                }
+                for (Row row : selectedRows) paintRow(g, view, row);
             } finally { g.dispose(); }
         }
+
+        private static void paintRow(java.awt.Graphics2D g, org.openstreetmap.josm.gui.MapView view, Row row) {
+            java.awt.geom.Path2D path = screenPath(row.footprint(), view);
+            g.setColor(new java.awt.Color(255, 190, 0, 50)); g.fill(path);
+            g.setColor(new java.awt.Color(255, 190, 0)); g.setStroke(new java.awt.BasicStroke(2)); g.draw(path);
+            for (var portion : row.portions()) {
+                g.setColor(portion.reason() == Reason.MISSING_WAY ? java.awt.Color.MAGENTA : java.awt.Color.CYAN);
+                g.setStroke(new java.awt.BasicStroke(4));
+                java.awt.geom.Path2D line = new java.awt.geom.Path2D.Double(); boolean first = true;
+                for (var point : portion.points()) {
+                    var q = view.getPoint2D(new org.openstreetmap.josm.data.coor.LatLon(point.lat(), point.lon()));
+                    if (first) { line.moveTo(q.getX(), q.getY()); first = false; } else line.lineTo(q.getX(), q.getY());
+                }
+                g.draw(line);
+            }
+        }
+
         private static java.awt.geom.Path2D screenPath(Footprint footprint, org.openstreetmap.josm.gui.MapView view) {
                 java.awt.geom.Path2D path = new java.awt.geom.Path2D.Double(java.awt.geom.Path2D.WIND_EVEN_ODD);
                 double[] p = new double[6];
