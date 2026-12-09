@@ -50,12 +50,15 @@ class WayHeatmapTracerPluginTest {
         WayHeatmapTracerPlugin plugin = null;
         try {
             plugin = new WayHeatmapTracerPlugin(info);
-            assertEquals(6, menu.moreToolsMenu.getMenuComponentCount() - before);
+            assertEquals(7, menu.moreToolsMenu.getMenuComponentCount() - before);
             assertEquals("Missing Highway Review", ((javax.swing.JMenuItem)
                     menu.moreToolsMenu.getMenuComponent(before + 4)).getText());
             assertFalse(menu.moreToolsMenu.getMenuComponent(before + 4).isEnabled(),
                     "Review menu waits for a native map frame");
-            JMenu diagnostics = (JMenu) menu.moreToolsMenu.getMenuComponent(before + 5);
+            var sample = (javax.swing.JMenuItem) menu.moreToolsMenu.getMenuComponent(before + 5);
+            assertEquals("Open missing-highway sample", sample.getText());
+            assertTrue(sample.isEnabled(), "Sample can open without a native map frame");
+            JMenu diagnostics = (JMenu) menu.moreToolsMenu.getMenuComponent(before + 6);
             assertEquals("Diagnostics", diagnostics.getText());
             assertEquals(List.of("Export Last Alignment Diagnostics", "Export Heatmap Calibration Tiles"),
                 java.util.Arrays.stream(diagnostics.getMenuComponents())
@@ -107,7 +110,7 @@ class WayHeatmapTracerPluginTest {
             plugin.destroy();
             assertEquals(before, menu.moreToolsMenu.getMenuComponentCount());
             plugin = new WayHeatmapTracerPlugin(info);
-            assertEquals(6, menu.moreToolsMenu.getMenuComponentCount() - before);
+            assertEquals(7, menu.moreToolsMenu.getMenuComponentCount() - before);
         } finally {
             if (plugin != null) plugin.destroy();
             menuField.set(null, previous);
