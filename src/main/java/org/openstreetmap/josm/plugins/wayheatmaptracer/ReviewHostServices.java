@@ -67,10 +67,10 @@ record ReviewHostServices(TileFetchCoordinator coordinator, ReviewSourceCapabili
             throw new LiveViewUnavailable(tr("Leave one managed Strava heatmap layer visible before scanning."));
         var imagery = visible.get(0);
         if (!ReviewRasterRegistration.supports(view.getProjection().toCode()))
-            throw new LiveViewUnavailable(tr("Switch the map projection to Web Mercator or WGS 84 before scanning."));
-        var display = imagery.captureReviewDisplay(view.getProjectionBounds(), view.getProjection())
+            throw new LiveViewUnavailable(tr("Switch the map projection to Web Mercator before scanning."));
+        var display = imagery.captureReviewDisplay(view)
                 .orElseThrow(() -> new LiveViewUnavailable(
-                    tr("Refresh the managed Strava heatmap or zoom in before scanning this view.")));
+                    tr("Wait for the managed heatmap to render this view, or zoom in and try again.")));
         return new LiveView(editLayer, imagery, display);
     }
 

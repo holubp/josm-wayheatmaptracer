@@ -12,7 +12,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadPoolExecutor;
+import java.util.function.Consumer;
 
 import javax.swing.SwingUtilities;
 
@@ -28,7 +30,10 @@ import org.openstreetmap.josm.data.imagery.ImageryInfo;
 import org.openstreetmap.josm.data.imagery.TMSCachedTileLoader;
 import org.openstreetmap.josm.data.imagery.TileLoaderFactory;
 import org.openstreetmap.josm.data.projection.Projection;
+import org.openstreetmap.josm.gui.MapView;
+import org.openstreetmap.josm.gui.layer.MapViewGraphics;
 import org.openstreetmap.josm.gui.layer.TMSLayer;
+import org.openstreetmap.josm.gui.layer.imagery.TilePosition;
 import org.openstreetmap.josm.gui.layer.imagery.TileSourceDisplaySettings;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewRasterRegistration;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanInput.FeatureScope;
@@ -49,10 +54,12 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.TileRequest;
 /** JOSM TMS rendering backed by the plugin-owned managed tile source. */
 public final class ManagedHeatmapLayer extends TMSLayer {
     private static final long MAX_REVIEW_VIEW_TILES = 4_096;
-    private static final double MAX_TILE_LAT = 85.0511287798066;
 
     private final Object reviewIdentity = new Object();
     private long reviewRevision;
+    // The painter and click are EDT-owned. TileSet.visitTiles may invoke its callbacks in parallel.
+    private PrimaryPaint activeReviewPaint;
+    private PaintedView paintedReviewView;
     private final VisibleSourceEpoch sourceEpoch = new VisibleSourceEpoch();
     private final DisplaySource source;
     // JOSM can create a separate loader for its explicit precache command. All loads share this layer's ownership.
@@ -165,64 +172,113 @@ public final class ManagedHeatmapLayer extends TMSLayer {
         }
     }
 
-    /**
-     * Captures only already-loaded originals at the host's native display zoom. This visits the
-     * JOSM display cache without requesting tiles, decoding PNGs or rendering any layer.
-     */
-    public Optional<ReviewDisplay> captureReviewDisplay(ProjectionBounds viewport, Projection projection) {
+    /** Returns the painted native base evidence for the current view, without consulting the tile cache. */
+    public Optional<ReviewDisplay> captureReviewDisplay(MapView view) {
         requireReviewEdt();
-        synchronized (sourceEpoch) {
-            if (!reviewSourceVisible() || tileCache == null || tileSource == null || !viewport.hasExtend()
-                    || !ReviewRasterRegistration.supports(projection.toCode())) return Optional.empty();
-            int zoom = getZoomLevel();
-            if (zoom < tileSource.getMinZoom() || zoom > tileSource.getMaxZoom()) return Optional.empty();
-            var registration = reviewRegistration(projection);
-            var southwest = projection.eastNorth2latlon(viewport.getMin());
-            var northeast = projection.eastNorth2latlon(viewport.getMax());
-            var bounds = rectangle(southwest, northeast);
-            if (bounds.isEmpty() || !southwest.isValid() || !northeast.isValid()) return Optional.empty();
-            var northwest = registration.toRaster(new LatLon(northeast.lat(), southwest.lon()));
-            var southeast = registration.toRaster(new LatLon(southwest.lat(), northeast.lon()));
-            var first = tileSource.latLonToTileXY(clampTileLatitude(northwest.lat()), northwest.lon(), zoom);
-            var last = tileSource.latLonToTileXY(clampTileLatitude(southeast.lat()), southeast.lon(), zoom);
-            int minX = Math.max(tileSource.getTileXMin(zoom), first.getXIndex());
-            int minY = Math.max(tileSource.getTileYMin(zoom), first.getYIndex());
-            int maxX = Math.min(tileSource.getTileXMax(zoom), last.getXIndex());
-            int maxY = Math.min(tileSource.getTileYMax(zoom), last.getYIndex());
-            long candidates = Math.max(0L, (long) maxX - minX + 1) * Math.max(0L, (long) maxY - minY + 1);
-            if (candidates > MAX_REVIEW_VIEW_TILES) return Optional.empty();
+        var painted = paintedReviewView;
+        if (painted == null || painted.view() != view) return Optional.empty();
+        return sameBounds(view.getProjectionBounds(), painted.bounds())
+            && isReviewDisplayCurrent(painted.display(), view.getProjection())
+            ? Optional.of(painted.display()) : Optional.empty();
+    }
 
-            var descriptor = new ScanSource(new FeatureScope("strava", "global-heatmap", source.layer().activity()),
-                source.generation(), source.layer().color(), zoom);
-            Map<ManagedTileAddress, VisibleReviewTile> tiles = new LinkedHashMap<>();
-            for (int x = minX; x <= maxX; x++) {
-                for (int y = minY; y <= maxY; y++) {
-                    var visible = visibleReviewTile(descriptor, registration, bounds, x, y);
-                    visible.ifPresent(tile -> tiles.put(tile.identity().address(), tile));
+    @Override
+    protected LayerPainter createMapViewPainter(MapViewEvent event) {
+        var nativePainter = super.createMapViewPainter(event);
+        if (source == null || event.isTemporaryLayer()) return nativePainter;
+        return new LayerPainter() {
+            @Override
+            public void paint(MapViewGraphics graphics) {
+                if (!SwingUtilities.isEventDispatchThread() || activeReviewPaint != null) {
+                    nativePainter.paint(graphics);
+                    return;
                 }
+                var previous = paintedReviewView;
+                paintedReviewView = null;
+                var view = graphics.getMapView();
+                var projection = view.getProjection();
+                PrimaryPaint capture = startReviewPaint(projection);
+                if (capture == null) {
+                    nativePainter.paint(graphics);
+                    return;
+                }
+                var bounds = view.getProjectionBounds();
+                activeReviewPaint = capture;
+                try {
+                    nativePainter.paint(graphics);
+                } finally {
+                    activeReviewPaint = null;
+                }
+                var clip = graphics.getClipBounds().getProjectionBounds();
+                finishReviewPaint(view, projection, bounds, clip, capture, previous);
             }
-            return Optional.of(new ReviewDisplay(reviewIdentity, reviewRevision, descriptor,
-                new Footprint(new Area(bounds)), registration, tiles));
+
+            @Override
+            public void detachFromMapView(MapViewEvent event) {
+                if (paintedReviewView != null && paintedReviewView.view() == event.getMapView()) paintedReviewView = null;
+                nativePainter.detachFromMapView(event);
+            }
+        };
+    }
+
+    private PrimaryPaint startReviewPaint(Projection projection) {
+        synchronized (sourceEpoch) {
+            return reviewSourceVisible() && ReviewRasterRegistration.supports(projection.toCode())
+                ? new PrimaryPaint(reviewRevision, reviewRegistration(projection)) : null;
         }
     }
 
-    private Optional<VisibleReviewTile> visibleReviewTile(ScanSource descriptor, ReviewRasterRegistration registration,
-            Rectangle2D viewport, int x, int y) {
-        int zoom = descriptor.zoom();
-        if (!(tileCache.getTile(tileSource, x, y, zoom) instanceof ReviewTile tile)
-                || tile.getZoom() != zoom || tile.getXtile() != x || tile.getYtile() != y
-                || !tile.isLoaded() || tile.isLoading() || tile.hasError() || tile.originalDigest == null)
-            return Optional.empty();
+    private void finishReviewPaint(MapView view, Projection projection, ProjectionBounds bounds,
+            ProjectionBounds clip, PrimaryPaint capture, PaintedView previous) {
+        if (capture.zoom < 0) return;
+        var viewport = geographicRectangle(projection, bounds);
+        if (viewport.isEmpty()) return;
+        var paintArea = viewport.createIntersection(geographicRectangle(projection, clip));
+        var descriptor = new ScanSource(new FeatureScope("strava", "global-heatmap", source.layer().activity()),
+            source.generation(), source.layer().color(), capture.zoom);
+        Map<ManagedTileAddress, VisibleReviewTile> visible = new LinkedHashMap<>();
+        if (previous != null && previous.view() == view && sameBounds(previous.bounds(), bounds)
+                && previous.display().source().equals(descriptor)
+                && isReviewDisplayCurrent(previous.display(), projection)) {
+            // MapView's offscreen buffers preserve pixels outside this Swing repaint clip.
+            // Retain their proof only for the same view, source registration and base zoom.
+            var dirty = new Area(paintArea);
+            previous.display().tiles().forEach((address, tile) -> {
+                var untouched = tile.footprint().area();
+                untouched.subtract(dirty);
+                if (!untouched.isEmpty()) visible.put(address, new VisibleReviewTile(tile.identity(), new Footprint(untouched)));
+            });
+        }
+        capture.originals.forEach((address, digest) -> {
+            var southwest = tileSource.tileXYToLatLon(address.x(), address.y() + 1, capture.zoom);
+            var northeast = tileSource.tileXYToLatLon(address.x() + 1, address.y(), capture.zoom);
+            var geographic = rectangle(
+                capture.registration.toMap(new LatLon(southwest.getLat(), southwest.getLon())),
+                capture.registration.toMap(new LatLon(northeast.getLat(), northeast.getLon())));
+            var supported = geographic.createIntersection(paintArea);
+            if (!supported.isEmpty()) {
+                var identity = new TileIdentity(descriptor, address, digest);
+                var footprint = new Area(supported);
+                var older = visible.get(address);
+                if (older != null && identity.equals(older.identity())) footprint.add(older.footprint().area());
+                visible.put(address, new VisibleReviewTile(identity, new Footprint(footprint)));
+            }
+        });
+        if (visible.size() > MAX_REVIEW_VIEW_TILES) return;
+        var display = new ReviewDisplay(reviewIdentity, capture.revision, descriptor,
+            new Footprint(new Area(viewport)), capture.registration, visible);
+        if (isReviewDisplayCurrent(display, projection)) paintedReviewView = new PaintedView(view, bounds, display);
+    }
 
-        var southwest = tileSource.tileXYToLatLon(x, y + 1, zoom);
-        var northeast = tileSource.tileXYToLatLon(x + 1, y, zoom);
-        var geographic = rectangle(
-            registration.toMap(new LatLon(southwest.getLat(), southwest.getLon())),
-            registration.toMap(new LatLon(northeast.getLat(), northeast.getLon())));
-        var clip = geographic.createIntersection(viewport);
-        if (clip.isEmpty()) return Optional.empty();
-        var identity = new TileIdentity(descriptor, source.address(tile), tile.originalDigest);
-        return Optional.of(new VisibleReviewTile(identity, new Footprint(new Area(clip))));
+    private static boolean sameBounds(ProjectionBounds a, ProjectionBounds b) {
+        return a.getMin().equals(b.getMin()) && a.getMax().equals(b.getMax());
+    }
+
+    private static Rectangle2D geographicRectangle(Projection projection, ProjectionBounds bounds) {
+        var southwest = projection.eastNorth2latlon(bounds.getMin());
+        var northeast = projection.eastNorth2latlon(bounds.getMax());
+        return southwest.isValid() && northeast.isValid()
+            ? rectangle(southwest, northeast) : new Rectangle2D.Double();
     }
 
     private static Rectangle2D.Double rectangle(ILatLon southwest, ILatLon northeast) {
@@ -230,8 +286,65 @@ public final class ManagedHeatmapLayer extends TMSLayer {
             northeast.lon() - southwest.lon(), northeast.lat() - southwest.lat());
     }
 
-    private static double clampTileLatitude(double latitude) {
-        return Math.max(-MAX_TILE_LAT, Math.min(MAX_TILE_LAT, latitude));
+    @Override
+    protected TileSet getTileSet(ProjectionBounds bounds, int zoom) {
+        var nativeSet = super.getTileSet(bounds, zoom);
+        return !SwingUtilities.isEventDispatchThread() || activeReviewPaint == null || zoom <= 0
+            ? nativeSet : new ReviewTileSet(nativeSet, activeReviewPaint);
+    }
+
+    private final class ReviewTileSet extends TileSet {
+        private final PrimaryPaint capture;
+
+        private ReviewTileSet(TileSet nativeSet, PrimaryPaint capture) {
+            super(nativeSet);
+            this.capture = capture;
+        }
+
+        /** JOSM 19555 calls visitTiles for the base pass. Its parent/child fallback uses allTilesCreate instead. */
+        @Override
+        public void visitTiles(Consumer<Tile> draw, Consumer<TilePosition> missing) {
+            if (capture.zoom != -1) {
+                capture.zoom = -2;
+                super.visitTiles(draw, missing);
+                return;
+            }
+            capture.zoom = zoom;
+            if (!bounded()) {
+                capture.zoom = -2;
+                super.visitTiles(draw, missing);
+                return;
+            }
+            super.visitTiles(tile -> {
+                draw.accept(tile);
+                if (tile instanceof ReviewTile original && original.isLoaded() && !original.isLoading()
+                        && !original.hasError() && original.getImage() != null && original.originalDigest != null) {
+                    capture.originals.put(source.address(original), original.originalDigest);
+                }
+            }, missing);
+        }
+
+        private boolean bounded() {
+            try {
+                return size() <= MAX_REVIEW_VIEW_TILES;
+            } catch (ArithmeticException tooLarge) {
+                return false;
+            }
+        }
+    }
+
+    private record PaintedView(MapView view, ProjectionBounds bounds, ReviewDisplay display) { }
+
+    private static final class PrimaryPaint {
+        private final long revision;
+        private final ReviewRasterRegistration registration;
+        private final Map<ManagedTileAddress, String> originals = new ConcurrentHashMap<>();
+        private int zoom = -1;
+
+        private PrimaryPaint(long revision, ReviewRasterRegistration registration) {
+            this.revision = revision;
+            this.registration = registration;
+        }
     }
 
     /** The frozen view may outlive pans/zooms, but remains owned by the same visible registered source. */

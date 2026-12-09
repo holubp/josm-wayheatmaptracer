@@ -7,9 +7,9 @@ import org.openstreetmap.josm.data.projection.Projections;
 
 /** Registration of unshifted native tile pixels to JOSM map coordinates at capture time. */
 public record ReviewRasterRegistration(String projectionCode, double east, double north) {
-    /** These axis-aligned projections keep viewport and tile edges rectangular in geographic coordinates. */
+    /** The review uses the native Web Mercator tile painter and its geographic registration. */
     public static boolean supports(String code) {
-        return "EPSG:3857".equals(code) || "EPSG:4326".equals(code);
+        return "EPSG:3857".equals(code);
     }
 
     public ReviewRasterRegistration {
