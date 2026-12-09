@@ -1,15 +1,22 @@
 package org.openstreetmap.josm.plugins.wayheatmaptracer;
 
+import static org.openstreetmap.josm.tools.I18n.tr;
+
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Function;
 
+import org.openstreetmap.josm.gui.MapView;
 import org.openstreetmap.josm.gui.layer.OsmDataLayer;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.imagery.ManagedHeatmapLayer;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.imagery.ManagedHeatmapLayer.ReviewDisplay;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.config.PluginPreferences;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.ManagedHeatmapConfig;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ManagedReviewRasterReader;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.PreparedRasterReader;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewRasterRegistration;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanInput.FeatureScope;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanInput.ScanSource;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanSnapshot.OsmProvenance;
@@ -39,6 +46,47 @@ record ReviewHostServices(TileFetchCoordinator coordinator, ReviewSourceCapabili
         return new ReviewHostServices(coordinator, ReviewSourceCapabilities::resolve,
                 new ManagedReviewRasterReader(coordinator), ReviewHostServices::credentialsFor,
                 layer -> OsmProvenance.UNKNOWN, statusFile);
+    }
+
+    /** Owner-thread binding. Pass only the detached display snapshot to imagery workers. */
+    record LiveView(OsmDataLayer editLayer, ManagedHeatmapLayer imageryLayer, ReviewDisplay display) {
+        @Override public String toString() { return "LiveView[redacted]"; }
+    }
+
+    /** Captures the active edit layer and exactly one visible plugin-owned managed heatmap. */
+    static LiveView captureLiveView(MapView view) {
+        var layers = view.getLayerManager();
+        var editLayer = layers.getEditLayer();
+        if (editLayer == null)
+            throw new LiveViewUnavailable(tr("Open or select an editable OSM data layer before scanning."));
+        var visible = layers.getLayersOfType(ManagedHeatmapLayer.class).stream()
+                .filter(layer -> layer.isVisible() && layer.getOpacity() > 0).toList();
+        if (visible.isEmpty())
+            throw new LiveViewUnavailable(tr("Show a managed Strava heatmap layer before scanning."));
+        if (visible.size() > 1)
+            throw new LiveViewUnavailable(tr("Leave one managed Strava heatmap layer visible before scanning."));
+        var imagery = visible.get(0);
+        if (!ReviewRasterRegistration.supports(view.getProjection().toCode()))
+            throw new LiveViewUnavailable(tr("Switch the map projection to Web Mercator or WGS 84 before scanning."));
+        var display = imagery.captureReviewDisplay(view.getProjectionBounds(), view.getProjection())
+                .orElseThrow(() -> new LiveViewUnavailable(
+                    tr("Refresh the managed Strava heatmap or zoom in before scanning this view.")));
+        return new LiveView(editLayer, imagery, display);
+    }
+
+    static boolean isLiveViewCurrent(MapView view, LiveView captured) {
+        var layers = view.getLayerManager();
+        return layers.getEditLayer() == captured.editLayer()
+            && layers.getLayersOfType(ManagedHeatmapLayer.class).stream()
+                .filter(layer -> layer.isVisible() && layer.getOpacity() > 0).toList()
+                .equals(List.of(captured.imageryLayer()))
+            && captured.imageryLayer().isReviewDisplayCurrent(captured.display(), view.getProjection());
+    }
+
+    static final class LiveViewUnavailable extends IllegalStateException {
+        LiveViewUnavailable(String instruction) {
+            super(instruction);
+        }
     }
 
     Optional<ScanSource> activeSource() {

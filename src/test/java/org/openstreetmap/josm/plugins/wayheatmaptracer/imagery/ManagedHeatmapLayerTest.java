@@ -18,6 +18,7 @@ import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import javax.imageio.ImageIO;
 import javax.swing.SwingUtilities;
@@ -30,12 +31,17 @@ import org.openstreetmap.gui.jmapviewer.MemoryTileCache;
 import org.openstreetmap.gui.jmapviewer.interfaces.CachedTileLoader;
 import org.openstreetmap.gui.jmapviewer.interfaces.TileLoader;
 import org.openstreetmap.gui.jmapviewer.interfaces.TileLoaderListener;
+import org.openstreetmap.josm.data.ProjectionBounds;
 import org.openstreetmap.josm.data.coor.LatLon;
 import org.openstreetmap.josm.data.imagery.ImageryInfo;
+import org.openstreetmap.josm.data.imagery.OffsetBookmark;
+import org.openstreetmap.josm.data.projection.ProjectionRegistry;
+import org.openstreetmap.josm.data.projection.Projections;
 import org.openstreetmap.josm.gui.layer.AbstractTileSourceLayer;
 import org.openstreetmap.josm.gui.progress.NullProgressMonitor;
 import org.openstreetmap.josm.gui.layer.TMSLayer;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.ManagedHeatmapConfig;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ManagedReviewRasterReader;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.CancellationToken;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.CredentialSnapshot;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileAddress;
@@ -206,12 +212,133 @@ class ManagedHeatmapLayerTest {
                 assertCompletion(completions, tile, spatial);
                 assertTrue(tile.isLoaded());
                 assertEquals(!spatial, tile.hasError());
-                if (spatial) assertEquals(0, tile.getImage().getRGB(0, 0));
+                if (spatial) {
+                    assertEquals(1, tile.getImage().getWidth());
+                    assertEquals(1, tile.getImage().getHeight());
+                    assertEquals(0, tile.getImage().getRGB(0, 0));
+                }
                 if (x == 2 || x == 5) assertEquals("Managed tile absence could not be confirmed.", tile.getErrorMessage());
             }
             var spatial = new ManagedTileAddress("all", "hot", 15, 1, 1);
             assertTrue(coordinator.readPrepared(GENERATION, spatial, new CancellationToken()).isEmpty());
             assertEquals(5, coordinator.stats().transportExecutions());
+            layer.destroy();
+        }
+    }
+
+    @Test
+    void reviewCapturesOnlyVisibleNativeOriginalsAndReadsTheirUncompositedBytes() throws Exception {
+        byte[] ridge = png();
+        var transparentImage = new BufferedImage(512, 512, BufferedImage.TYPE_INT_ARGB);
+        var encoded = new ByteArrayOutputStream();
+        assertTrue(ImageIO.write(transparentImage, "png", encoded));
+        byte[] blank = encoded.toByteArray();
+        var completed = new LinkedBlockingQueue<Completion>();
+        try (TileFetchCoordinator coordinator = coordinator((request, credentials) ->
+                request.address().x() == 8194
+                    ? TransportResponse.confirmedSpatialNoTile(404, "", Duration.ZERO)
+                    : response(TileFetchStatus.SUCCESS_NETWORK, 200, request.address().x() == 8195 ? blank : ridge))) {
+            var projection = Projections.getProjectionByCode("EPSG:3857");
+            var layer = managedLayer(coordinator);
+            var loader = installHostLoader(layer, completed);
+            var tileSource = TMSLayer.getTileSourceStatic(layer.getInfo(), null);
+            setNativeField(layer, "tileSource", tileSource);
+            var renderCache = new MemoryTileCache();
+            setNativeField(layer, "tileCache", renderCache);
+            assertTrue(layer.setZoomLevel(14));
+
+            int[] xs = {8191, 8192, 4096, 16386, 8194, 8195};
+            int[] ys = {8192, 8192, 4096, 16384, 8192, 8192};
+            int[] zooms = {14, 14, 13, 15, 14, 14};
+            for (int i = 0; i < xs.length; i++) {
+                var tile = layer.createTile(tileSource, xs[i], ys[i], zooms[i]);
+                renderCache.addTile(tile);
+                SwingUtilities.invokeAndWait(loader.createTileLoaderJob(tile)::submit);
+                assertCompletion(completed, tile, true);
+            }
+
+            var westSouth = projection.latlon2eastNorth(new LatLon(-0.02, 0.01));
+            var eastNorth = projection.latlon2eastNorth(new LatLon(-0.01, 0.06));
+            var viewport = new ProjectionBounds(westSouth, eastNorth);
+            var captured = new AtomicReference<ManagedHeatmapLayer.ReviewDisplay>();
+            SwingUtilities.invokeAndWait(() -> captured.set(layer.captureReviewDisplay(viewport, projection).orElseThrow()));
+            assertEquals(14, captured.get().source().zoom());
+            assertEquals(List.of(8192), captured.get().tiles().keySet().stream().map(ManagedTileAddress::x).toList());
+            var visible = captured.get().tiles().values().iterator().next();
+            assertTrue(visible.footprint().area().contains(0.012, -0.015));
+            assertFalse(visible.footprint().area().contains(0.005, -0.015));
+            assertFalse(visible.footprint().area().contains(0.03, -0.015));
+            var reader = new ManagedReviewRasterReader(coordinator);
+            SwingUtilities.invokeAndWait(() -> {
+                var unresolved = layer.createTile(tileSource, 8193, 8192, 14);
+                unresolved.setImage(Tile.LOADING_IMAGE);
+                unresolved.setLoaded(true);
+                renderCache.addTile(unresolved);
+                assertEquals(captured.get().tiles().keySet(),
+                    layer.captureReviewDisplay(viewport, projection).orElseThrow().tiles().keySet());
+                unresolved.setError("Synthetic supported test error");
+                assertEquals(captured.get().tiles().keySet(),
+                    layer.captureReviewDisplay(viewport, projection).orElseThrow().tiles().keySet());
+            });
+            try (var lease = reader.openScan(captured.get().source())) {
+                var image = lease.read(visible.identity(), new CancellationToken()).orElseThrow();
+                assertEquals(0xffff7800, image.getRGB(9, 5));
+                assertEquals(0, image.getRGB(10, 5));
+            }
+            assertEquals(xs.length, coordinator.stats().transportExecutions());
+
+            // Offset the displayed ridge across the next native tile's west boundary.
+            var topLeft = tileSource.tileXYToLatLon(8192, 8192, 14);
+            var bottomRight = tileSource.tileXYToLatLon(8193, 8193, 14);
+            var top = projection.latlon2eastNorth(new LatLon(topLeft.getLat(), topLeft.getLon()));
+            var bottom = projection.latlon2eastNorth(new LatLon(bottomRight.getLat(), bottomRight.getLon()));
+            var projectedRidge = top.add((bottom.east() - top.east()) * 9.5 / 512,
+                (bottom.north() - top.north()) * 5.5 / 512);
+            var expected = projection.eastNorth2latlon(projectedRidge);
+            var displacedRidge = projectedRidge.add(2500, -250);
+            var offsetViewport = new ProjectionBounds(displacedRidge.add(-10, -10),
+                displacedRidge.add(10, 10));
+            SwingUtilities.invokeAndWait(() -> {
+                ProjectionRegistry.setProjection(projection);
+                layer.getDisplaySettings().setOffsetBookmark(new OffsetBookmark("EPSG:3857", "test", "test", "test", 2500, -250));
+                assertFalse(layer.isReviewDisplayCurrent(captured.get(), projection));
+                captured.set(layer.captureReviewDisplay(offsetViewport, projection).orElseThrow());
+                assertTrue(layer.isReviewDisplayCurrent(captured.get(), projection));
+                layer.setZoomLevel(15);
+                assertTrue(layer.isReviewDisplayCurrent(captured.get(), projection));
+                layer.setZoomLevel(14);
+            });
+            var registered = captured.get();
+            assertEquals(List.of(8192), registered.tiles().keySet().stream().map(ManagedTileAddress::x).toList());
+            var displaced = registered.registration().toMap(expected);
+            assertEquals(displacedRidge.east(), projection.latlon2eastNorth(displaced).east(), 1e-8);
+            assertEquals(displacedRidge.north(), projection.latlon2eastNorth(displaced).north(), 1e-8);
+            var back = registered.registration().toRaster(displaced);
+            assertEquals(expected.lon(), back.lon(), 1e-10);
+            assertEquals(expected.lat(), back.lat(), 1e-10);
+            assertTrue(registered.tiles().get(visible.identity().address()).footprint().area()
+                .contains(displaced.lon(), displaced.lat()));
+            assertFalse(registered.viewport().area().contains(expected.lon(), expected.lat()));
+            SwingUtilities.invokeAndWait(() -> layer.getDisplaySettings().setOffsetBookmark(null));
+
+            var blankViewport = new ProjectionBounds(
+                projection.latlon2eastNorth(new LatLon(-0.02, 0.067)),
+                projection.latlon2eastNorth(new LatLon(-0.01, 0.08)));
+            SwingUtilities.invokeAndWait(() -> captured.set(layer.captureReviewDisplay(blankViewport, projection).orElseThrow()));
+            var blankTile = captured.get().tiles().values().iterator().next();
+            assertEquals(8195, blankTile.identity().address().x());
+            try (var lease = reader.openScan(captured.get().source())) {
+                assertEquals(0, lease.read(blankTile.identity(), new CancellationToken()).orElseThrow().getRGB(9, 5));
+            }
+            SwingUtilities.invokeAndWait(() -> {
+                layer.setVisible(false);
+                assertTrue(layer.captureReviewDisplay(viewport, projection).isEmpty());
+                layer.setVisible(true);
+                coordinator.updateActiveGeneration(new ManagedTileGeneration(GENERATION.value() + 1));
+                coordinator.updateActiveGeneration(GENERATION);
+                assertTrue(layer.captureReviewDisplay(viewport, projection).isEmpty());
+            });
+            assertEquals(xs.length, coordinator.stats().transportExecutions());
             layer.destroy();
         }
     }

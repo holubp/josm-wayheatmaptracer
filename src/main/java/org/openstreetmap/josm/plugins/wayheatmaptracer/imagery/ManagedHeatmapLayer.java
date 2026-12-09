@@ -2,12 +2,16 @@ package org.openstreetmap.josm.plugins.wayheatmaptracer.imagery;
 
 import static org.openstreetmap.josm.tools.I18n.tr;
 
+import java.awt.geom.Area;
+import java.awt.geom.Rectangle2D;
 import java.awt.image.BufferedImage;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.ThreadPoolExecutor;
 
 import javax.swing.SwingUtilities;
@@ -16,11 +20,21 @@ import org.openstreetmap.gui.jmapviewer.Tile;
 import org.openstreetmap.gui.jmapviewer.interfaces.TileJob;
 import org.openstreetmap.gui.jmapviewer.interfaces.TileSource;
 import org.openstreetmap.gui.jmapviewer.interfaces.TileLoaderListener;
+import org.openstreetmap.gui.jmapviewer.tilesources.TMSTileSource;
+import org.openstreetmap.josm.data.ProjectionBounds;
+import org.openstreetmap.josm.data.coor.ILatLon;
+import org.openstreetmap.josm.data.coor.LatLon;
 import org.openstreetmap.josm.data.imagery.ImageryInfo;
 import org.openstreetmap.josm.data.imagery.TMSCachedTileLoader;
 import org.openstreetmap.josm.data.imagery.TileLoaderFactory;
+import org.openstreetmap.josm.data.projection.Projection;
 import org.openstreetmap.josm.gui.layer.TMSLayer;
 import org.openstreetmap.josm.gui.layer.imagery.TileSourceDisplaySettings;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewRasterRegistration;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanInput.FeatureScope;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanInput.Footprint;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanInput.ScanSource;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanInput.TileIdentity;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.CancellationToken;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.CredentialSnapshot;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileAddress;
@@ -34,6 +48,11 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.TileRequest;
 
 /** JOSM TMS rendering backed by the plugin-owned managed tile source. */
 public final class ManagedHeatmapLayer extends TMSLayer {
+    private static final long MAX_REVIEW_VIEW_TILES = 4_096;
+    private static final double MAX_TILE_LAT = 85.0511287798066;
+
+    private final Object reviewIdentity = new Object();
+    private long reviewRevision;
     private final VisibleSourceEpoch sourceEpoch = new VisibleSourceEpoch();
     private final DisplaySource source;
     // JOSM can create a separate loader for its explicit precache command. All loads share this layer's ownership.
@@ -73,12 +92,18 @@ public final class ManagedHeatmapLayer extends TMSLayer {
 
     @Override
     public void setOpacity(double opacity) {
-        mutateVisibleSource(() -> super.setOpacity(opacity));
+        mutateVisibleSource(() -> {
+            if ((getOpacity() > 0) != (opacity > 0)) reviewRevision++;
+            super.setOpacity(opacity);
+        });
     }
 
     @Override
     public void setVisible(boolean visible) {
-        mutateVisibleSource(() -> super.setVisible(visible));
+        mutateVisibleSource(() -> {
+            if (isVisible() != visible) reviewRevision++;
+            super.setVisible(visible);
+        });
     }
 
     @Override
@@ -93,7 +118,10 @@ public final class ManagedHeatmapLayer extends TMSLayer {
 
     @Override
     public void displaySettingsChanged(TileSourceDisplaySettings.DisplaySettingsChangeEvent event) {
-        mutateVisibleSource(() -> super.displaySettingsChanged(event));
+        mutateVisibleSource(() -> {
+            if ("displacement".equals(event.getChangedSetting())) reviewRevision++;
+            super.displaySettingsChanged(event);
+        });
     }
 
     /**
@@ -103,6 +131,7 @@ public final class ManagedHeatmapLayer extends TMSLayer {
     @Override
     public void clearTileCache() {
         mutateVisibleSource(() -> {
+            reviewRevision++;
             List.copyOf(pending.values()).forEach(submission -> submission.cancellation().cancel());
             super.clearTileCache();
         });
@@ -123,6 +152,129 @@ public final class ManagedHeatmapLayer extends TMSLayer {
     @Override
     public void tileLoadingFinished(Tile tile, boolean success) {
         mutateVisibleSource(() -> super.tileLoadingFinished(tile, success));
+    }
+
+    /** A loaded native tile and its visible, displaced part in geographic map coordinates. */
+    public record VisibleReviewTile(TileIdentity identity, Footprint footprint) { }
+
+    /** Detached, credential-free snapshot of one visible managed imagery layer. */
+    public record ReviewDisplay(Object layerIdentity, long revision, ScanSource source, Footprint viewport,
+            ReviewRasterRegistration registration, Map<ManagedTileAddress, VisibleReviewTile> tiles) {
+        public ReviewDisplay {
+            tiles = Map.copyOf(tiles);
+        }
+    }
+
+    /**
+     * Captures only already-loaded originals at the host's native display zoom. This visits the
+     * JOSM display cache without requesting tiles, decoding PNGs or rendering any layer.
+     */
+    public Optional<ReviewDisplay> captureReviewDisplay(ProjectionBounds viewport, Projection projection) {
+        requireReviewEdt();
+        synchronized (sourceEpoch) {
+            if (!reviewSourceVisible() || tileCache == null || tileSource == null || !viewport.hasExtend()
+                    || !ReviewRasterRegistration.supports(projection.toCode())) return Optional.empty();
+            int zoom = getZoomLevel();
+            if (zoom < tileSource.getMinZoom() || zoom > tileSource.getMaxZoom()) return Optional.empty();
+            var registration = reviewRegistration(projection);
+            var southwest = projection.eastNorth2latlon(viewport.getMin());
+            var northeast = projection.eastNorth2latlon(viewport.getMax());
+            var bounds = rectangle(southwest, northeast);
+            if (bounds.isEmpty() || !southwest.isValid() || !northeast.isValid()) return Optional.empty();
+            var northwest = registration.toRaster(new LatLon(northeast.lat(), southwest.lon()));
+            var southeast = registration.toRaster(new LatLon(southwest.lat(), northeast.lon()));
+            var first = tileSource.latLonToTileXY(clampTileLatitude(northwest.lat()), northwest.lon(), zoom);
+            var last = tileSource.latLonToTileXY(clampTileLatitude(southeast.lat()), southeast.lon(), zoom);
+            int minX = Math.max(tileSource.getTileXMin(zoom), first.getXIndex());
+            int minY = Math.max(tileSource.getTileYMin(zoom), first.getYIndex());
+            int maxX = Math.min(tileSource.getTileXMax(zoom), last.getXIndex());
+            int maxY = Math.min(tileSource.getTileYMax(zoom), last.getYIndex());
+            long candidates = Math.max(0L, (long) maxX - minX + 1) * Math.max(0L, (long) maxY - minY + 1);
+            if (candidates > MAX_REVIEW_VIEW_TILES) return Optional.empty();
+
+            var descriptor = new ScanSource(new FeatureScope("strava", "global-heatmap", source.layer().activity()),
+                source.generation(), source.layer().color(), zoom);
+            Map<ManagedTileAddress, VisibleReviewTile> tiles = new LinkedHashMap<>();
+            for (int x = minX; x <= maxX; x++) {
+                for (int y = minY; y <= maxY; y++) {
+                    var visible = visibleReviewTile(descriptor, registration, bounds, x, y);
+                    visible.ifPresent(tile -> tiles.put(tile.identity().address(), tile));
+                }
+            }
+            return Optional.of(new ReviewDisplay(reviewIdentity, reviewRevision, descriptor,
+                new Footprint(new Area(bounds)), registration, tiles));
+        }
+    }
+
+    private Optional<VisibleReviewTile> visibleReviewTile(ScanSource descriptor, ReviewRasterRegistration registration,
+            Rectangle2D viewport, int x, int y) {
+        int zoom = descriptor.zoom();
+        if (!(tileCache.getTile(tileSource, x, y, zoom) instanceof ReviewTile tile)
+                || tile.getZoom() != zoom || tile.getXtile() != x || tile.getYtile() != y
+                || !tile.isLoaded() || tile.isLoading() || tile.hasError() || tile.originalDigest == null)
+            return Optional.empty();
+
+        var southwest = tileSource.tileXYToLatLon(x, y + 1, zoom);
+        var northeast = tileSource.tileXYToLatLon(x + 1, y, zoom);
+        var geographic = rectangle(
+            registration.toMap(new LatLon(southwest.getLat(), southwest.getLon())),
+            registration.toMap(new LatLon(northeast.getLat(), northeast.getLon())));
+        var clip = geographic.createIntersection(viewport);
+        if (clip.isEmpty()) return Optional.empty();
+        var identity = new TileIdentity(descriptor, source.address(tile), tile.originalDigest);
+        return Optional.of(new VisibleReviewTile(identity, new Footprint(new Area(clip))));
+    }
+
+    private static Rectangle2D.Double rectangle(ILatLon southwest, ILatLon northeast) {
+        return new Rectangle2D.Double(southwest.lon(), southwest.lat(),
+            northeast.lon() - southwest.lon(), northeast.lat() - southwest.lat());
+    }
+
+    private static double clampTileLatitude(double latitude) {
+        return Math.max(-MAX_TILE_LAT, Math.min(MAX_TILE_LAT, latitude));
+    }
+
+    /** The frozen view may outlive pans/zooms, but remains owned by the same visible registered source. */
+    public boolean isReviewDisplayCurrent(ReviewDisplay display, Projection projection) {
+        requireReviewEdt();
+        synchronized (sourceEpoch) {
+            return display.layerIdentity() == reviewIdentity && display.revision() == reviewRevision
+                && reviewSourceVisible() && ReviewRasterRegistration.supports(projection.toCode())
+                && display.registration().equals(reviewRegistration(projection));
+        }
+    }
+
+    private boolean reviewSourceVisible() {
+        return !destroyed && isVisible() && getOpacity() > 0 && source != null
+            && source.coordinator().isCurrent(source.stamp());
+    }
+
+    private ReviewRasterRegistration reviewRegistration(Projection projection) {
+        var offset = getDisplaySettings().getDisplacement();
+        return new ReviewRasterRegistration(projection.toCode(), offset.east(), offset.north());
+    }
+
+    private static void requireReviewEdt() {
+        if (!SwingUtilities.isEventDispatchThread())
+            throw new IllegalStateException("The visible review source belongs to the event dispatch thread.");
+    }
+
+    @Override
+    public Tile createTile(TMSTileSource nativeSource, int x, int y, int zoom) {
+        return new ReviewTile(nativeSource, x, y, zoom);
+    }
+
+    private static final class ReviewTile extends Tile {
+        private String originalDigest;
+
+        private ReviewTile(TileSource nativeSource, int x, int y, int zoom) {
+            super(nativeSource, x, y, zoom);
+        }
+
+        @Override public void setImage(BufferedImage image) {
+            originalDigest = null;
+            super.setImage(image);
+        }
     }
 
     @Override
@@ -168,6 +320,7 @@ public final class ManagedHeatmapLayer extends TMSLayer {
                 if (destroyed || stopped || pending.containsKey(tile)) return;
                 sourceEpoch.beginLoad();
                 pending.put(tile, submission);
+                if (tile instanceof ReviewTile reviewTile) reviewTile.originalDigest = null;
                 tile.initLoading();
             }
             if (source == null || !source.coordinator().isCurrent(source.stamp())) {
@@ -295,6 +448,9 @@ public final class ManagedHeatmapLayer extends TMSLayer {
             }
         } else {
             tile.setImage(image);
+            if (tile instanceof ReviewTile reviewTile && result.usable()) {
+                reviewTile.originalDigest = result.quality().sha256();
+            }
         }
         tile.finishLoading();
     }

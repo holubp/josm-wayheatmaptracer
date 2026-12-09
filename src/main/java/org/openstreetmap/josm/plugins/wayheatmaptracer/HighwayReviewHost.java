@@ -268,6 +268,14 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
         return new ViewportPriority(x, y);
     }
 
+    ReviewHostServices.LiveView captureLiveView() {
+        return ReviewHostServices.captureLiveView(frame.mapView);
+    }
+
+    boolean isLiveViewCurrent(ReviewHostServices.LiveView captured) {
+        return !closed && ReviewHostServices.isLiveViewCurrent(frame.mapView, captured);
+    }
+
     @Override public void prepare() {
         refreshContext();
         if (source.isPresent()) controller.prepare(viewport());

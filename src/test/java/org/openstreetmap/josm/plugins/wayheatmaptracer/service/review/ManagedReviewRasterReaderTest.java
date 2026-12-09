@@ -76,6 +76,35 @@ class ManagedReviewRasterReaderTest {
         }
     }
 
+    @Test void directLeaseReadBindsDisplayIdentityThroughPublication() throws Exception {
+        var classifier = new TileDecoderClassifier();
+        var cache = new ManagedTileCache(root, classifier);
+        var calls = new AtomicInteger();
+        try (var coordinator = new TileFetchCoordinator((request, credentials) -> {
+            calls.incrementAndGet(); throw new AssertionError("unexpected transport");
+        }, cache, classifier, TileReliabilityPolicy.defaults())) {
+            coordinator.updateActiveGeneration(generation);
+            var reader = new ManagedReviewRasterReader(coordinator);
+            var token = new CancellationToken();
+            var initial = png(9);
+            var request = new TileRequest(address, generation, TilePurpose.MANAGED_DISPLAY,
+                TileCachePolicy.USE_CACHE, Instant.now().plusSeconds(20), token);
+            cache.write(request, initial);
+            var digest = classifier.decodeAndClassify(address, "image/png", initial).quality().sha256();
+            var displayIdentity = new ReviewScanInput.TileIdentity(source, address, digest);
+            try (var lease = reader.openScan(source)) {
+                assertTrue(lease.read(displayIdentity, token).isPresent());
+                cache.write(request, png(11));
+                assertTrue(lease.read(displayIdentity, token).isEmpty());
+                assertFalse(lease.publishIfCurrent(() -> fail("Replaced bytes must prevent publication")));
+            }
+            try (var lease = reader.openScan(source)) {
+                assertTrue(lease.read(displayIdentity, token).isEmpty());
+            }
+            assertEquals(0, calls.get());
+        }
+    }
+
     private static byte[] png(int x) throws Exception {
         var image = new BufferedImage(512, 512, BufferedImage.TYPE_INT_ARGB);
         for (int y = 0; y < 512; y++) image.setRGB(x, y, 0xffff7800);

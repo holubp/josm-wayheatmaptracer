@@ -33,8 +33,8 @@ public final class ManagedReviewRasterReader implements PreparedRasterReader {
             }
 
             @Override public Optional<BufferedImage> read(ReviewScanInput.TileIdentity identity, CancellationToken token) {
-                if (lease.isEmpty() || !source.equals(identity.source())) return Optional.empty();
-                return ManagedReviewRasterReader.this.read(identity, token);
+                if (!source.equals(identity.source())) return Optional.empty();
+                return decode(lease.flatMap(scan -> scan.readAndBind(identity.address(), token)), identity, token);
             }
 
             @Override public boolean publishIfCurrent(Runnable commit) {
@@ -67,8 +67,12 @@ public final class ManagedReviewRasterReader implements PreparedRasterReader {
         var source = identity.source();
         var address = identity.address();
         if (!matches(source, address)) return Optional.empty();
-        var prepared = coordinator.readPrepared(source.generation(), address, token);
-        if (prepared.isEmpty() || !valid(prepared.get(), source, address)
+        return decode(coordinator.readPrepared(source.generation(), address, token), identity, token);
+    }
+
+    private static Optional<BufferedImage> decode(Optional<PreparedTile> prepared,
+            ReviewScanInput.TileIdentity identity, CancellationToken token) {
+        if (prepared.isEmpty() || !valid(prepared.get(), identity.source(), identity.address())
                 || !identity.sha256().equals(prepared.get().contentSha256())) return Optional.empty();
         try {
             BufferedImage image = ImageIO.read(new ByteArrayInputStream(prepared.get().pngBytes()));
