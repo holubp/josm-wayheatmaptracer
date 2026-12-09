@@ -41,7 +41,6 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.HighwayRev
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.HighwayReviewController.ResetConfirmation;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.HighwayReviewController.ResetScope;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.HighwayReviewController.Row;
-import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.HighwayReviewController.ScanMode;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanInput.Footprint;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanInput.ScanSource;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanOptions;
@@ -268,7 +267,7 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
         if (source.isPresent()) controller.prepare(viewport());
     }
     @Override public void cancelPreparation() { controller.cancelPreparation(); }
-    @Override public void scan(ScanMode mode) { refreshContext(); controller.requestScan(mode); }
+    @Override public void scan() { refreshContext(); controller.requestScan(); }
     @Override public void cancelScan() { controller.cancelScan(); }
     @Override public void options(ReviewScanOptions updated) {
         PluginPreferences.saveReviewOptions(updated);

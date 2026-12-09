@@ -29,7 +29,6 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.HighwayReviewController.Context;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.HighwayReviewController.Failure;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.HighwayReviewController.ResetScope;
-import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.HighwayReviewController.ScanMode;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.HighwayReviewController.ScanState;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewArea.GeographicPoint;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewArea.Reason;
@@ -104,91 +103,64 @@ class HighwayReviewControllerTest {
         assertMask(empty(), controller.view().preparationUncovered());
     }
 
-    @Test void manualWaitStartsOnceOrEndsAtTerminalPreparationFailure() throws Exception {
+    @Test void scanRunsImmediatelyWhilePreparationIsActiveAndArrivalDoesNotRerunIt() throws Exception {
+        open(ALLOWED);
+        identities.remove(RIGHT);
+        prepare(State.PREPARING, Map.of(LEFT, LEFT_ID));
+        controller.requestScan();
+        assertEquals(ScanState.SCANNING, controller.view().scanState());
+        runWorker();
+        assertEquals(ScanState.PARTIAL, controller.view().scanState());
+        assertEquals(1, detections);
+        assertMask(RIGHT_AREA, controller.view().coverage().get(ReviewScanResult.Coverage.UNKNOWN_IMAGERY));
+        identities.put(RIGHT, RIGHT_ID);
+        notifyPreparation(State.READY, BOTH);
+        assertTrue(workers.isEmpty());
+        assertEquals(1, detections);
+        controller.requestScan();
+        runWorker();
+        assertEquals(2, detections);
+        assertEquals(ScanState.COMPLETE, controller.view().scanState());
+    }
+
+    @Test void cancellingPreparationDoesNotCancelLocalScan() throws Exception {
         open(ALLOWED);
         prepare(State.PREPARING, Map.of());
-        controller.requestScan(ScanMode.FULL);
-        controller.requestScan(ScanMode.FULL);
-        assertEquals(ScanState.WAITING_FOR_IMAGERY, controller.view().scanState());
-        assertTrue(workers.isEmpty());
-        notifyPreparation(State.READY, BOTH);
-        notifyPreparation(State.READY, BOTH);
-        assertEquals(1, workers.size());
+        controller.requestScan();
+        controller.cancelPreparation();
         runWorker();
         assertEquals(1, detections);
         assertEquals(ScanState.COMPLETE, controller.view().scanState());
-
-        prepare(State.PREPARING, Map.of(LEFT, LEFT_ID));
-        controller.requestScan(ScanMode.FULL);
-        notifyPreparation(State.INCOMPLETE, Map.of(LEFT, LEFT_ID));
-        assertEquals(ScanState.PREPARATION_INCOMPLETE, controller.view().scanState());
-        assertMask(LEFT_AREA, controller.view().preparationCovered());
-        assertMask(RIGHT_AREA, controller.view().preparationUncovered());
-        assertTrue(workers.isEmpty());
-        assertTrue(controller.view().actions().canScanCoveredOnly());
-        controller.requestScan(ScanMode.FULL);
-        assertTrue(workers.isEmpty());
-        notifyPreparation(State.READY, BOTH);
-        assertTrue(workers.isEmpty(), "The terminal failure must consume the pending request");
-    }
-
-    @Test void coveredOnlyIsExplicitAndUsesTheExactTerminalManifest() throws Exception {
-        open(ALLOWED);
-        prepare(State.PREPARING, Map.of(LEFT, LEFT_ID));
-        controller.requestScan(ScanMode.FULL);
-        notifyPreparation(State.INCOMPLETE, Map.of(LEFT, LEFT_ID));
-        assertTrue(workers.isEmpty());
-        controller.requestScan(ScanMode.COVERED_ONLY);
-        runWorker();
-        assertEquals(ScanState.PARTIAL, controller.view().scanState());
-        assertMask(RIGHT_AREA, controller.view().coverage().get(ReviewScanResult.Coverage.UNKNOWN_IMAGERY));
-        assertMask(LEFT_AREA, controller.view().coverage().get(ReviewScanResult.Coverage.ASSESSED));
-        assertEquals(1, detections);
-    }
-
-    @Test void pendingRunUsesExactPreparationIdentityAndUndoDoesNotRestoreIt() throws Exception {
-        open(ALLOWED);
-        prepare(State.PREPARING, Map.of());
-        controller.requestScan(ScanMode.FULL);
-        controller.setContext(context(layer, SOURCE, DOWNLOAD, 2));
-        controller.setContext(context(layer, SOURCE, DOWNLOAD, 3));
-        notifyPreparation(State.READY, BOTH);
-        assertTrue(workers.isEmpty());
-        controller.requestScan(ScanMode.FULL);
-        identities.put(LEFT, new TileIdentity(SOURCE, LEFT, "2".repeat(64)));
-        runWorker();
-        assertEquals(Failure.CHANGED_IMAGERY, controller.view().failure());
-        assertEquals(0, detections);
     }
 
     @Test void sourceAndAddressBindingRejectQueuedEventsFromAnotherPreparation() throws Exception {
         open(ALLOWED);
         prepare(State.PREPARING, Map.of());
         var previous = preparation.current;
-        controller.requestScan(ScanMode.FULL);
+        controller.requestScan();
         var newSource = new ScanSource(new FeatureScope("fixture", "heatmap", "run"), SOURCE.generation(), "blue", 16);
         controller.setContext(new Context(layer, Optional.of(newSource), DOWNLOAD, 1, options(), Set.of(),
                 ReviewScanSnapshot.OsmProvenance.COMPLETE_DOWNLOAD));
         preparation.publish(snapshot(previous.runId(), previous.input(), State.READY, BOTH));
         pump();
-        assertTrue(workers.isEmpty());
+        runWorker();
         assertEquals(0, detections);
     }
 
     @Test void staleOrCanceledResultCannotRestoreClearedMarks() throws Exception {
         open(ALLOWED);
         store.mark(SOURCE.scope(), finding.footprint(), ReviewStatus.IGNORED).join();
-        controller.requestScan(ScanMode.FULL);
+        controller.requestScan();
         runWorker();
         assertTrue(controller.view().rows().isEmpty());
-        controller.requestScan(ScanMode.FULL);
+        controller.requestScan();
         var reset = controller.previewReset(ResetScope.ALL).orElseThrow();
         controller.confirmReset(reset);
         pumpUntil(() -> controller.view().savedAreas().isEmpty());
         runWorker();
         assertEquals(ReviewStatus.TO_REVIEW, controller.view().rows().get(0).status());
 
-        controller.requestScan(ScanMode.FULL);
+        controller.requestScan();
         workers.removeFirst().run();
         controller.cancelScan();
         pump();
@@ -201,7 +173,7 @@ class HighwayReviewControllerTest {
         Rectangle2D full = finding.footprint().area().getBounds2D();
         Rectangle2D marked = new Rectangle2D.Double(full.getX(), full.getY(), full.getWidth() * .9, full.getHeight());
         store.mark(SOURCE.scope(), new Footprint(new Area(marked)), ReviewStatus.DONE).join();
-        controller.requestScan(ScanMode.FULL);
+        controller.requestScan();
         runWorker();
         var row = controller.view().rows().get(0);
         assertEquals(Set.of(Reason.MISSING_WAY, Reason.SUSPICIOUS_DEVIATION), row.reasons());
@@ -216,7 +188,7 @@ class HighwayReviewControllerTest {
 
     @Test void selectedAreaCanBeMarkedAfterAnEditEvenWhenFilterHidesIt() throws Exception {
         open(ALLOWED);
-        controller.requestScan(ScanMode.FULL);
+        controller.requestScan();
         runWorker();
         var area = controller.view().rows().get(0);
         controller.select(area.key());
@@ -267,7 +239,7 @@ class HighwayReviewControllerTest {
         assertFalse(controller.view().actions().canPrepare());
         assertFalse(controller.view().actions().canScan());
         assertTrue(controller.view().actions().canClearAll());
-        controller.requestScan(ScanMode.FULL);
+        controller.requestScan();
         controller.prepare(new ReviewTilePreparation.ViewportPriority(0, 0));
         assertEquals(0, preparation.starts);
         assertEquals(0, captures);
@@ -282,12 +254,12 @@ class HighwayReviewControllerTest {
         open(ALLOWED);
         exclusion = ReviewScanResult.Coverage.UNKNOWN_OSM;
         finding = null;
-        controller.requestScan(ScanMode.FULL);
+        controller.requestScan();
         runWorker();
         assertMask(DOWNLOAD, controller.view().coverage().get(ReviewScanResult.Coverage.UNKNOWN_OSM));
         assertMask(empty(), controller.view().scanUncovered());
         captureFailure = new ReviewScanSnapshot.CoordinateSupportException();
-        controller.requestScan(ScanMode.FULL);
+        controller.requestScan();
         runWorker();
         assertEquals(Failure.UNSUPPORTED_COORDINATES, controller.view().failure());
         assertMask(DOWNLOAD, controller.view().coverage().get(ReviewScanResult.Coverage.UNKNOWN_OSM));
@@ -300,13 +272,11 @@ class HighwayReviewControllerTest {
         assertFalse(controller.view().actions().canPrepare());
         controller.prepare(new ReviewTilePreparation.ViewportPriority(0, 0));
         assertEquals(0, preparation.starts);
-        controller.requestScan(ScanMode.FULL);
+        controller.requestScan();
         runWorker();
-        assertEquals(State.READY, controller.view().preparationState());
-        assertMask(DOWNLOAD, controller.view().preparationCovered());
-        assertMask(empty(), controller.view().preparationUncovered());
+        assertEquals(State.IDLE, controller.view().preparationState());
         identities.put(LEFT, new TileIdentity(SOURCE, LEFT, "3".repeat(64)));
-        controller.requestScan(ScanMode.FULL);
+        controller.requestScan();
         runWorker();
         assertEquals(ScanState.COMPLETE, controller.view().scanState(), "Another manual local scan takes a fresh binding");
     }
@@ -324,45 +294,28 @@ class HighwayReviewControllerTest {
         assertEquals(ReviewStatus.DONE, store.view().marks().get(0).status());
     }
 
-    @Test void capturedPartialWithoutPreparationCanBeExplicitlyScannedButCanNeverPassAsComplete() throws Exception {
-        open(ALLOWED);
-        identities.remove(RIGHT);
-        controller.requestScan(ScanMode.FULL);
-        runWorker();
-        assertEquals(0, detections);
-        assertMask(LEFT_AREA, controller.view().preparationCovered());
-        assertMask(RIGHT_AREA, controller.view().preparationUncovered());
-        controller.requestScan(ScanMode.COVERED_ONLY);
-        runWorker();
-        assertMask(RIGHT_AREA, controller.view().scanUncovered());
-        assertEquals(ScanState.PARTIAL, controller.view().scanState());
-    }
-
-    @Test void explicitLocalRecheckCanRecoverWhenOrdinaryDisplayMadeOriginalsReadable() throws Exception {
+    @Test void partialAndEmptyLocalScansRemainIndependentOfAcquisition() throws Exception {
         open(new ReviewSourceCapabilities(ReviewSourceCapabilities.Permission.allow(),
                 ReviewSourceCapabilities.Permission.allow(),
                 ReviewSourceCapabilities.Permission.deny("Background acquisition unavailable.")));
-        identities.clear();
-        controller.requestScan(ScanMode.FULL);
+        identities.remove(RIGHT);
+        controller.requestScan();
         runWorker();
-        assertEquals(ScanState.PREPARATION_INCOMPLETE, controller.view().scanState());
-        assertFalse(controller.view().actions().canScanCoveredOnly());
-        assertTrue(controller.view().actions().canScan());
+        assertEquals(ScanState.PARTIAL, controller.view().scanState());
+        assertMask(RIGHT_AREA, controller.view().scanUncovered());
+        identities.clear();
+        controller.requestScan();
+        runWorker();
+        assertEquals(ScanState.NO_LOCAL_IMAGERY, controller.view().scanState());
+        assertMask(DOWNLOAD, controller.view().scanUncovered());
+        assertTrue(controller.view().stale());
+        assertEquals(1, detections);
         identities.putAll(BOTH);
-        controller.requestScan(ScanMode.FULL);
+        controller.requestScan();
         runWorker();
         assertEquals(ScanState.COMPLETE, controller.view().scanState());
-        assertEquals(1, detections);
+        assertFalse(controller.view().stale());
         assertEquals(0, preparation.starts);
-    }
-
-    @Test void incompletePreparationWithoutReadableOriginalsCannotBeUsedForCoveredOnly() throws Exception {
-        open(ALLOWED);
-        prepare(State.INCOMPLETE, Map.of());
-        controller.requestScan(ScanMode.COVERED_ONLY);
-        assertTrue(workers.isEmpty());
-        assertFalse(controller.view().actions().canScanCoveredOnly());
-        assertMask(DOWNLOAD, controller.view().preparationUncovered());
     }
 
     @Test void clearingWithoutSavedDecisionsCannotCreateAStoreAfterRetentionIsRevoked() throws Exception {
@@ -377,11 +330,11 @@ class HighwayReviewControllerTest {
 
     @Test void queuedResultIsDiscardedAfterRelevantEdit() throws Exception {
         open(ALLOWED);
-        controller.requestScan(ScanMode.FULL);
+        controller.requestScan();
         runWorker();
         assertEquals(1, controller.view().rows().size());
         finding = null;
-        controller.requestScan(ScanMode.FULL);
+        controller.requestScan();
         workers.removeFirst().run();
         controller.setContext(context(layer, SOURCE, DOWNLOAD, 2));
         pump();
@@ -390,20 +343,9 @@ class HighwayReviewControllerTest {
         assertEquals(1, controller.view().rows().size());
     }
 
-    @Test void cancellingPreparationConsumesTheManualRequestBeforeAnAlreadyQueuedReadyNotice() throws Exception {
-        open(ALLOWED);
-        prepare(State.PREPARING, Map.of());
-        controller.requestScan(ScanMode.FULL);
-        preparation.publish(snapshot(preparation.current.runId(), preparation.current.input(), State.READY, BOTH));
-        controller.cancelPreparation();
-        pump();
-        assertTrue(workers.isEmpty());
-        assertEquals(0, detections);
-    }
-
     @Test void savedAreasFollowCurrentSourceWhileStaleFindingsKeepTheirSource() throws Exception {
         open(ALLOWED);
-        controller.requestScan(ScanMode.FULL);
+        controller.requestScan();
         runWorker();
         var oldRow = controller.view().rows().get(0);
         var nextSource = new ScanSource(new FeatureScope("fixture", "heatmap", "run"),
@@ -422,7 +364,7 @@ class HighwayReviewControllerTest {
 
     @Test void geographicRowsRequireDetachedCompositionBeforePublication() throws Exception {
         open(ALLOWED);
-        controller.requestScan(ScanMode.FULL);
+        controller.requestScan();
         workers.removeFirst().run();
         pump();
         assertEquals(ScanState.SCANNING, controller.view().scanState());
@@ -452,13 +394,13 @@ class HighwayReviewControllerTest {
             cache.write(cacheRequest(LEFT, TileCachePolicy.USE_CACHE), original);
             cache.write(cacheRequest(RIGHT, TileCachePolicy.USE_CACHE), original);
             open(ALLOWED, new ManagedReviewRasterReader(coordinator), true);
-            controller.requestScan(ScanMode.FULL);
+            controller.requestScan();
             runWorker();
             assertEquals(ScanState.COMPLETE, controller.view().scanState());
             var previous = controller.view().rows();
             assertFalse(previous.isEmpty());
             finding = null; // Distinguish a new empty result from the prior published finding.
-            controller.requestScan(ScanMode.FULL);
+            controller.requestScan();
             workers.removeFirst().run();
             pump();
             assertEquals(ScanState.SCANNING, controller.view().scanState());
@@ -513,28 +455,39 @@ class HighwayReviewControllerTest {
         }
     }
 
-    @Test void coveredOnlyDoesNotBindAnExcludedReadableOriginal() throws Exception {
-        byte[] original = png(9);
+    @Test void emptyResultCannotPublishAfterGenerationRoundTrip() throws Exception {
         var classifier = new TileDecoderClassifier();
-        var cache = new ManagedTileCache(directory.resolve("tiles"), classifier);
+        var cache = new ManagedTileCache(directory.resolve("empty-tiles"), classifier);
         try (var coordinator = new TileFetchCoordinator((request, credentials) -> {
-            throw new AssertionError("Covered-only review must stay local");
+            throw new AssertionError("Local scan must not use transport");
         }, cache, classifier, TileReliabilityPolicy.defaults())) {
             coordinator.updateActiveGeneration(SOURCE.generation());
-            cache.write(cacheRequest(LEFT, TileCachePolicy.USE_CACHE), original);
-            cache.write(cacheRequest(RIGHT, TileCachePolicy.USE_CACHE), original);
-            var reader = new ManagedReviewRasterReader(coordinator);
-            var left = reader.identify(SOURCE, LEFT, new CancellationToken()).orElseThrow();
-            open(ALLOWED, reader, true);
-            prepare(State.INCOMPLETE, Map.of(LEFT, left));
-            controller.requestScan(ScanMode.COVERED_ONLY);
+            open(ALLOWED, new ManagedReviewRasterReader(coordinator), true);
+            controller.requestScan();
             workers.removeFirst().run();
-            pump();
-            while (!presentation.isEmpty()) presentation.removeFirst().run();
-            cache.write(cacheRequest(RIGHT, TileCachePolicy.USE_CACHE), png(11));
+            coordinator.updateActiveGeneration(new ManagedTileGeneration(SOURCE.generation().value() + 1));
+            coordinator.updateActiveGeneration(SOURCE.generation());
             settlePresentation();
-            assertEquals(ScanState.PARTIAL, controller.view().scanState());
-            assertMask(RIGHT_AREA, controller.view().scanUncovered());
+            assertEquals(ScanState.FAILED, controller.view().scanState());
+            assertEquals(Failure.CHANGED_IMAGERY, controller.view().failure());
+            assertEquals(0, detections);
+        }
+    }
+
+    @Test void emptySnapshotRemainsValidWhenMissingTileArrivesBeforePublication() throws Exception {
+        var classifier = new TileDecoderClassifier();
+        var cache = new ManagedTileCache(directory.resolve("arrival-tiles"), classifier);
+        try (var coordinator = new TileFetchCoordinator((request, credentials) -> {
+            throw new AssertionError("Local scan must not use transport");
+        }, cache, classifier, TileReliabilityPolicy.defaults())) {
+            coordinator.updateActiveGeneration(SOURCE.generation());
+            open(ALLOWED, new ManagedReviewRasterReader(coordinator), true);
+            controller.requestScan();
+            workers.removeFirst().run();
+            cache.write(cacheRequest(LEFT, TileCachePolicy.USE_CACHE), png(9));
+            settlePresentation();
+            assertEquals(ScanState.NO_LOCAL_IMAGERY, controller.view().scanState());
+            assertEquals(0, detections);
         }
     }
 
@@ -554,7 +507,7 @@ class HighwayReviewControllerTest {
     @Test void staleDetachedRowsCannotPublishAfterTheStatusRevisionChanges() throws Exception {
         open(ALLOWED);
         store.mark(SOURCE.scope(), finding.footprint(), ReviewStatus.IGNORED).join();
-        controller.requestScan(ScanMode.FULL);
+        controller.requestScan();
         workers.removeFirst().run();
         pump();
         presentation.removeFirst().run();
@@ -608,7 +561,7 @@ class HighwayReviewControllerTest {
         assertFalse(controller.view().actions().canPrepare());
         assertFalse(controller.view().actions().canScan());
         controller.prepare(new ReviewTilePreparation.ViewportPriority(0, 0));
-        controller.requestScan(ScanMode.FULL);
+        controller.requestScan();
         assertEquals(0, preparation.starts);
         assertTrue(workers.isEmpty());
     }
@@ -616,9 +569,9 @@ class HighwayReviewControllerTest {
     @Test void identicalDetachedFindingsStillCompleteEachManualAttempt() throws Exception {
         open(ALLOWED);
         fixedResult = new ReviewScanResult(List.of(finding), Map.of(ReviewScanResult.Coverage.ASSESSED, DOWNLOAD));
-        controller.requestScan(ScanMode.FULL);
+        controller.requestScan();
         runWorker();
-        controller.requestScan(ScanMode.FULL);
+        controller.requestScan();
         runWorker();
         assertEquals(2, detections);
         assertEquals(ScanState.COMPLETE, controller.view().scanState());
@@ -642,7 +595,7 @@ class HighwayReviewControllerTest {
 
     @Test void closeUnsubscribesAndDiscardsQueuedCallbacks() throws Exception {
         open(ALLOWED);
-        controller.requestScan(ScanMode.FULL);
+        controller.requestScan();
         workers.removeFirst().run();
         int beforeClose = notifications;
         controller.close();

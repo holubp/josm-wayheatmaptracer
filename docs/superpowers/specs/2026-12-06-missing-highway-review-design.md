@@ -14,25 +14,23 @@ boundary. A known filtered or incomplete highway neighbourhood may still
 lack enough OSM geometry for an assessment. Explain when a layer has no
 known download footprint.
 
-**Prepare imagery** and **Scan for missing paths** are independent. Start
-analysis only in response to the mapper's scan request. The usual workflow
-prepares imagery before scanning. If the mapper requests a scan while
-required tiles are still being prepared, show **Waiting for imagery** and
-retain the last valid results. The pending request can start when its
-required tiles become readable. A later tile arrival cannot start a new
-scan by itself. Cancellation, a source or layer change, or a change to the
-downloaded footprint cancels the pending request.
+**Prepare imagery** is an optional acquisition action. **Scan for missing
+paths** starts a separate local-only attempt when clicked, whether or not
+preparation is running or permitted. It takes one inventory of currently
+readable, authorized originals inside the downloaded footprint and freezes
+that manifest for this attempt. It never starts acquisition, waits for
+preparation or starts again when more tiles arrive. To use newly available
+imagery, click Scan again.
 
-**Unassessed** is interim while imagery needed for a classification is on
-its way. If acquisition has stopped or required imagery is unavailable,
-show **Preparation incomplete** with the reason and uncovered area.
-Require an explicit action to resume a stopped preparation. A missing
-tile, placeholder, or storage refusal must never look like an examined
-blank. The mapper can explicitly scan the covered portion after
-preparation stops. Label that result **Partial** and preserve the
-uncovered remainder in the panel. Separately show areas that lack enough
-OSM context or lie too close to a coverage boundary. Imagery preparation
-cannot resolve those gaps.
+A scan with only part of the required imagery reports **Partial** and
+shows the uncovered area as **Unassessed**. If no required imagery is
+readable, show that explicitly. Treat missing tiles, placeholders and
+storage refusals as unavailable. Preparation may separately show its
+progress, incomplete coverage and reason for stopping. A change to source
+or layer, a change to the downloaded footprint, or cancelling the scan
+invalidates its result in progress. Cancelling preparation leaves a valid
+scan of already-read imagery running. Keep imagery gaps, insufficient OSM
+coverage and comparison boundary margins distinguishable.
 
 ### One managed tile source
 
@@ -199,7 +197,7 @@ trace.
 - Vary a known scene. One displaced line gives **Suspicious deviations**.
   Add a weaker but discernible on-road line and it gives **Missing way**.
   Map both lines and it gives no finding. Replace the on-road line with a
-  broad shoulder or remove its tile to exercise ambiguity and waiting.
+  broad shoulder or remove its tile to exercise ambiguity and unassessed coverage.
   End the weaker on-road line halfway along the scene and verify that
   each stretch uses its own evidence.
   Put both mapped legs in one switchback, reverse and split the OSM way,
@@ -216,7 +214,7 @@ trace.
 - Exercise the actual panel, status persistence and both resets. Check a
   group changing its traces inside the same marked area, meaningful new
   evidence just outside it, and a marked area straddling a download hole.
-  Check status changes or resets while an earlier scan is waiting. Reopen
+  Check status changes or resets while an earlier scan is in progress. Reopen
   an overlap between newer and older marks. After restart the overlap
   stays **To review** and adjacent marks remain.
 - Exercise background scheduling against a fake source. Check cache

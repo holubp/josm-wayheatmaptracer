@@ -1,7 +1,7 @@
 # G011 — Missing-highway review in JOSM
 
 - **Implementation status:** PARTIALLY IMPLEMENTED
-- **Execution state:** ACTIVE
+- **Execution state:** BLOCKED
 - **Created / updated:** 2026-12-06
 - **Selected for execution:** Yes
 - **Coordinator:** Sol 6.2 medium
@@ -27,10 +27,11 @@ reset. The workflow preserves normal tracing, OSM data and JOSM history.
 - RC23 `96497d2a` was the planning baseline. Confirm the current integration
   base before creating worktrees. The primary checkout has unrelated work.
   Tasks 1–6 are integrated, including the manual controller and native
-  panel. Candidate `352b94fb` passed 73 focused local tests and built a
-  JAR. Task 7 still needs the hosted public and native JOSM receipts,
-  closure of the inconclusive Legacy tracker timing check, and live
-  source, OSM coverage and mapper evidence. See the ledger for details.
+  panel. Candidate `7c877fd3` passed all 19 exact-JAR headed checks locally
+  and in GitHub CI. The full public qualification succeeded after the
+  unchanged Legacy tracker timing retry. Task 7 still needs live imagery
+  authority, verified OSM coverage and held-out mapper evidence. Work
+  resumes when the source authority and OSM download path are resolved.
 
 ## Completion criteria
 
@@ -39,7 +40,7 @@ reset. The workflow preserves normal tracing, OSM data and JOSM history.
 - [x] The detector implements both metre settings and both review labels.
   The manual scan, panel, navigation, persistence and both resets pass
   their focused and integrated checks.
-- [ ] The exact candidate JAR passes public validation and the headed
+- [x] The exact candidate JAR passes public validation and the headed
   JOSM 19555 workflow, with an independent final review on the same revision.
 - [ ] An authorized, usable imagery source and the held-out mapper review
   establish live readiness. Record unresolved evidence as open in the ledger.

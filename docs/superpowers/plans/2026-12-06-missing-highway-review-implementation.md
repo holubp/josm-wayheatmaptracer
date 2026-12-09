@@ -10,6 +10,11 @@
 
 **Spec:** [Approved missing-highway review design](../specs/2026-12-06-missing-highway-review-design.md) at `24e59a29`.
 
+The maintainer's 2026-12-09 approval separates optional preparation from
+a single immediate local scan. The [independent local scan plan](2026-12-09-g011-independent-local-scan.md)
+supersedes the pending-scan and covered-only action steps in Tasks 6 and
+7. Other verification and live qualification requirements remain in force.
+
 ## Global constraints
 
 - Use `96497d2a` (published RC23 source) as the verified planning baseline. At execution, confirm the maintainer's current integration base and start in an isolated worktree. Carry the two design commits and this plan across if absent. The primary checkout contains unrelated edits.

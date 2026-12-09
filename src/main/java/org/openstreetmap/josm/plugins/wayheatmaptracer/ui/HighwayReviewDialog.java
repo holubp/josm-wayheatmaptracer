@@ -25,7 +25,7 @@ public final class HighwayReviewDialog extends ToggleDialog {
     public interface Operations {
         default void prepare() { }
         default void cancelPreparation() { }
-        default void scan(ScanMode mode) { }
+        default void scan() { }
         default void cancelScan() { }
         default void options(ReviewScanOptions options) { }
         default void filter(Optional<ReviewStatus> status) { }
@@ -117,7 +117,6 @@ public final class HighwayReviewDialog extends ToggleDialog {
         private final JButton prepare = new JButton("Prepare imagery");
         private final JButton cancelPreparation = new JButton("Cancel preparation");
         private final JButton scan = new JButton("Scan for missing paths");
-        private final JButton covered = new JButton("Scan covered area only");
         private final JButton cancelScan = new JButton("Cancel scan");
         private final JButton ignored = new JButton("Ignore");
         private final JButton done = new JButton("Done");
@@ -143,7 +142,6 @@ public final class HighwayReviewDialog extends ToggleDialog {
             controls.add(line(new JLabel("Minimum outside length (m)"), minimum));
             controls.add(line(new JLabel("Highway tolerance (m)"), tolerance));
             controls.add(buttonRow(cancelPreparation, cancelScan));
-            controls.add(covered);
             JComboBox<String> filter = new JComboBox<>(new String[]{"To review", "All", "Ignored", "Done"});
             controls.add(line(new JLabel("Show"), filter));
             coverageMode.addItem("No coverage overlay");
@@ -177,7 +175,7 @@ public final class HighwayReviewDialog extends ToggleDialog {
             actions.add(buttonRow(ignored, done, reopen));
             add(actions, BorderLayout.SOUTH);
             prepare.addActionListener(e -> operations.prepare()); cancelPreparation.addActionListener(e -> operations.cancelPreparation());
-            scan.addActionListener(e -> operations.scan(ScanMode.FULL)); covered.addActionListener(e -> operations.scan(ScanMode.COVERED_ONLY));
+            scan.addActionListener(e -> operations.scan());
             cancelScan.addActionListener(e -> operations.cancelScan());
             minimum.addChangeListener(e -> updateOptions()); tolerance.addChangeListener(e -> updateOptions());
             filter.addActionListener(e -> operations.filter(switch (filter.getSelectedIndex()) {
@@ -250,6 +248,8 @@ public final class HighwayReviewDialog extends ToggleDialog {
         private static String coverageText(View view, String preparationCoverage) {
             StringBuilder text = new StringBuilder("<html>Uncovered imagery: ")
                     .append(preparationCoverage).append("<br>");
+            if (view.scanState() == ScanState.NO_LOCAL_IMAGERY)
+                return text.append("No local imagery — Unassessed</html>").toString();
             if (view.scanFootprint().area().isEmpty()) return text.append("Unassessed</html>").toString();
             Footprint assessed = view.coverage().get(Coverage.ASSESSED);
             text.append(assessed == null || assessed.area().isEmpty() ? "No area assessed" : coverageLabel(Coverage.ASSESSED));
@@ -299,7 +299,7 @@ public final class HighwayReviewDialog extends ToggleDialog {
                 highlighted = nextHighlight;
                 pendingFocus = false;
                 preparation.setText("Preparation: " + view.preparationState() + " (" + view.preparationReason() + ")");
-                scanState.setText("Scan: " + view.scanState() + " (" + view.failure() + ")" + (view.stale() ? " — results stale" : ""));
+                scanState.setText("Scan: " + (view.scanState() == ScanState.NO_LOCAL_IMAGERY ? "No local imagery — Unassessed" : view.scanState()) + " (" + view.failure() + ")" + (view.stale() ? " — results stale" : ""));
                 scope.setText(view.downloaded().area().isEmpty() ? "No known downloaded OSM area in the active layer" : "");
                 String prepCoverage = view.preparationState() == org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewTilePreparation.State.CHECKING_LOCAL
                         ? "checking" : (view.preparationUncovered().area().isEmpty() ? "none" : "present");
@@ -312,7 +312,7 @@ public final class HighwayReviewDialog extends ToggleDialog {
                     return text.append("</html>").toString();
                 }).orElse("Source unavailable"));
                 Actions a = view.actions(); prepare.setEnabled(a.canPrepare()); cancelPreparation.setEnabled(view.preparationState().active());
-                scan.setEnabled(a.canScan()); covered.setEnabled(a.canScanCoveredOnly()); cancelScan.setEnabled(a.canCancelScan());
+                scan.setEnabled(a.canScan()); cancelScan.setEnabled(a.canCancelScan());
                 ignored.setEnabled(a.canMarkSelected()); done.setEnabled(a.canMarkSelected()); reopen.setEnabled(a.canMarkSelected());
                 clearArea.setEnabled(a.canClearDownloaded()); clearAll.setEnabled(a.canClearAll());
             } finally { updating = false; }

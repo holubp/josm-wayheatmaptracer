@@ -312,8 +312,10 @@ The shortcut keys below are requested defaults. JOSM may reassign a conflict or 
 
 Open **More tools → Missing Highway Review** with an editable OSM layer.
 The panel uses the layer's recorded downloaded areas, including areas
-outside the viewport. With authorized imagery, choose **Prepare imagery**,
-then **Scan for missing paths**. A manual scan can wait for preparation.
+outside the viewport. **Prepare imagery** optionally acquires authorized tiles.
+**Scan for missing paths** immediately scans available local originals, even
+while preparation is running. Partial scans mark missing imagery as unassessed;
+an empty cache is reported explicitly. Click Scan again to use newly arrived tiles.
 Findings show possible **Missing way** and **Suspicious deviations**. Select
 a row to centre the map and see the evidence. Adjust **Minimum outside
 length (m)** and **Highway tolerance (m)** for the area you are reviewing.

@@ -67,7 +67,7 @@ class HighwayReviewDialogTest {
         var value = new View(Optional.empty(), ScanState.IDLE, Failure.NONE, ReviewTilePreparation.State.IDLE,
                 ReviewTilePreparation.Reason.NONE, empty, empty, prep, empty, scan,
                 Map.of(org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanResult.Coverage.UNKNOWN_OSM, reason),
-                false, List.of(), List.of(), Optional.empty(), new Actions(false, false, false, false, false, false, false));
+                false, List.of(), List.of(), Optional.empty(), new Actions(false, false, false, false, false, false));
         var operations = new Recording();
         var panel = new HighwayReviewDialog.Panel(operations, new org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanOptions(25, 10));
         panel.update(value);
@@ -136,7 +136,7 @@ class HighwayReviewDialogTest {
         var empty = new Footprint(new Area());
         var value = new View(Optional.empty(), ScanState.IDLE, Failure.NONE, ReviewTilePreparation.State.CHECKING_LOCAL,
             ReviewTilePreparation.Reason.NONE, empty, empty, empty, empty, empty, Map.of(), false,
-            List.of(), List.of(), Optional.empty(), new Actions(false, false, false, false, false, false, false));
+            List.of(), List.of(), Optional.empty(), new Actions(false, false, false, false, false, false));
         var panel = new HighwayReviewDialog.Panel(new Recording(), new org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanOptions(25, 10));
         panel.update(value);
         assertTrue(hasLabel(panel, "No known downloaded OSM area in the active layer"));
@@ -170,11 +170,24 @@ class HighwayReviewDialogTest {
         assertFalse(hasLabel(panel, "OSM coverage unknown"));
     }
 
+    @Test void noLocalImageryIsShownOnlyAfterAnEmptyScan() {
+        var panel = new HighwayReviewDialog.Panel(new Recording(), new org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanOptions(25, 10));
+        panel.update(view(List.of(), Optional.empty()));
+        assertFalse(hasLabel(panel, "No local imagery"));
+        var empty = new Footprint(new Area());
+        var area = new Footprint(new Area(new Rectangle2D.Double(14, 49, .01, .01)));
+        panel.update(new View(Optional.empty(), ScanState.NO_LOCAL_IMAGERY, Failure.NONE, ReviewTilePreparation.State.IDLE,
+                ReviewTilePreparation.Reason.NONE, area, empty, area, empty, area, Map.of(), false,
+                List.of(), List.of(), Optional.empty(), new Actions(false, true, false, false, false, false)));
+        assertTrue(hasLabel(panel, "Scan: No local imagery"));
+        assertTrue(hasLabel(panel, "Unassessed"));
+    }
+
     private static View scanCoverageView(Footprint area, Map<Coverage, Footprint> masks) {
         var empty = new Footprint(new Area());
         return new View(Optional.empty(), ScanState.COMPLETE, Failure.NONE, ReviewTilePreparation.State.READY,
                 ReviewTilePreparation.Reason.NONE, area, area, empty, area, empty, masks, false,
-                List.of(), List.of(), Optional.empty(), new Actions(false, false, false, false, false, false, false));
+                List.of(), List.of(), Optional.empty(), new Actions(false, false, false, false, false, false));
     }
 
     private static boolean hasLabel(java.awt.Container parent, String text) {
@@ -248,7 +261,7 @@ class HighwayReviewDialogTest {
                         footprint, footprint, empty, footprint, empty,
                         Map.of(Coverage.ASSESSED, footprint, Coverage.BOUNDARY_MARGIN, footprint), false,
                         List.of(missing, deviation), List.of(), Optional.of(deviation),
-                        new Actions(true, true, false, false, true, true, true)));
+                        new Actions(true, true, false, true, true, true)));
                 for (var size : List.of(new java.awt.Dimension(260, 320), new java.awt.Dimension(321, 229))) {
                     dialog.setSize(size);
                     layoutTree(dialog);
@@ -317,7 +330,7 @@ class HighwayReviewDialogTest {
         var empty = new Footprint(new Area());
         return new View(Optional.empty(), ScanState.IDLE, Failure.NONE, ReviewTilePreparation.State.IDLE,
                 ReviewTilePreparation.Reason.NONE, empty, empty, empty, empty, empty, Map.of(), false,
-                rows, List.of(), selected, new Actions(false, false, false, false, false, false, false));
+                rows, List.of(), selected, new Actions(false, false, false, false, false, false));
     }
 
     private static final class Recording implements HighwayReviewDialog.Operations {
