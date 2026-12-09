@@ -310,6 +310,12 @@ The shortcut keys below are requested defaults. JOSM may reassign a conflict or 
 
 ### Missing Highway Review
 
+To try the review workflow, start JOSM with no layers and choose
+**More tools → Open missing-highway sample**. Click **Scan for missing
+paths**. The generated example includes both finding types and runs the
+same scanner as the review panel. Try navigation and status changes, then
+close the generated layer to leave. Sample decisions last for that visit.
+
 Open **More tools → Missing Highway Review** with an editable OSM layer.
 The panel uses the layer's recorded downloaded areas, including areas
 outside the viewport. **Prepare imagery** optionally acquires authorized tiles.
