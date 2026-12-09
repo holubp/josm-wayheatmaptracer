@@ -33,6 +33,7 @@ import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
@@ -87,6 +88,7 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.model.ManagedHeatmapConfi
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.RecoverySettings;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.TrackerMode;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.TracingSettings;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.HighwayReviewController;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ManagedReviewRasterReader;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanOptions;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanSnapshot.OsmProvenance;
@@ -519,21 +521,42 @@ public final class MissingHighwayGuiSmokeMain {
     }
 
     private static void assertBareScanDoesNotRepaint(MapView map, HighwayReviewDialog panel) throws Exception {
-        var repaints = new AtomicInteger();
-        MapView.RepaintListener listener = (delay, x, y, width, height) -> repaints.incrementAndGet();
-        edt(() -> {
-            map.addRepaintListener(listener);
-            button(panel, "Scan this view").doClick(0);
-            return null;
-        });
+        var reviewRepaints = new AtomicInteger();
+        var otherEdtRepaints = new AtomicInteger();
+        var stack = StackWalker.getInstance(Set.of(StackWalker.Option.RETAIN_CLASS_REFERENCE,
+                StackWalker.Option.SHOW_HIDDEN_FRAMES));
+        MapView.RepaintListener listener = (delay, x, y, width, height) -> {
+            // JOSM notifies the listener synchronously on the repaint request's stack.
+            boolean fromReview = stack.walk(frames -> frames.anyMatch(frame -> {
+                Class<?> owner = frame.getDeclaringClass().getNestHost();
+                return owner == HighwayReviewHost.class || owner == HighwayReviewController.class
+                        || owner == HighwayReviewDialog.class;
+            }));
+            if (fromReview) {
+                reviewRepaints.incrementAndGet();
+            } else if (SwingUtilities.isEventDispatchThread()) {
+                otherEdtRepaints.incrementAndGet();
+            }
+        };
         try {
+            edt(() -> {
+                map.addRepaintListener(listener);
+                button(panel, "Scan this view").doClick(0);
+                require(button(panel, "Cancel scan").isEnabled(), "Bare Scan did not start");
+                // Exercise the non-review branch with a synchronous repaint during the scan.
+                int before = otherEdtRepaints.get();
+                map.repaint(0L, 0, 0, 1, 1);
+                require(otherEdtRepaints.get() > before, "Observer missed the unrelated MapView repaint");
+                return null;
+            });
             await("unknown OSM until explicitly verified", () -> hasLabel(panel, "OSM coverage unknown")
                     && hasLabel(panel, "No area assessed") && rowTexts(panel).isEmpty()
                     && !button(panel, "Cancel scan").isEnabled());
-            require(repaints.get() == 0, "Bare Scan requested " + repaints.get() + " MapView repaints");
         } finally {
             edt(() -> { map.removeRepaintListener(listener); return null; });
         }
+        require(reviewRepaints.get() == 0,
+                "Bare Scan requested " + reviewRepaints.get() + " review-originated MapView repaints");
     }
 
     private static void assertNarrowLiveCoverage(ManagedHeatmapLayer imagery, MapView map,
