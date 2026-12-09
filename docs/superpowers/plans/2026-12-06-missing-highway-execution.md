@@ -1,5 +1,11 @@
 # G011 execution checkpoint
 
+**2026-12-09 resumption:** The goal was reactivated. [RC1 tag validation](https://github.com/holubp/josm-wayheatmaptracer/actions/runs/47758597431) also passed on `ce86aa03`. The exact release remains available. No new imagery authorization, OSM coverage design decision or mapper evidence was supplied with reactivation. The live release gates below still apply. Final 0.22.0 and 0.23.0-rc.1 are both published.
+
+**RC1 field observation:** The maintainer opened Missing Highway Review in JOSM and saw the permission refusal for preparation, local analysis, retention and acquisition. The published resolver denies every live source capability, and the host independently supplies unknown OSM coverage. This confirms the unavailable production path. It provides no field evidence for either finding category. An authorized local raster could support a manual scan trial without background acquisition if the maintainer approves that additional source and verifies its coverage, but it would not qualify the live Strava preparation path.
+
+**2026-12-09 blocked again:** Three turns after reactivation, the exact release tag still resolves to `ce86aa03` and no new source authorization or OSM download decision has arrived. The user's RC1 observation confirmed the refusal. Resume with documented authority for Strava area review or approval and an authorized local raster for a detector trial. Confirm how to verify complete OSM coverage before testing findings. Preserve the existing qualification and keep the full Strava workflow open until verified.
+
 - **Checkpoint:** 2026-12-06, connection handoff, goal active
 - **Goal:** [G011 missing-highway review](../../../superpowers/docs/goals/2026-12-06-g011-missing-highway-review.md)
 - **Design:** [approved design](../specs/2026-12-06-missing-highway-review-design.md)
