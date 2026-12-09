@@ -18,6 +18,38 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewStat
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewTilePreparation;
 
 class HighwayReviewDialogTest {
+    @Test void livePanelOffersExplicitVerificationAndSessionOnlyStatusActions() {
+        var calls = new java.util.ArrayList<String>();
+        var operations = new HighwayReviewDialog.Operations() {
+            @Override public void scan() { calls.add("scan"); }
+            @Override public void verifyOsmCoverage() { calls.add("verify"); }
+            @Override public void cancelScan() { calls.add("cancel"); }
+        };
+        var panel = new HighwayReviewDialog.Panel(operations,
+                new org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanOptions(25, 7));
+        panel.update(view(List.of(), Optional.empty()));
+        panel.liveControls(true, true, false, "");
+        assertFalse(findButton(panel, "Prepare imagery").isVisible());
+        assertTrue(hasLabel(panel, "Session-only marks"));
+        findButton(panel, "Verify OSM coverage for this view").doClick(0);
+        findButton(panel, "Scan this view").doClick(0);
+        panel.liveControls(true, true, true, "Verifying OSM coverage…");
+        assertFalse(findButton(panel, "Verify OSM coverage for this view").isEnabled());
+        findButton(panel, "Cancel verification").doClick(0);
+        assertEquals(List.of("verify", "scan", "cancel"), calls);
+    }
+
+    private static javax.swing.JButton findButton(java.awt.Container parent, String text) {
+        for (var component : parent.getComponents()) {
+            if (component instanceof javax.swing.JButton button && button.getText().equals(text)) return button;
+            if (component instanceof java.awt.Container nested) {
+                var found = findButton(nested, text);
+                if (found != null) return found;
+            }
+        }
+        return null;
+    }
+
     @Test void selectionCentersAndHighlightsExactAreaWithBothReasons() {
         var footprint = new Footprint(new Area(new Rectangle2D.Double(14, 49, .01, .01)));
         var row = new Row(new AreaKey("one"), new FeatureScope("test", "test", "ride"), ReviewStatus.TO_REVIEW,

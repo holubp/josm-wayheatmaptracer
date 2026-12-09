@@ -26,7 +26,9 @@ public final class HighwayReviewDialog extends ToggleDialog {
         default void prepare() { }
         default void cancelPreparation() { }
         default void scan() { }
+        default void verifyOsmCoverage() { }
         default void cancelScan() { }
+        default void hidden() { }
         default void options(ReviewScanOptions options) { }
         default void filter(Optional<ReviewStatus> status) { }
         default void select(AreaKey key) { }
@@ -61,6 +63,10 @@ public final class HighwayReviewDialog extends ToggleDialog {
     /** Publish the latest immutable owner view on the EDT. */
     public void update(View view) { panel.update(view); }
 
+    public void liveControls(boolean live, boolean hasLayer, boolean verifying, String notice) {
+        panel.liveControls(live, hasLayer, verifying, notice);
+    }
+
     /** Host registers these through JOSM's normal conflict-aware shortcut mechanism. */
     public enum ReviewShortcut { NEXT, PREVIOUS, IGNORE, DONE }
 
@@ -80,9 +86,15 @@ public final class HighwayReviewDialog extends ToggleDialog {
         return true;
     }
 
+    @Override public void hideDialog() {
+        super.hideDialog();
+        if (operations != null) operations.hidden();
+    }
+
     @Override public void destroy() {
         if (!disposed) {
             disposed = true;
+            operations.hidden();
             operations.clearHighlight();
             operations.coverage(null);
             super.destroy();
@@ -119,6 +131,8 @@ public final class HighwayReviewDialog extends ToggleDialog {
         private final JLabel coverage = new JLabel();
         private final JLabel scope = new JLabel();
         private final JLabel permission = new JLabel();
+        private final JLabel liveNotice = new JLabel();
+        private final JButton verify = new JButton("Verify OSM coverage for this view");
         private final JButton prepare = new JButton("Prepare imagery");
         private final JButton cancelPreparation = new JButton("Cancel preparation");
         private final JButton scan = new JButton("Scan for missing paths");
@@ -135,6 +149,9 @@ public final class HighwayReviewDialog extends ToggleDialog {
         private AreaKey highlighted;
         private boolean pendingFocus;
         private View currentView;
+        private boolean live;
+        private boolean hasLayer;
+        private boolean verifying;
         final JComboBox<String> coverageMode = new JComboBox<>();
 
         Panel(Operations operations, ReviewScanOptions options) {
@@ -166,6 +183,11 @@ public final class HighwayReviewDialog extends ToggleDialog {
             JPanel header = new JPanel();
             header.setLayout(new BoxLayout(header, BoxLayout.Y_AXIS));
             header.add(buttonRow(prepare, scan));
+            header.add(buttonRow(verify));
+            verify.setVisible(false);
+            verify.getParent().setVisible(false);
+            header.add(liveNotice);
+            liveNotice.setVisible(false);
             header.add(preparation);
             header.add(scanState);
             header.add(scope);
@@ -181,6 +203,7 @@ public final class HighwayReviewDialog extends ToggleDialog {
             add(actions, BorderLayout.SOUTH);
             prepare.addActionListener(e -> operations.prepare()); cancelPreparation.addActionListener(e -> operations.cancelPreparation());
             scan.addActionListener(e -> operations.scan());
+            verify.addActionListener(e -> operations.verifyOsmCoverage());
             cancelScan.addActionListener(e -> operations.cancelScan());
             minimum.addChangeListener(e -> updateOptions()); tolerance.addChangeListener(e -> updateOptions());
             filter.addActionListener(e -> operations.filter(switch (filter.getSelectedIndex()) {
@@ -241,8 +264,9 @@ public final class HighwayReviewDialog extends ToggleDialog {
         }
         private void reset(ResetScope scope) {
             operations.previewReset(scope).ifPresent(value -> {
-                String area = scope == ResetScope.ALL ? "all saved areas, sources and activities" : "the active downloaded area, across all sources and activities";
-                if (JOptionPane.showConfirmDialog(this, "Clear statuses in " + area + "?\nAffected saved areas: " + value.affectedCount(),
+                String area = live ? (scope == ResetScope.ALL ? "all areas marked this session" : "the last clicked scan view")
+                        : (scope == ResetScope.ALL ? "all saved areas, sources and activities" : "the active downloaded area, across all sources and activities");
+                if (JOptionPane.showConfirmDialog(this, "Clear statuses in " + area + "?\nAffected areas: " + value.affectedCount(),
                         "Confirm status reset", JOptionPane.OK_CANCEL_OPTION) == JOptionPane.OK_OPTION) operations.confirmReset(value);
             });
         }
@@ -250,9 +274,9 @@ public final class HighwayReviewDialog extends ToggleDialog {
             return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
         }
 
-        private static String coverageText(View view, String preparationCoverage) {
-            StringBuilder text = new StringBuilder("<html>Uncovered imagery: ")
-                    .append(preparationCoverage).append("<br>");
+        private static String coverageText(View view, String preparationCoverage, boolean live) {
+            StringBuilder text = new StringBuilder("<html>");
+            if (!live) text.append("Uncovered imagery: ").append(preparationCoverage).append("<br>");
             if (view.scanState() == ScanState.NO_LOCAL_IMAGERY)
                 return text.append("No local imagery — Unassessed</html>").toString();
             if (view.scanFootprint().area().isEmpty()) return text.append("Unassessed</html>").toString();
@@ -263,6 +287,8 @@ public final class HighwayReviewDialog extends ToggleDialog {
                 Footprint footprint = view.coverage().get(reason);
                 if (footprint == null || footprint.area().isEmpty()) continue;
                 text.append("<br>").append(coverageLabel(reason));
+                if (live && reason == Coverage.UNKNOWN_OSM) text.append(" — Verify OSM coverage for this view.");
+                if (live && reason == Coverage.UNKNOWN_IMAGERY) text.append(" — Let JOSM load the heatmap, then scan again.");
             }
             return text.append("</html>").toString();
         }
@@ -279,6 +305,80 @@ public final class HighwayReviewDialog extends ToggleDialog {
             };
         }
 
+        void liveControls(boolean mode, boolean layer, boolean verifyingCoverage, String notice) {
+            live = mode;
+            hasLayer = layer;
+            verifying = verifyingCoverage;
+            prepare.setVisible(!live);
+            preparation.setVisible(!live);
+            cancelPreparation.setVisible(!live);
+            verify.getParent().setVisible(live);
+            verify.setVisible(live);
+            verify.setEnabled(live && hasLayer && !verifying);
+            scan.setText(live ? "Scan this view" : "Scan for missing paths");
+            cancelScan.setText(live && verifying ? "Cancel verification" : "Cancel scan");
+            clearArea.setText(live ? "Clear session marks in last scan view" : "Clear statuses in downloaded area");
+            clearAll.setText(live ? "Clear all session marks" : "Clear all statuses");
+            liveNotice.setText(notice.isEmpty() ? "" : "<html>" + escape(notice) + "</html>");
+            liveNotice.setVisible(live && !notice.isEmpty());
+            if (currentView != null) updateStatus(currentView);
+        }
+
+        private void updateStatus(View view) {
+            preparation.setText("Preparation: " + view.preparationState() + " (" + view.preparationReason() + ")");
+            if (live) {
+                scanState.setText(liveScanText(view));
+                scope.setText(!hasLayer ? "Open or select an editable OSM data layer." : "");
+                permission.setText("Session-only marks");
+            } else {
+                scanState.setText("Scan: " + (view.scanState() == ScanState.NO_LOCAL_IMAGERY ? "No local imagery — Unassessed" : view.scanState()) + " (" + view.failure() + ")" + (view.stale() ? " — results stale" : ""));
+                scope.setText(view.downloaded().area().isEmpty() ? "No known downloaded OSM area in the active layer" : "");
+                permission.setText(view.capabilities().map(c -> {
+                    StringBuilder text = new StringBuilder("<html>");
+                    if (!c.localAnalysis().allowed()) text.append("Analysis: ").append(escape(c.localAnalysis().reason())).append("<br>");
+                    if (!c.retention().allowed()) text.append("Retention: ").append(escape(c.retention().reason())).append("<br>");
+                    if (!c.backgroundAcquisition().allowed()) text.append("Acquisition: ").append(escape(c.backgroundAcquisition().reason())).append("<br>");
+                    return text.append("</html>").toString();
+                }).orElse("Source unavailable"));
+            }
+            String prepCoverage = view.preparationState() == org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewTilePreparation.State.CHECKING_LOCAL
+                    ? "checking" : (view.preparationUncovered().area().isEmpty() ? "none" : "present");
+            coverage.setText(coverageText(view, prepCoverage, live));
+            Actions actions = view.actions();
+            prepare.setEnabled(actions.canPrepare());
+            cancelPreparation.setEnabled(view.preparationState().active());
+            scan.setEnabled(live ? hasLayer : actions.canScan());
+            cancelScan.setEnabled(actions.canCancelScan() || live && verifying);
+            ignored.setEnabled(actions.canMarkSelected());
+            done.setEnabled(actions.canMarkSelected());
+            reopen.setEnabled(actions.canMarkSelected());
+            clearArea.setEnabled(actions.canClearDownloaded());
+            clearAll.setEnabled(actions.canClearAll());
+        }
+
+        private static String liveScanText(View view) {
+            if (view.stale()) return "Results stale. Click Scan this view again.";
+            if (view.failure() != Failure.NONE) return switch (view.failure()) {
+                case CONTEXT_CHANGED -> "Review context changed. Click Scan this view again.";
+                case CHANGED_IMAGERY -> "Imagery changed. Let JOSM finish loading, then scan again.";
+                case UNSUPPORTED_COORDINATES -> "Switch to Web Mercator and scan again.";
+                case CAPACITY -> "This view exceeds scan capacity. Zoom in and scan again.";
+                case STALE_RESET -> "Session marks changed. Open the reset confirmation again.";
+                default -> "Scan failed. Click Scan this view to retry.";
+            };
+            return switch (view.scanState()) {
+                case IDLE -> "";
+                case SCANNING -> "Scanning the clicked view…";
+                case COMPLETE -> "Scan complete";
+                case PARTIAL -> view.scanFootprint().area().isEmpty()
+                        ? "No recorded OSM coverage here. Download OSM data for this view."
+                        : "Scan complete with partial coverage";
+                case NO_LOCAL_IMAGERY -> "No displayed originals available. Let JOSM load the heatmap, then scan again.";
+                case CANCELLED -> "Scan cancelled. Click Scan this view to retry.";
+                case FAILED -> "Scan failed. Click Scan this view to retry.";
+            };
+        }
+
         void update(View view) {
             updating = true;
             try {
@@ -289,7 +389,7 @@ public final class HighwayReviewDialog extends ToggleDialog {
                 int selected = -1;
                 for (int i = 0; i < displayed.size(); i++) {
                     Row row = displayed.get(i);
-                    String reasons = row.reasons().isEmpty() ? "Saved footprint" :
+                    String reasons = row.reasons().isEmpty() ? (live ? "Marked area" : "Saved footprint") :
                         (row.reasons().contains(Reason.MISSING_WAY) ? "Missing way" : "") +
                         (row.reasons().contains(Reason.SUSPICIOUS_DEVIATION) ? " Suspicious deviations" : "");
                     model.addElement(row.status() + ": " + reasons);
@@ -303,23 +403,7 @@ public final class HighwayReviewDialog extends ToggleDialog {
                 } else if (highlighted != null) operations.clearHighlight();
                 highlighted = nextHighlight;
                 pendingFocus = false;
-                preparation.setText("Preparation: " + view.preparationState() + " (" + view.preparationReason() + ")");
-                scanState.setText("Scan: " + (view.scanState() == ScanState.NO_LOCAL_IMAGERY ? "No local imagery — Unassessed" : view.scanState()) + " (" + view.failure() + ")" + (view.stale() ? " — results stale" : ""));
-                scope.setText(view.downloaded().area().isEmpty() ? "No known downloaded OSM area in the active layer" : "");
-                String prepCoverage = view.preparationState() == org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewTilePreparation.State.CHECKING_LOCAL
-                        ? "checking" : (view.preparationUncovered().area().isEmpty() ? "none" : "present");
-                coverage.setText(coverageText(view, prepCoverage));
-                permission.setText(view.capabilities().map(c -> {
-                    StringBuilder text = new StringBuilder("<html>");
-                    if (!c.localAnalysis().allowed()) text.append("Analysis: ").append(escape(c.localAnalysis().reason())).append("<br>");
-                    if (!c.retention().allowed()) text.append("Retention: ").append(escape(c.retention().reason())).append("<br>");
-                    if (!c.backgroundAcquisition().allowed()) text.append("Acquisition: ").append(escape(c.backgroundAcquisition().reason())).append("<br>");
-                    return text.append("</html>").toString();
-                }).orElse("Source unavailable"));
-                Actions a = view.actions(); prepare.setEnabled(a.canPrepare()); cancelPreparation.setEnabled(view.preparationState().active());
-                scan.setEnabled(a.canScan()); cancelScan.setEnabled(a.canCancelScan());
-                ignored.setEnabled(a.canMarkSelected()); done.setEnabled(a.canMarkSelected()); reopen.setEnabled(a.canMarkSelected());
-                clearArea.setEnabled(a.canClearDownloaded()); clearAll.setEnabled(a.canClearAll());
+                updateStatus(view);
             } finally { updating = false; }
         }
     }

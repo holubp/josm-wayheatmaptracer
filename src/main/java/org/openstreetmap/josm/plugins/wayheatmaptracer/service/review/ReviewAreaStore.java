@@ -76,43 +76,74 @@ public final class ReviewAreaStore implements AutoCloseable {
     }
     public View view() { return current; }
     public ResetPreview previewClear(Optional<Footprint> footprint) {
-        Objects.requireNonNull(footprint); View v = current; int count = 0;
-        for (Mark mark : v.marks) {
-            if (footprint.isEmpty()) count++;
-            else { Area a = mark.footprint().area(); a.intersect(footprint.get().area()); if (!a.isEmpty()) count++; }
-        }
-        return new ResetPreview(this, footprint, count, v.revision);
+        return previewClear(this, current, footprint);
     }
-    public CompletableFuture<View> mark(FeatureScope scope, Footprint footprint, ReviewStatus status) {
+
+    static View emptyDecisions() { return new View(0, List.of()); }
+
+    static ResetPreview previewClear(ReviewAreaStore owner, View view, Optional<Footprint> footprint) {
+        Objects.requireNonNull(footprint);
+        int count = 0;
+        for (Mark mark : view.marks) {
+            if (footprint.isEmpty()) count++;
+            else {
+                Area intersection = mark.footprint().area();
+                intersection.intersect(footprint.get().area());
+                if (!intersection.isEmpty()) count++;
+            }
+        }
+        return new ResetPreview(owner, footprint, count, view.revision);
+    }
+
+    static View replaceDecision(View view, FeatureScope scope, Footprint footprint, ReviewStatus status) {
         Mark mark = new Mark(scope, footprint, status);
         if (footprint.area().isEmpty()) throw new IllegalArgumentException("Empty footprint");
-        return submit(() -> {
-            List<Mark> next = new ArrayList<>();
-            for (Mark prior : current.marks) {
-                if (!prior.scope().equals(scope)) { next.add(prior); continue; }
-                Area remainder = prior.footprint().area(); remainder.subtract(footprint.area());
-                if (!remainder.isEmpty()) next.add(new Mark(scope, new Footprint(remainder), prior.status()));
+        List<Mark> next = new ArrayList<>();
+        for (Mark prior : view.marks) {
+            if (!prior.scope().equals(scope)) {
+                next.add(prior);
+                continue;
             }
-            if (status != ReviewStatus.TO_REVIEW) next.add(mark);
-            return publish(next);
-        });
+            Area remainder = prior.footprint().area();
+            remainder.subtract(footprint.area());
+            if (!remainder.isEmpty()) next.add(new Mark(scope, new Footprint(remainder), prior.status()));
+        }
+        if (status != ReviewStatus.TO_REVIEW) next.add(mark);
+        return new View(Math.addExact(view.revision, 1), next);
     }
+
+    static View clearDecisions(View view, Optional<Footprint> footprint) {
+        List<Mark> next = new ArrayList<>();
+        if (footprint.isPresent()) for (Mark mark : view.marks) {
+            Area remainder = mark.footprint().area();
+            remainder.subtract(footprint.get().area());
+            if (!remainder.isEmpty()) next.add(new Mark(mark.scope(), new Footprint(remainder), mark.status()));
+        }
+        return new View(Math.addExact(view.revision, 1), next);
+    }
+
+    public CompletableFuture<View> mark(FeatureScope scope, Footprint footprint, ReviewStatus status) {
+        Objects.requireNonNull(scope);
+        Objects.requireNonNull(status);
+        if (footprint.area().isEmpty()) throw new IllegalArgumentException("Empty footprint");
+        return submit(() -> publish(replaceDecision(current, scope, footprint, status)));
+    }
+
     public CompletableFuture<ClearResult> confirmClear(ResetPreview preview) {
         Objects.requireNonNull(preview);
         return submit(() -> {
-            View v = current;
-            if (preview.owner != this || preview.revision() != v.revision) return new ClearResult(ClearDisposition.STALE, v);
-            List<Mark> next = new ArrayList<>();
-            if (preview.footprint().isPresent()) for (Mark mark : v.marks) {
-                Area remainder = mark.footprint().area(); remainder.subtract(preview.footprint().get().area());
-                if (!remainder.isEmpty()) next.add(new Mark(mark.scope(), new Footprint(remainder), mark.status()));
-            }
-            return new ClearResult(ClearDisposition.APPLIED, publish(next));
+            View view = current;
+            if (preview.owner != this || preview.revision() != view.revision) return new ClearResult(ClearDisposition.STALE, view);
+            return new ClearResult(ClearDisposition.APPLIED, publish(clearDecisions(view, preview.footprint())));
         });
     }
-    private View publish(List<Mark> marks) throws IOException {
-        View next = new View(Math.addExact(current.revision, 1), marks); write(next); current = next; return next;
+
+    private View publish(View next) throws IOException {
+        write(next);
+        current = next;
+        return next;
     }
+
     private synchronized <T> CompletableFuture<T> submit(Callable<T> task) {
         if (closed) throw new IllegalStateException("Store is closed");
         CompletableFuture<T> result = new CompletableFuture<>();

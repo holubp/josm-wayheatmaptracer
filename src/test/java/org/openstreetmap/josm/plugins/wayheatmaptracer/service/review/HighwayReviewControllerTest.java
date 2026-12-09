@@ -491,6 +491,207 @@ class HighwayReviewControllerTest {
         }
     }
 
+    @Test void displayedOriginalsRunTheDetectorAndRescanWithSessionMarksOnly() throws Exception {
+        var classifier = new TileDecoderClassifier();
+        var cache = new ManagedTileCache(directory.resolve("live-tiles"), classifier);
+        var transports = new AtomicInteger();
+        try (var coordinator = new TileFetchCoordinator((request, credentials) -> {
+            transports.incrementAndGet();
+            throw new AssertionError("Review scan must not use transport");
+        }, cache, classifier, TileReliabilityPolicy.defaults())) {
+            coordinator.updateActiveGeneration(SOURCE.generation());
+            cache.write(cacheRequest(LEFT, TileCachePolicy.USE_CACHE), png(256));
+            var reader = new ManagedReviewRasterReader(coordinator);
+            startLiveController(reader);
+            var registration = new ReviewRasterRegistration("EPSG:3857", 250, -90);
+            var clicked = new Footprint(registration.toMap(DOWNLOAD.area()));
+            var context = context(layer, SOURCE, clicked, 1);
+            requestLive(context, registration, DOWNLOAD, Set.of(LEFT, RIGHT), Set.of(LEFT), () -> true);
+            runWorker();
+            assertEquals(ScanState.PARTIAL, controller.view().scanState());
+            assertEquals(1, detections);
+            var missing = controller.view().coverage().get(ReviewScanResult.Coverage.UNKNOWN_IMAGERY).area();
+            var right = registration.toMap(RIGHT_AREA.area()).getBounds2D();
+            var left = registration.toMap(LEFT_AREA.area()).getBounds2D();
+            assertTrue(missing.contains(right.getCenterX(), right.getCenterY()));
+            assertFalse(missing.contains(left.getCenterX(), left.getCenterY()));
+            assertFalse(controller.view().rows().isEmpty());
+            var nativeLongitude = ReviewScanSnapshot.tileBounds(LEFT).getCenterX();
+            var expected = registration.toMap(new org.openstreetmap.josm.data.coor.LatLon(0, nativeLongitude));
+            var row = controller.view().rows().get(0);
+            assertEquals(expected.lon(), row.portions().get(0).points().get(0).lon(), 0.00002);
+            controller.navigate(1);
+            assertTrue(controller.view().selectedArea().isPresent());
+            assertMask(clicked, controller.view().scanFootprint());
+            controller.markSelected(ReviewStatus.DONE);
+            settlePresentation();
+            assertTrue(controller.view().rows().isEmpty());
+
+            requestLive(context, registration, DOWNLOAD, Set.of(LEFT, RIGHT), Set.of(LEFT), () -> true);
+            runWorker();
+            assertEquals(2, detections);
+            assertTrue(controller.view().rows().isEmpty());
+            assertEquals(ReviewStatus.DONE, controller.view().savedAreas().get(0).status());
+            controller.confirmReset(controller.previewReset(ResetScope.DOWNLOADED_AREA).orElseThrow());
+            settlePresentation();
+            assertFalse(controller.view().rows().isEmpty());
+
+            cache.write(cacheRequest(RIGHT, TileCachePolicy.USE_CACHE), blankPng());
+            requestLive(context, registration, DOWNLOAD, Set.of(LEFT, RIGHT), Set.of(LEFT, RIGHT), () -> true);
+            runWorker();
+            assertEquals(ScanState.COMPLETE, controller.view().scanState());
+            assertFalse(controller.view().rows().isEmpty());
+
+            requestLive(context(layer, SOURCE, new Footprint(registration.toMap(RIGHT_AREA.area())), 1),
+                    registration, RIGHT_AREA, Set.of(RIGHT), Set.of(RIGHT), () -> true);
+            runWorker();
+            assertEquals(ScanState.COMPLETE, controller.view().scanState());
+            assertEquals(4, detections);
+            assertTrue(controller.view().rows().isEmpty());
+            assertEquals(0, transports.get());
+            assertEquals(0, storeOpens);
+            assertEquals(0, preparation.starts);
+            assertFalse(Files.exists(directory.resolve("review")));
+        }
+    }
+
+    @Test void outOfOrderLiveAttemptsAndCloseNeverPublishTheOldRows() throws Exception {
+        var classifier = new TileDecoderClassifier();
+        var cache = new ManagedTileCache(directory.resolve("live-tiles"), classifier);
+        try (var coordinator = new TileFetchCoordinator((request, credentials) -> {
+            throw new AssertionError("Unexpected transport");
+        }, cache, classifier, TileReliabilityPolicy.defaults())) {
+            coordinator.updateActiveGeneration(SOURCE.generation());
+            cache.write(cacheRequest(LEFT, TileCachePolicy.USE_CACHE), png(256));
+            cache.write(cacheRequest(RIGHT, TileCachePolicy.USE_CACHE), blankPng());
+            startLiveController(new ManagedReviewRasterReader(coordinator));
+            var registration = new ReviewRasterRegistration("EPSG:3857", 0, 0);
+            var first = context(layer, SOURCE, LEFT_AREA, 1);
+            var second = context(layer, SOURCE, RIGHT_AREA, 1);
+            requestLive(first, registration, LEFT_AREA, Set.of(LEFT), Set.of(LEFT), () -> true);
+            workers.removeFirst().run(); // Hold the first completion until the second attempt takes ownership.
+            var late = ownerEvents.remove();
+            requestLive(second, registration, RIGHT_AREA, Set.of(RIGHT), Set.of(RIGHT), () -> true);
+            runWorker();
+            late.run();
+            assertMask(RIGHT_AREA, controller.view().scanFootprint());
+            assertTrue(controller.view().rows().isEmpty());
+
+            var current = new java.util.concurrent.atomic.AtomicBoolean(true);
+            requestLive(first, registration, LEFT_AREA, Set.of(LEFT), Set.of(LEFT), current::get);
+            workers.removeFirst().run();
+            pump();
+            current.set(false); // The active layer was swapped before rows could publish.
+            settlePresentation();
+            assertEquals(ScanState.CANCELLED, controller.view().scanState());
+            assertMask(RIGHT_AREA, controller.view().scanFootprint());
+
+            requestLive(first, registration, LEFT_AREA, Set.of(LEFT), Set.of(LEFT), () -> true);
+            workers.removeFirst().run();
+            int beforeClose = notifications;
+            controller.close();
+            settlePresentation();
+            assertEquals(beforeClose, notifications);
+        }
+    }
+
+    @Test void closingLivePanelDuringAnOriginalReadReleasesTheLeaseAndDiscardsCompletion() throws Exception {
+        var enteredRead = new java.util.concurrent.CountDownLatch(1);
+        var continueRead = new java.util.concurrent.CountDownLatch(1);
+        var leaseClosed = new java.util.concurrent.atomic.AtomicBoolean();
+        PreparedRasterReader reader = new PreparedRasterReader() {
+            @Override public Optional<TileIdentity> identify(ScanSource source, ManagedTileAddress address,
+                    CancellationToken token) {
+                return Optional.of(LEFT_ID);
+            }
+
+            @Override public Optional<BufferedImage> read(TileIdentity identity, CancellationToken token) {
+                throw new AssertionError("The live attempt must read through its lease");
+            }
+
+            @Override public ScanLease openScan(ScanSource source) {
+                return new ScanLease() {
+                    @Override public Optional<TileIdentity> identify(ScanSource scanSource, ManagedTileAddress address,
+                            CancellationToken token) {
+                        return Optional.of(LEFT_ID);
+                    }
+
+                    @Override public Optional<BufferedImage> read(TileIdentity identity, CancellationToken token) {
+                        enteredRead.countDown();
+                        try {
+                            if (!continueRead.await(5, TimeUnit.SECONDS)) throw new AssertionError("Read was not released");
+                        } catch (InterruptedException interrupted) {
+                            Thread.currentThread().interrupt();
+                            throw new AssertionError(interrupted);
+                        }
+                        return Optional.empty();
+                    }
+
+                    @Override public boolean publishIfCurrent(Runnable commit) {
+                        throw new AssertionError("The closed session must not publish");
+                    }
+
+                    @Override public void close() { leaseClosed.set(true); }
+                };
+            }
+        };
+        startLiveController(reader);
+        var registration = new ReviewRasterRegistration("EPSG:3857", 0, 0);
+        requestLive(context(layer, SOURCE, LEFT_AREA, 1), registration, LEFT_AREA, Set.of(LEFT), Set.of(LEFT), () -> true);
+        var background = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try {
+            var pending = background.submit(workers.removeFirst());
+            assertTrue(enteredRead.await(5, TimeUnit.SECONDS));
+            int beforeClose = notifications;
+            controller.close();
+            assertTrue(leaseClosed.get());
+            continueRead.countDown();
+            pending.get(5, TimeUnit.SECONDS);
+            settlePresentation();
+            assertEquals(beforeClose, notifications);
+        } finally {
+            continueRead.countDown();
+            background.shutdownNow();
+        }
+    }
+
+    private void startLiveController(PreparedRasterReader reader) {
+        controller = new HighwayReviewController(preparation, ReviewSourceCapabilities::resolve, reader,
+                (context, lease, token) -> { throw new AssertionError("Prepared capture is unrelated"); },
+                (input, lease, token) -> {
+                    detections++;
+                    return new HighwayGapDetector().detect(input, lease, token);
+                }, allowCreation -> {
+                    storeOpens++;
+                    throw new AssertionError("A session scan must never open the persistent store");
+                }, workers::add, presentation::add, ownerEvents::add, view -> notifications++);
+    }
+
+    private void requestLive(Context clicked, ReviewRasterRegistration registration, Footprint nativeBounds,
+            Set<ManagedTileAddress> eligible, Set<ManagedTileAddress> displayed, java.util.function.BooleanSupplier current) {
+        controller.requestLiveScan(clicked, registration, (context, lease, token) -> {
+            var manifest = new java.util.HashMap<ManagedTileAddress, TileIdentity>();
+            Area missing = nativeBounds.area();
+            for (var address : displayed) {
+                manifest.put(address, lease.identify(SOURCE, address, token).orElseThrow());
+                missing.subtract(new Area(ReviewScanSnapshot.tileBounds(address)));
+            }
+            var assessed = nativeBounds.area();
+            assessed.subtract(missing);
+            return new ReviewScanInput(SOURCE, options(), nativeBounds, new Footprint(assessed),
+                    new Footprint(missing), empty(), empty(), empty(),
+                    Optional.of(HighwayGapDetector.comparisonSupport(options())), List.of(),
+                    eligible, manifest, "detached-live-revision");
+        }, current);
+    }
+
+    private static byte[] blankPng() throws Exception {
+        var image = new BufferedImage(512, 512, BufferedImage.TYPE_INT_ARGB);
+        var out = new ByteArrayOutputStream();
+        assertTrue(ImageIO.write(image, "png", out));
+        return out.toByteArray();
+    }
+
     private static TileRequest cacheRequest(ManagedTileAddress address, TileCachePolicy policy) {
         return new TileRequest(address, SOURCE.generation(), TilePurpose.MANAGED_DISPLAY,
                 policy, Instant.now().plusSeconds(20), new CancellationToken());

@@ -19,6 +19,7 @@ import java.util.TreeSet;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import org.openstreetmap.josm.gui.layer.OsmDataLayer;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewArea.GeographicPoint;
@@ -159,6 +160,8 @@ public final class HighwayReviewController implements AutoCloseable {
     private final AutoCloseable preparationSubscription;
 
     private Context context;
+    private boolean live;
+    private ReviewAreaStore.View sessionDecisions = ReviewAreaStore.emptyDecisions();
     private ReviewSourceCapabilities capabilities;
     private ReviewAreaStore store;
     private CancellationToken storeOpening;
@@ -236,9 +239,29 @@ public final class HighwayReviewController implements AutoCloseable {
 
     /** A null context represents no active editable layer. */
     public void setContext(Context next) {
+        setContext(next, false);
+    }
+
+    /** Updates native layer ownership without authorizing analysis from a preferred source. */
+    public void setLiveContext(Context next) {
+        setContext(next, true);
+    }
+
+    private void setContext(Context next, boolean liveMode) {
         if (closed) return;
-        ReviewSourceCapabilities nextCapabilities = next == null ? null
-                : next.source().map(capabilityResolver::resolve).orElse(null);
+        if (live != liveMode || liveMode && (context != null && (next == null
+                || !sameLayerSource(context, next)))) {
+            published = null;
+            selection = null;
+            stale = false;
+            heldReset = null;
+            if (current == null) stopScan(ScanState.IDLE, Failure.NONE);
+            else stopScan(ScanState.CANCELLED, Failure.CONTEXT_CHANGED);
+        }
+        live = liveMode;
+        ReviewSourceCapabilities nextCapabilities = next == null ? null : next.source()
+                .map(source -> live ? ReviewSourceCapabilities.displayedManagedImagery() : capabilityResolver.resolve(source))
+                .orElse(null);
         boolean sameCapabilities = Objects.equals(capabilities, nextCapabilities);
         boolean samePreparedArea = samePreparationContext(context, next) && sameCapabilities;
         boolean sameContext = samePreparedArea && (context == null || context.osmRevision() == next.osmRevision()
@@ -261,7 +284,13 @@ public final class HighwayReviewController implements AutoCloseable {
             minimumPreparationRun = preparation.snapshot().runId() + 1;
             preparation.cancel();
         }
-        ensureStore();
+        if (live) {
+            if (storeOpening != null) {
+                storeOpening.cancel();
+                storeOpening = null;
+                storeCheckedWithCreation = null;
+            }
+        } else ensureStore();
         emit();
     }
 
@@ -302,8 +331,24 @@ public final class HighwayReviewController implements AutoCloseable {
     public void requestScan() {
         if (closed || !scanPermitted()) return;
         stopScan(ScanState.IDLE, Failure.NONE);
-        current = new Attempt(context, new CancellationToken(), reader.openScan(context.source().orElseThrow()));
+        current = new Attempt(context, new CancellationToken(), reader.openScan(context.source().orElseThrow()), null);
         startScan(current);
+    }
+
+    /** Starts analysis of the originals bound to this click under the host's publication guard. */
+    public void requestLiveScan(Context clicked, ReviewRasterRegistration registration, Snapshotter capture,
+            BooleanSupplier stillCurrent) {
+        if (closed) return;
+        var liveInput = new LiveInput(registration, capture, stillCurrent);
+        setLiveContext(clicked);
+        stopScan(ScanState.IDLE, Failure.NONE);
+        try {
+            current = new Attempt(clicked, new CancellationToken(), reader.openScan(clicked.source().orElseThrow()), liveInput);
+            startScan(current);
+        } catch (RuntimeException unavailable) {
+            stopScan(ScanState.FAILED, Failure.SNAPSHOT_FAILED);
+            emit();
+        }
     }
 
     public void cancelScan() {
@@ -362,12 +407,13 @@ public final class HighwayReviewController implements AutoCloseable {
         PreparedRasterReader inputReader = attempt.lease();
         ReviewScanInput input;
         try {
-            input = snapshotter.capture(frozen, inputReader, attempt.token());
+            var capture = attempt.live() == null ? snapshotter : attempt.live().snapshotter();
+            input = capture.capture(frozen, inputReader, attempt.token());
             if (!input.source().equals(source) || !input.options().equals(frozen.options())
-                    || !input.eligibleAddresses().equals(frozen.requiredAddresses())
-                    || !sameFootprint(input.downloaded(), frozen.downloaded())) return Outcome.failed(Failure.CONTEXT_CHANGED);
+                    || attempt.live() == null && (!input.eligibleAddresses().equals(frozen.requiredAddresses())
+                    || !sameFootprint(input.downloaded(), frozen.downloaded()))) return Outcome.failed(Failure.CONTEXT_CHANGED);
             for (var entry : input.tileManifest().entrySet()) {
-                if (!frozen.requiredAddresses().contains(entry.getKey()) || !source.equals(entry.getValue().source())
+                if (!input.eligibleAddresses().contains(entry.getKey()) || !source.equals(entry.getValue().source())
                         || !entry.getKey().equals(entry.getValue().address())) return Outcome.failed(Failure.CHANGED_IMAGERY);
             }
         } catch (CancellationException exception) {
@@ -379,15 +425,24 @@ public final class HighwayReviewController implements AutoCloseable {
         } catch (RuntimeException exception) {
             return Outcome.failed(Failure.SNAPSHOT_FAILED);
         }
-        if (input.tileManifest().isEmpty()) {
-            return new Outcome(ScanState.NO_LOCAL_IMAGERY, Failure.NONE, input, null);
+        if (attempt.live() == null && input.tileManifest().isEmpty()) {
+            return new Outcome(ScanState.NO_LOCAL_IMAGERY, Failure.NONE, null, null);
         }
         try {
             var result = detector.detect(input, inputReader, attempt.token());
             if (result.coverage().containsKey(Coverage.CHANGED_IMAGERY)) return Outcome.failed(Failure.CHANGED_IMAGERY);
             if (result.coverage().containsKey(Coverage.CAPACITY)) return Outcome.failed(Failure.CAPACITY);
+            if (attempt.live() != null) {
+                var registration = attempt.live().registration();
+                var footprint = new Footprint(registration.toMap(input.downloaded().area()));
+                boolean partial = List.of(Coverage.UNKNOWN_IMAGERY, Coverage.UNKNOWN_OSM, Coverage.UNKNOWN_COMPARISON_SUPPORT)
+                        .stream().map(result.coverage()::get).anyMatch(mask -> mask != null && !mask.area().isEmpty());
+                ScanState state = footprint.area().isEmpty() ? ScanState.PARTIAL : input.tileManifest().isEmpty()
+                        ? ScanState.NO_LOCAL_IMAGERY : partial ? ScanState.PARTIAL : ScanState.COMPLETE;
+                return new Outcome(state, Failure.NONE, footprint, registration.toMap(result));
+            }
             return new Outcome(input.tileManifest().keySet().equals(input.eligibleAddresses()) ? ScanState.COMPLETE : ScanState.PARTIAL,
-                    Failure.NONE, input, result);
+                    Failure.NONE, input.downloaded(), result);
         } catch (CancellationException exception) {
             return Outcome.cancelled();
         } catch (RuntimeException exception) {
@@ -400,7 +455,11 @@ public final class HighwayReviewController implements AutoCloseable {
             attempt.lease().close();
             return;
         }
-        if (outcome.state() == ScanState.NO_LOCAL_IMAGERY) {
+        if (!validateLiveAttempt(attempt)) {
+            emit();
+            return;
+        }
+        if (outcome.state() == ScanState.NO_LOCAL_IMAGERY && outcome.result() == null) {
             boolean installed = attempt.lease().publishIfCurrent(() -> {
                 current = null;
                 scanState = ScanState.NO_LOCAL_IMAGERY;
@@ -423,8 +482,21 @@ public final class HighwayReviewController implements AutoCloseable {
         }
         if (failure == Failure.CHANGED_IMAGERY) forgetChangedImagery();
         if (outcome.result() != null)
-            pendingPublication = new PendingPublication(new Published(attempt, outcome.result()), outcome.state());
+            pendingPublication = new PendingPublication(new Published(attempt, outcome.footprint(), outcome.result()), outcome.state());
         emit();
+    }
+
+    private boolean validateLiveAttempt(Attempt attempt) {
+        if (attempt.live() == null) return true;
+        try {
+            if (attempt.live().stillCurrent().getAsBoolean()) return true;
+        } catch (RuntimeException unavailable) {
+            stopScan(ScanState.FAILED, Failure.SNAPSHOT_FAILED);
+            return false;
+        }
+        stopScan(ScanState.CANCELLED, Failure.CONTEXT_CHANGED);
+        forgetChangedImagery();
+        return false;
     }
 
     private void forgetChangedImagery() {
@@ -473,30 +545,38 @@ public final class HighwayReviewController implements AutoCloseable {
         Objects.requireNonNull(status);
         if (closed || !view.actions().canMarkSelected()) return;
         Row selected = view.selectedArea().orElseThrow();
-        store.mark(selected.scope(), selected.footprint(), status).whenComplete((ignored, error) ->
+        if (live) {
+            sessionDecisions = ReviewAreaStore.replaceDecision(sessionDecisions, selected.scope(), selected.footprint(), status);
+            finishStatusChange(null, false);
+        } else store.mark(selected.scope(), selected.footprint(), status).whenComplete((ignored, error) ->
                 post(() -> finishStatusChange(error, false)));
     }
 
     public Optional<ResetConfirmation> previewReset(ResetScope scope) {
         Objects.requireNonNull(scope);
-        if (closed || store == null || scope == ResetScope.DOWNLOADED_AREA && !hasFootprint()) return Optional.empty();
+        var decisions = statusView();
+        if (closed || decisions == null || scope == ResetScope.DOWNLOADED_AREA && !hasFootprint()) return Optional.empty();
         var footprint = scope == ResetScope.ALL ? Optional.<Footprint>empty() : Optional.of(context.downloaded());
-        var preview = store.previewClear(footprint);
+        var preview = live ? ReviewAreaStore.previewClear(null, decisions, footprint) : store.previewClear(footprint);
         if (preview.affectedCount() == 0) return Optional.empty();
         heldReset = new ResetConfirmation(scope, layerFootprintVersion, preview);
         return Optional.of(heldReset);
     }
 
     public void confirmReset(ResetConfirmation value) {
-        if (closed || store == null || value == null) return;
+        var decisions = statusView();
+        if (closed || decisions == null || value == null) return;
         boolean valid = heldReset == value && value.layerFootprintVersion == layerFootprintVersion
-                && value.preview.revision() == store.view().revision();
+                && value.preview.revision() == decisions.revision();
         heldReset = null;
         if (!valid) {
             finishStatusChange(null, true);
             return;
         }
-        store.confirmClear(value.preview).whenComplete((result, error) -> post(() -> finishStatusChange(error,
+        if (live) {
+            sessionDecisions = ReviewAreaStore.clearDecisions(decisions, value.footprint());
+            finishStatusChange(null, false);
+        } else store.confirmClear(value.preview).whenComplete((result, error) -> post(() -> finishStatusChange(error,
                 result != null && result.disposition() == ReviewAreaStore.ClearDisposition.STALE)));
     }
 
@@ -587,20 +667,23 @@ public final class HighwayReviewController implements AutoCloseable {
         PreparationSnapshot prepared = preparationView;
         Optional<ScanSource> source = activeSource();
         List<Row> saved = renderedRows == null || !renderedRows.activeSource().equals(source) ? List.of() : rows.saved();
-        Optional<Row> selected = row(selection).filter(row -> rows.open().contains(row) || saved.contains(row));
-        boolean hasSavedMarks = store != null && !store.view().marks().isEmpty();
-        boolean mark = store != null && capabilities != null && capabilities.retention().allowed()
-                && capabilities.localAnalysis().allowed() && selected.isPresent()
+        List<Row> open = live && (renderedRows == null || renderedRows.evidence() != published
+                || !renderedRows.activeSource().equals(source)) ? List.of() : rows.open();
+        Optional<Row> selected = row(selection).filter(row -> open.contains(row) || saved.contains(row));
+        var decisions = statusView();
+        boolean hasSavedMarks = decisions != null && !decisions.marks().isEmpty();
+        boolean canKeepMark = live ? !stale && current == null : capabilities != null && capabilities.retention().allowed();
+        boolean mark = decisions != null && canKeepMark && capabilities != null && capabilities.localAnalysis().allowed() && selected.isPresent()
                 && source.map(ScanSource::scope).filter(selected.get().scope()::equals).isPresent()
                 && Objects.equals(renderedRows, rowsFor(published))
                 && (saved.contains(selected.get()) || published != null && sameLayerSource(published.context(), context));
         boolean masksReady = preparedMasks != null && preparedMasks.snapshot() == prepared;
         boolean canAnalyze = scanPermitted();
         Actions actions = new Actions(canAnalyze && capabilities.backgroundAcquisition().allowed(),
-                canAnalyze,
+                live || canAnalyze,
                 current != null, mark, hasSavedMarks && hasFootprint(), hasSavedMarks);
         List<Row> visible = new ArrayList<>();
-        rows.open().stream().filter(this::matchesFilter).forEach(visible::add);
+        open.stream().filter(this::matchesFilter).forEach(visible::add);
         saved.stream().filter(this::matchesFilter).forEach(visible::add);
         Map<Coverage, Footprint> coverage = published == null ? Map.of() : published.result().coverage();
         Footprint downloaded = context == null ? EMPTY : context.downloaded();
@@ -626,8 +709,8 @@ public final class HighwayReviewController implements AutoCloseable {
         Failure visibleFailure = scopeFailure == Failure.NONE ? failure : scopeFailure;
         return new View(Optional.ofNullable(capabilities), scanState, visibleFailure, visiblePreparation,
                 visiblePreparationReason, downloaded, covered, uncovered,
-                published == null ? EMPTY : published.context().downloaded(),
-                scanState == ScanState.NO_LOCAL_IMAGERY ? downloaded : coverage.getOrDefault(Coverage.UNKNOWN_IMAGERY, EMPTY), coverage, stale, visible, saved, selected, actions);
+                published == null ? EMPTY : published.footprint(),
+                scanState == ScanState.NO_LOCAL_IMAGERY && !live ? downloaded : coverage.getOrDefault(Coverage.UNKNOWN_IMAGERY, EMPTY), coverage, stale, visible, saved, selected, actions);
     }
 
     private Optional<ScanSource> activeSource() {
@@ -638,8 +721,13 @@ public final class HighwayReviewController implements AutoCloseable {
         return rowsFor(pendingPublication == null ? published : pendingPublication.evidence());
     }
 
+    private ReviewAreaStore.View statusView() {
+        return live ? sessionDecisions : store == null ? null : store.view();
+    }
+
     private RowsInput rowsFor(Published evidence) {
-        return new RowsInput(evidence, store == null ? null : store.view(), activeSource(),
+        var source = activeSource();
+        return new RowsInput(evidence, live && source.isEmpty() ? null : statusView(), source,
                 evidence != null && context != null && sameLayerSource(evidence.context(), context));
     }
 
@@ -695,7 +783,9 @@ public final class HighwayReviewController implements AutoCloseable {
             setRows(input, composed, previous, suggested);
             return;
         }
-        var lease = pending.evidence().attempt().lease();
+        var attempt = pending.evidence().attempt();
+        if (!validateLiveAttempt(attempt)) return;
+        var lease = attempt.lease();
         boolean installed = lease.publishIfCurrent(() -> {
             setRows(input, composed, previous, suggested);
             published = pending.evidence();
@@ -819,7 +909,7 @@ public final class HighwayReviewController implements AutoCloseable {
     private boolean matchesFilter(Row row) { return filter.isEmpty() || filter.get() == row.status(); }
 
     private boolean scanPermitted() {
-        return hasFootprint() && !context.requiredAddresses().isEmpty() && capabilities != null
+        return !live && hasFootprint() && !context.requiredAddresses().isEmpty() && capabilities != null
                 && capabilities.localAnalysis().allowed() && capabilities.retention().allowed();
     }
 
@@ -954,9 +1044,10 @@ public final class HighwayReviewController implements AutoCloseable {
         }
     }
 
+    private record LiveInput(ReviewRasterRegistration registration, Snapshotter snapshotter, BooleanSupplier stillCurrent) { }
     private record Attempt(Context context, CancellationToken token,
-                           PreparedRasterReader.ScanLease lease) { }
-    private record Published(Attempt attempt, ReviewScanResult result) {
+                           PreparedRasterReader.ScanLease lease, LiveInput live) { }
+    private record Published(Attempt attempt, Footprint footprint, ReviewScanResult result) {
         Context context() { return attempt.context(); }
     }
     private record PendingPublication(Published evidence, ScanState state) { }
@@ -964,7 +1055,7 @@ public final class HighwayReviewController implements AutoCloseable {
                              boolean attachSavedEvidence) { }
     private record Rows(List<Row> open, List<Row> saved) { }
     private record PreparedMasks(PreparationSnapshot snapshot, Footprint covered, Footprint uncovered) { }
-    private record Outcome(ScanState state, Failure failure, ReviewScanInput input, ReviewScanResult result) {
+    private record Outcome(ScanState state, Failure failure, Footprint footprint, ReviewScanResult result) {
         static Outcome failed(Failure failure) { return new Outcome(ScanState.FAILED, failure, null, null); }
         static Outcome cancelled() { return new Outcome(ScanState.CANCELLED, Failure.NONE, null, null); }
     }

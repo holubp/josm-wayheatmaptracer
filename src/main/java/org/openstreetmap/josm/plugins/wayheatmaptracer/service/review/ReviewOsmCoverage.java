@@ -108,6 +108,9 @@ public final class ReviewOsmCoverage {
             this.requests = List.copyOf(requests);
             this.issues = List.copyOf(issues);
         }
+
+        /** Opaque API binding established when the detached request was planned. */
+        public ApiIdentity apiIdentity() { return new ApiIdentity(server); }
     }
 
     public static final class Result {

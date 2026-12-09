@@ -26,7 +26,14 @@ public record ReviewSourceCapabilities(Permission localAnalysis, Permission rete
         public static Permission deny(String reason) { return new Permission(false, reason); }
     }
 
-    /** No production source has established permission for this workflow yet. */
+    /** Applies after the host identifies the original pixels displayed by its managed layer. */
+    public static ReviewSourceCapabilities displayedManagedImagery() {
+        return new ReviewSourceCapabilities(Permission.allow(),
+                Permission.deny("Review marks are kept only for this session."),
+                Permission.deny("Let JOSM load the visible heatmap, then scan again."));
+    }
+
+    /** Source preferences alone do not authorize any prepared-source workflow. */
     public static ReviewSourceCapabilities resolve(ReviewScanInput.ScanSource source) {
         Objects.requireNonNull(source);
         var unknown = Permission.deny("Permission for this review workflow has not been established.");
