@@ -48,6 +48,7 @@ public final class TileFetchCoordinator implements AutoCloseable {
     private Instant providerRetryNotBefore;
     private final MemoryCache memoryCache;
     private final ArrayDeque<ResultSummary> recentResults = new ArrayDeque<>();
+    private volatile ActivityRecording activityRecording;
     private final AtomicBoolean closed = new AtomicBoolean();
     private final AtomicLong sequence = new AtomicLong();
     private final AtomicInteger admitted = new AtomicInteger();
@@ -127,6 +128,7 @@ public final class TileFetchCoordinator implements AutoCloseable {
     public CompletionStage<TileFetchResult> fetch(TileRequest request, CredentialSnapshot credentials) {
         Objects.requireNonNull(request, "request");
         Objects.requireNonNull(credentials, "credentials");
+        recordActivity(ActivityKind.REQUEST, request, null, -1, 0, 0);
         if (closed.get()) {
             return completedObserved(failure(request, TileFetchStatus.CANCELLED, "closed",
                 "Tile acquisition is closed.", null));
@@ -176,7 +178,19 @@ public final class TileFetchCoordinator implements AutoCloseable {
             stamp = new GenerationStamp(this, activeGeneration, generationRevision);
         }
         Optional<PreparedTile> prepared = diskCache.readPrepared(generation, address);
-        return !cancellation.isCancelled() && isCurrent(stamp) ? prepared : Optional.empty();
+        return observeLocalRead(generation, address,
+            !cancellation.isCancelled() && isCurrent(stamp) ? prepared : Optional.empty());
+    }
+
+    /**
+     * Reads one validated original for an explicitly recorded source, including historical generations.
+     * Call from a worker. These detached bytes are evidence of cache contents at export time.
+     */
+    public Optional<PreparedTile> readRecordingTile(ManagedTileGeneration generation, ManagedTileAddress address,
+        CancellationToken cancellation) {
+        if (closed.get() || cancellation.isCancelled()) return Optional.empty();
+        Optional<PreparedTile> prepared = diskCache.readPrepared(generation, address);
+        return closed.get() || cancellation.isCancelled() ? Optional.empty() : prepared;
     }
 
     /**
@@ -214,7 +228,8 @@ public final class TileFetchCoordinator implements AutoCloseable {
             var observation = lease.observe(address);
             if (observation == null) return Optional.empty();
             var loaded = diskCache.readPrepared(generation, address);
-            return !cancellation.isCancelled() && isCurrent(stamp) ? observation.bind(loaded) : Optional.empty();
+            return observeLocalRead(generation, address,
+                !cancellation.isCancelled() && isCurrent(stamp) ? observation.bind(loaded) : Optional.empty());
         }
 
         /** Installs detached results under the source and cache guards. The action may only update local state. */
@@ -507,6 +522,99 @@ public final class TileFetchCoordinator implements AutoCloseable {
             authBlocked.containsKey(activeGeneration), retrySuppressed.get());
     }
 
+    /** Opens the session-local, bounded observation of this coordinator's actual tile activity. */
+    public synchronized ActivityRecording openActivityRecording() {
+        if (closed.get() || activityRecording != null)
+            throw new IllegalStateException("Tile activity recording is unavailable.");
+        activityRecording = new ActivityRecording(clock.instant(), stats());
+        return activityRecording;
+    }
+
+    /** Events occur at entry, transport boundaries, or flight/immediate result publication. */
+    public enum ActivityKind {
+        REQUEST, TRANSPORT_STARTED, TRANSPORT_COMPLETED, RESULT, LOCAL_CACHE_AVAILABLE, LOCAL_CACHE_UNAVAILABLE
+    }
+
+    /** Credential-free event metadata. Request policy and result status apply to their respective events. */
+    public record ActivityEvent(Instant time, ActivityKind kind, ManagedTileGeneration generation,
+        ManagedTileAddress address, TilePurpose purpose, TileCachePolicy cachePolicy, TileFetchStatus status,
+        int httpStatus, long elapsedMillis, long encodedBytes) { }
+
+    /** Detached observation window and sampled coordinator counters at its two boundaries. */
+    public record ActivitySnapshot(Instant startedAt, Instant endedAt, TileCoordinatorStats startStats,
+        TileCoordinatorStats endStats, List<ActivityEvent> events, long droppedEvents) {
+        public ActivitySnapshot {
+            events = List.copyOf(events);
+        }
+    }
+
+    /** A single session-local subscription. Closing retains the frozen snapshot for save retries. */
+    public final class ActivityRecording implements AutoCloseable {
+        private static final int MAX_EVENTS = 4_096;
+        private final Instant startedAt;
+        private final TileCoordinatorStats startStats;
+        private final List<ActivityEvent> events = new ArrayList<>();
+        private long droppedEvents;
+        private ActivitySnapshot frozen;
+
+        private ActivityRecording(Instant startedAt, TileCoordinatorStats startStats) {
+            this.startedAt = startedAt;
+            this.startStats = startStats;
+        }
+
+        /** Takes a detached observation through the current instant, or returns the frozen window. */
+        public ActivitySnapshot snapshot() {
+            synchronized (TileFetchCoordinator.this) {
+                return frozen == null ? capture() : frozen;
+            }
+        }
+
+        private ActivitySnapshot capture() {
+            return new ActivitySnapshot(startedAt, clock.instant(), startStats, stats(), events, droppedEvents);
+        }
+
+        @Override public void close() {
+            synchronized (TileFetchCoordinator.this) {
+                if (frozen != null) return;
+                frozen = capture();
+                events.clear();
+                if (activityRecording == this) activityRecording = null;
+            }
+        }
+    }
+
+    private void recordActivity(ActivityKind kind, TileRequest request, TileFetchStatus status,
+        int httpStatus, long elapsedMillis, long encodedBytes) {
+        ActivityRecording started = activityRecording;
+        if (started == null) return;
+        synchronized (this) {
+            if (activityRecording != started) return;
+            appendActivity(kind, request.generation(), request.address(), request.purpose(),
+                request.cachePolicy(), status, httpStatus, elapsedMillis, encodedBytes);
+        }
+    }
+
+    private synchronized Optional<PreparedTile> observeLocalRead(ManagedTileGeneration generation,
+        ManagedTileAddress address, Optional<PreparedTile> loaded) {
+        if (activityRecording != null) {
+            var kind = loaded.isPresent() ? ActivityKind.LOCAL_CACHE_AVAILABLE : ActivityKind.LOCAL_CACHE_UNAVAILABLE;
+            appendActivity(kind, generation, address, null, null, null, -1, 0, 0);
+        }
+        return loaded;
+    }
+
+    /** Requires the coordinator monitor, shared with the recorder's start and stop. */
+    private void appendActivity(ActivityKind kind, ManagedTileGeneration generation, ManagedTileAddress address,
+        TilePurpose purpose, TileCachePolicy cachePolicy, TileFetchStatus status,
+        int httpStatus, long elapsedMillis, long encodedBytes) {
+        if (activityRecording.events.size() < ActivityRecording.MAX_EVENTS) {
+            activityRecording.events.add(new ActivityEvent(clock.instant(), kind, generation, address, purpose,
+                cachePolicy, status, httpStatus, elapsedMillis, encodedBytes));
+        } else {
+            activityRecording.droppedEvents++;
+        }
+    }
+
     /**
      * Serializes bounded credential-free acquisition history for support bundles.
      *
@@ -567,7 +675,10 @@ public final class TileFetchCoordinator implements AutoCloseable {
         scheduler.shutdownNow();
         negatives.clear();
         memoryCache.clear();
-        synchronized (this) { recentResults.clear(); }
+        synchronized (this) {
+            recentResults.clear();
+            if (activityRecording != null) activityRecording.close();
+        }
     }
 
     private CompletionStage<TileFetchResult> subscriber(Flight flight, TileRequest request,
@@ -649,6 +760,10 @@ public final class TileFetchCoordinator implements AutoCloseable {
         while (recentResults.size() > 512) {
             recentResults.removeFirst();
         }
+        if (activityRecording != null) {
+            appendActivity(ActivityKind.RESULT, result.generation(), result.address(), result.purpose(),
+                null, result.status(), result.httpStatus(), 0, result.responseBytes());
+        }
     }
 
     private TileFetchResult execute(Flight flight, CredentialSnapshot credentials) {
@@ -694,7 +809,15 @@ public final class TileFetchCoordinator implements AutoCloseable {
                 refused.retryNotBefore(), refused.quality(), refused.safeReasonCode(), refused.safeMessage(),
                 refused.confirmedSpatialAbsence());
         }
-        TransportResponse response = transport.execute(request, credentials);
+        TransportResponse response;
+        try {
+            response = transport.execute(request, credentials);
+        } catch (RuntimeException ex) {
+            recordActivity(ActivityKind.TRANSPORT_COMPLETED, request, TileFetchStatus.NETWORK_ERROR, -1, 0, 0);
+            throw ex;
+        }
+        recordActivity(ActivityKind.TRANSPORT_COMPLETED, request, response.status(), response.httpStatus(),
+            response.elapsed().toMillis(), 0);
         // An HTTP response already observed at this origin applies even if its consumer detached or
         // switched settings while the request was in flight.
         synchronized (publicationFence) {
@@ -760,6 +883,7 @@ public final class TileFetchCoordinator implements AutoCloseable {
             if (blocked != null) return blocked;
             if (flight.firstResponse != null && !hasRequiredSubscriber(flight, clock.instant()))
                 return firstRequiredAttempt(flight);
+            recordActivity(ActivityKind.TRANSPORT_STARTED, flight.request, null, -1, 0, 0);
             transportExecutions.incrementAndGet();
             return null;
         }
