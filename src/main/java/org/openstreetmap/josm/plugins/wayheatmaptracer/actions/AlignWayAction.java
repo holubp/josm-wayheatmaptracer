@@ -134,6 +134,7 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.service.quality.FindingSu
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.SelectionResolver;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.ui.PreviewOverlay;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.ui.PreviewReviewState;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.ui.StravaOsmEditingAcknowledgement;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.util.ApplyAlignmentEditPlanCommand;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.util.VisibleSourceLockedApplyValidator;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.util.ManagedSourceLockedApplyValidator;
@@ -729,6 +730,16 @@ public class AlignWayAction extends JosmAction {
             ImageryLayer imageryLayer = forcedLivePreviewEngine != null
                     ? (forcedManagedPreview ? null : HeatmapLayerResolver.resolve())
                     : ordinaryRouting.visibleSource();
+            boolean usesManagedImagery = sourceMode == AlignmentSourceMode.MANAGED_TILES
+                    || !modern && slideConfig.effectiveHeatmap().hasManagedAccessValues();
+            if (usesManagedImagery && config.hasManagedAccessValues()) {
+                if (!StravaOsmEditingAcknowledgement.confirm(MainApplication.getMainFrame())) {
+                    PluginLog.endSlideSession();
+                    return;
+                }
+                // A declined settings activation may have saved a new tile generation.
+                ManagedTileRuntime.updateConfig(config);
+            }
             MapView mapView = MainApplication.getMap().mapView;
             RecoveryPermissions recovery = ordinaryRecoveryPermissions(ordinaryRoute);
             final ManagedHeatmapConfig invocationConfig=config;
@@ -2098,6 +2109,12 @@ public class AlignWayAction extends JosmAction {
                             ProjectionRegistry.getProjection().toCode(), routedConfig, true);
                 } else if (!routedConfig.heatmap().trackerMode().capabilities().supportsManagedSource()) {
                     throw new IllegalStateException(tr("The selected engine cannot use the managed source for Precise Shape"));
+                }
+                if (rerun.route().pipeline() == OrdinaryPipeline.MODERN_MANAGED) {
+                    if (!StravaOsmEditingAcknowledgement.confirm(dialog)) {
+                        return;
+                    }
+                    ManagedTileRuntime.updateConfig(routedConfig.heatmap());
                 }
                 completed[0] = true;
                 if (!livePreviewSession.close(previewOwner)) {

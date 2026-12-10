@@ -2,9 +2,13 @@ package org.openstreetmap.josm.plugins.wayheatmaptracer.imagery;
 
 import java.util.Optional;
 
+import javax.swing.SwingUtilities;
+
 import org.openstreetmap.josm.data.imagery.ImageryInfo;
 import org.openstreetmap.josm.gui.MainApplication;
 import org.openstreetmap.josm.gui.layer.ImageryLayer;
+import org.openstreetmap.josm.gui.layer.LayerManager.LayerAddEvent;
+import org.openstreetmap.josm.gui.layer.TMSLayer;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.config.PluginPreferences;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.ManagedHeatmapConfig;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.CredentialSnapshot;
@@ -31,12 +35,16 @@ public final class ManagedImageryService {
      * Recreates the managed heatmap layer from current settings.
      *
      * @return newly added imagery layer
-     * @throws IllegalStateException when managed Strava access values are incomplete
+     * @throws IllegalStateException when managed Strava access is incomplete or its purpose has not been acknowledged
      */
     public static ImageryLayer applyOrUpdateManagedLayer() {
         ManagedHeatmapConfig config = PluginPreferences.load();
         if (!config.hasManagedAccessValues()) {
             throw new IllegalStateException("Managed heatmap access values are incomplete.");
+        }
+
+        if (!PluginPreferences.hasAcknowledgedStravaOsmEditingPurpose()) {
+            throw new IllegalStateException("The OSM-editing purpose for managed Strava imagery has not been acknowledged.");
         }
 
         ManagedHeatmapLayer layer = createManagedLayer(config, ManagedTileRuntime.initialize(config));
@@ -72,11 +80,34 @@ public final class ManagedImageryService {
         return MainApplication.getLayerManager().getLayers().stream()
             .filter(ImageryLayer.class::isInstance)
             .map(ImageryLayer.class::cast)
-            .filter(layer -> {
-                ImageryInfo info = layer.getInfo();
-                return info != null && MANAGED_LAYER_ID.equals(info.getId());
-            })
+            .filter(ManagedImageryService::hasManagedLayerId)
             .findFirst();
+    }
+
+    /** Discards a legacy plugin layer restored through JOSM's ordinary TMS session importer before first use. */
+    public static void discardUnacknowledgedHistoricalLayer(LayerAddEvent event) {
+        var added = event.getAddedLayer();
+        if (added.getClass() != TMSLayer.class || PluginPreferences.hasAcknowledgedStravaOsmEditingPurpose()) {
+            return;
+        }
+        TMSLayer layer = (TMSLayer) added;
+        if (!hasManagedLayerId(layer)) {
+            return;
+        }
+
+        // Hide before the layer-add event completes. JOSM hooks up the layer after dispatching it.
+        layer.setVisible(false);
+        var manager = event.getSource();
+        SwingUtilities.invokeLater(() -> {
+            if (manager.containsLayer(layer)) {
+                manager.removeLayer(layer);
+            }
+        });
+    }
+
+    private static boolean hasManagedLayerId(ImageryLayer layer) {
+        ImageryInfo info = layer.getInfo();
+        return info != null && MANAGED_LAYER_ID.equals(info.getId());
     }
 
     private static String sanitizeOption(String value, String fallback) {

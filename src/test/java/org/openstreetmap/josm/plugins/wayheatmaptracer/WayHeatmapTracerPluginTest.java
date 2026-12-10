@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.awt.event.InputEvent;
+import java.io.File;
 import java.awt.event.KeyEvent;
 import java.lang.reflect.Field;
 import java.nio.file.Path;
@@ -17,16 +18,22 @@ import java.util.concurrent.atomic.AtomicInteger;
 import javax.swing.Action;
 import javax.swing.JPanel;
 import javax.swing.JMenu;
+import javax.swing.SwingUtilities;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.io.TempDir;
 import org.openstreetmap.josm.actions.JosmAction;
+import org.openstreetmap.josm.data.imagery.ImageryInfo;
 import org.openstreetmap.josm.gui.MainApplication;
+import org.openstreetmap.josm.gui.dialogs.LayerListDialog;
+import org.openstreetmap.josm.gui.layer.TMSLayer;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.actions.AlignWayAction;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.actions.ExportDiagnosticsAction;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.actions.GeometryCleanupSettingsAction;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.actions.SelectLongestSegmentAction;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.config.PluginPreferences;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.imagery.ManagedImageryService;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.CenterlineCandidate;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.LiveBPreviewService;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.PreviewSessionController;
@@ -39,6 +46,7 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.TileFetchCoordinator
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.TileReliabilityPolicy;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.ui.PreviewOverlay;
 import org.openstreetmap.josm.spi.preferences.Config;
+import org.openstreetmap.josm.spi.preferences.IBaseDirectories;
 import org.openstreetmap.josm.spi.preferences.MemoryPreferences;
 
 class WayHeatmapTracerPluginTest {
@@ -141,6 +149,95 @@ class WayHeatmapTracerPluginTest {
         }
         assertEquals(before, menu.moreToolsMenu.getMenuComponentCount());
     }
+    @Test
+    void preAcknowledgementBlocksHistoricalManagedLayersAtStartupAndOnLaterRestore(@TempDir Path path)
+            throws Exception {
+        var oldDirectories = Config.getDirs();
+        File directory = path.toFile();
+        Config.setBaseDirectoriesProvider(new IBaseDirectories() {
+            @Override public File getPreferencesDirectory(boolean create) { return directory; }
+            @Override public File getUserDataDirectory(boolean create) { return directory; }
+            @Override public File getCacheDirectory(boolean create) { return directory; }
+        });
+        Config.getPref().put("wayheatmaptracer.keyPairId", "synthetic-key");
+        Config.getPref().put("wayheatmaptracer.policy", "synthetic-policy");
+        Config.getPref().put("wayheatmaptracer.signature", "synthetic-signature");
+        Config.getPref().put("wayheatmaptracer.session", "synthetic-session");
+        Field menuField = MainApplication.class.getDeclaredField("menu");
+        menuField.setAccessible(true);
+        var previousMenu = menuField.get(null);
+        Field toolbarField = MainApplication.class.getDeclaredField("toolbar");
+        toolbarField.setAccessible(true);
+        var previousToolbar = toolbarField.get(null);
+        var manager = MainApplication.getLayerManager();
+        var startupLayer = historicalTileLayer(ManagedImageryService.MANAGED_LAYER_ID);
+        var laterLayer = historicalTileLayer(ManagedImageryService.MANAGED_LAYER_ID);
+        var unrelatedLayer = historicalTileLayer("unrelated-user-imagery");
+        var plugin = new WayHeatmapTracerPlugin[1];
+        var ownedLayerList = new LayerListDialog[1];
+        try {
+            SwingUtilities.invokeAndWait(() -> {
+                try {
+                    toolbarField.set(null, new org.openstreetmap.josm.gui.preferences.ToolbarPreferences());
+                    menuField.set(null, new org.openstreetmap.josm.gui.MainMenu());
+                    try {
+                        LayerListDialog.getInstance();
+                    } catch (IllegalStateException absent) {
+                        LayerListDialog.createInstance(manager);
+                        ownedLayerList[0] = LayerListDialog.getInstance();
+                        ownedLayerList[0].showNotify();
+                    }
+                    var attributes = new java.util.jar.Attributes();
+                    attributes.putValue("Plugin-Class", WayHeatmapTracerPlugin.class.getName());
+                    manager.addLayer(startupLayer);
+                    manager.addLayer(unrelatedLayer);
+                    plugin[0] = new WayHeatmapTracerPlugin(
+                        new org.openstreetmap.josm.plugins.PluginInformation(attributes, "wayheatmaptracer", "test"));
+                } catch (ReflectiveOperationException | org.openstreetmap.josm.plugins.PluginException failure) {
+                    throw new AssertionError(failure);
+                }
+                assertFalse(startupLayer.isVisible(), "Startup must hide old managed imagery before the next paint");
+                assertTrue(unrelatedLayer.isVisible());
+                assertFalse(PluginPreferences.hasAcknowledgedStravaOsmEditingPurpose());
+            });
+            SwingUtilities.invokeAndWait(() -> {
+                assertFalse(manager.containsLayer(startupLayer), "A hidden legacy layer can otherwise be shown manually");
+                manager.addLayer(laterLayer);
+                assertFalse(laterLayer.isVisible(), "Layer-add must hide old managed imagery synchronously");
+            });
+            SwingUtilities.invokeAndWait(() -> {
+                assertFalse(manager.containsLayer(laterLayer));
+                assertTrue(manager.containsLayer(unrelatedLayer));
+                assertTrue(unrelatedLayer.isVisible());
+                assertFalse(PluginPreferences.hasAcknowledgedStravaOsmEditingPurpose());
+            });
+        } finally {
+            SwingUtilities.invokeAndWait(() -> {
+                if (plugin[0] != null) {
+                    plugin[0].destroy();
+                }
+                for (var layer : List.of(startupLayer, laterLayer, unrelatedLayer)) {
+                    if (manager.containsLayer(layer)) {
+                        manager.removeLayer(layer);
+                    }
+                }
+                if (ownedLayerList[0] != null) {
+                    ownedLayerList[0].destroy();
+                }
+            });
+            menuField.set(null, previousMenu);
+            toolbarField.set(null, previousToolbar);
+            if (oldDirectories != null) {
+                Config.setBaseDirectoriesProvider(oldDirectories);
+            }
+        }
+    }
+
+    private static TMSLayer historicalTileLayer(String id) {
+        return new TMSLayer(new ImageryInfo("Strava Heatmap", "http://127.0.0.1:9/{zoom}/{x}/{y}.png",
+            "tms", null, "synthetic=only", id));
+    }
+
     @BeforeEach
     void resetPreferences() throws Exception {
         Config.setPreferencesInstance(new MemoryPreferences());

@@ -35,6 +35,7 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.actions.OpenHighwayReview
 import org.openstreetmap.josm.plugins.wayheatmaptracer.actions.SelectLongestSegmentAction;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.config.PluginPreferences;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.imagery.AggregateIntensityLayer;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.imagery.ManagedImageryService;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.AlignmentMode;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.LiveBPreviewService;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.PreviewSessionController;
@@ -68,9 +69,10 @@ public class WayHeatmapTracerPlugin extends Plugin {
     private final JMenuItem reviewMenuItem;
     private final JMenuItem sampleMenuItem;
     private ReviewSampleLayer sampleLayer;
-    private final org.openstreetmap.josm.gui.layer.LayerManager.LayerChangeListener sampleLayerChanges =
+    private final org.openstreetmap.josm.gui.layer.LayerManager.LayerChangeListener layerChanges =
             new org.openstreetmap.josm.gui.layer.LayerManager.LayerChangeListener() {
         @Override public void layerAdded(org.openstreetmap.josm.gui.layer.LayerManager.LayerAddEvent event) {
+            ManagedImageryService.discardUnacknowledgedHistoricalLayer(event);
             if (sampleLayer != null && event.getAddedLayer() != sampleLayer) closeSample(true);
         }
         @Override public void layerRemoving(org.openstreetmap.josm.gui.layer.LayerManager.LayerRemoveEvent event) {
@@ -114,7 +116,7 @@ public class WayHeatmapTracerPlugin extends Plugin {
         });
         reviewAction.setEnabled(false);
         reviewMenuItem = MainMenu.add(menu, reviewAction);
-        MainApplication.getLayerManager().addLayerChangeListener(sampleLayerChanges);
+        GuiHelper.runInEDTAndWait(() -> MainApplication.getLayerManager().addAndFireLayerChangeListener(layerChanges));
         sampleMenuItem = new JMenuItem(tr("Open missing-highway sample"));
         sampleMenuItem.addActionListener(event -> openSample());
         menu.add(sampleMenuItem);
@@ -226,7 +228,7 @@ public class WayHeatmapTracerPlugin extends Plugin {
         JMenu menu = MainApplication.getMenu().moreToolsMenu;
         menu.remove(reviewMenuItem);
         menu.remove(sampleMenuItem);
-        MainApplication.getLayerManager().removeLayerChangeListener(sampleLayerChanges);
+        MainApplication.getLayerManager().removeLayerChangeListener(layerChanges);
         if (sampleLayer != null && MainApplication.getLayerManager().containsLayer(sampleLayer)) MainApplication.getLayerManager().removeLayer(sampleLayer);
         sampleLayer = null;
         reviewAction.destroy();

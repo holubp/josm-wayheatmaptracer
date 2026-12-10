@@ -413,6 +413,8 @@ pane focus selection, Enter parsing and Escape cancellation using synthetic valu
 
 ## Release Versioning
 
+For changes involving Strava imagery, apply the [standing imagery-use decision](docs/strava-imagery-use.md). Reuse it for routine releases. Review only changes to the documented operation or its provider basis.
+
 Keep releases on `0.x.x` until the maintainer explicitly says the plugin is suitable for broader use by others. Do not use a patch release for changes that add user-visible features, settings, workflow changes, or architecture changes.
 
 Use the same release naming convention as the JOSM AudioWptMarker plugin:

@@ -31,6 +31,8 @@ public final class PluginPreferences {
     private static final String POLICY = PREFIX + "policy";
     private static final String SIGNATURE = PREFIX + "signature";
     private static final String SESSION = PREFIX + "session";
+    private static final String STRAVA_OSM_EDITING_ACKNOWLEDGED =
+        PREFIX + "strava.osmEditingPurposeAcknowledged";
     private static final String ACTIVITY = PREFIX + "activity";
     private static final String COLOR = PREFIX + "color";
     private static final String MANUAL_LAYER = PREFIX + "manualLayerName";
@@ -84,6 +86,20 @@ public final class PluginPreferences {
     private static final int CURRENT_CLEANUP_SCHEMA_VERSION = 2;
 
     private PluginPreferences() {
+    }
+
+    /** Returns the locally recorded acknowledgement of the OSM-editing purpose for managed Strava imagery. */
+    public static boolean hasAcknowledgedStravaOsmEditingPurpose() {
+        IPreferences preferences = Config.getPref();
+        return preferences != null && preferences.getBoolean(STRAVA_OSM_EDITING_ACKNOWLEDGED, false);
+    }
+
+    /** Records the mapper's explicit acknowledgement locally in JOSM preferences. */
+    public static void acknowledgeStravaOsmEditingPurpose() {
+        IPreferences preferences = Config.getPref();
+        if (preferences != null) {
+            preferences.putBoolean(STRAVA_OSM_EDITING_ACKNOWLEDGED, true);
+        }
     }
 
     /** Loads the two independent review distances in ground metres. */

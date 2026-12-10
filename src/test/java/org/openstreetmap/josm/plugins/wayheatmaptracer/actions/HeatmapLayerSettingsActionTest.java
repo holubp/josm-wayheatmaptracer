@@ -2,6 +2,7 @@ package org.openstreetmap.josm.plugins.wayheatmaptracer.actions;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 
 import java.awt.Point;
 import java.util.List;
@@ -17,24 +18,79 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.config.PluginPreferences;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.ManagedHeatmapConfig;
 import org.openstreetmap.josm.spi.preferences.Config;
 import org.openstreetmap.josm.spi.preferences.MemoryPreferences;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileRuntime;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.SelectedSourceProbeResult;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.TileCachePolicy;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.TileFetchStatus;
 
 class HeatmapLayerSettingsActionTest {
+    private static final String ACKNOWLEDGEMENT = "wayheatmaptracer.strava.osmEditingPurposeAcknowledged";
+
     @Test
-    void successfulSaveRefreshesWithoutInformationalModalWithOrWithoutCredentials() {
+    void settingsWithoutCredentialsRefreshWithoutPromptingOrProbing() {
         Config.setPreferencesInstance(new MemoryPreferences());
-        for (boolean managed : new boolean[] {false, true}) {
-            Config.getPref().put("wayheatmaptracer.keyPairId", managed ? "synthetic-key" : "");
-            Config.getPref().put("wayheatmaptracer.policy", managed ? "synthetic-policy" : "");
-            Config.getPref().put("wayheatmaptracer.signature", managed ? "synthetic-signature" : "");
-            Config.getPref().put("wayheatmaptracer.session", managed ? "synthetic-session" : "");
-            RecordingSettingsHost host = new RecordingSettingsHost(false);
-            HeatmapLayerSettingsAction.runSavedSettings(true, PluginPreferences.load(), host);
-            assertEquals(managed ? List.of("runtime", "refresh", "probe") : List.of("runtime", "refresh"),
-                    host.calls);
+        RecordingSettingsHost host = new RecordingSettingsHost(false);
+        HeatmapLayerSettingsAction.runSavedSettings(true, PluginPreferences.load(), host);
+        assertEquals(List.of("runtime", "refresh"), host.calls);
+        assertFalse(Config.getPref().getBoolean(ACKNOWLEDGEMENT, false));
+    }
+
+    @Test
+    void firstManagedSettingsAcceptanceRecordsPurposeThenResumesExactlyOnce() {
+        Config.setPreferencesInstance(new MemoryPreferences());
+        saveSyntheticAccessValues();
+        RecordingSettingsHost host = new RecordingSettingsHost(false);
+        HeatmapLayerSettingsAction.runSavedSettings(true, PluginPreferences.load(), host);
+        assertEquals(List.of("purpose", "acknowledged", "runtime", "refresh", "probe"), host.calls);
+        assertTrue(Config.getPref().getBoolean(ACKNOWLEDGEMENT, false));
+        assertEquals("I’m using the Strava Global Heatmap to review or edit OpenStreetMap. "
+            + "I’ll check each suggestion before changing the map.", host.prompt);
+    }
+
+    @Test
+    void decliningManagedPurposeLeavesActivationPendingAndAllowsRetry() {
+        Config.setPreferencesInstance(new MemoryPreferences());
+        saveSyntheticAccessValues();
+        RecordingSettingsHost cancelled = new RecordingSettingsHost(false);
+        cancelled.continues = false;
+        HeatmapLayerSettingsAction.runSavedSettings(true, PluginPreferences.load(), cancelled);
+        assertEquals(List.of("purpose"), cancelled.calls);
+        assertFalse(Config.getPref().getBoolean(ACKNOWLEDGEMENT, false));
+        RecordingSettingsHost retry = new RecordingSettingsHost(false);
+        HeatmapLayerSettingsAction.runSavedSettings(true, PluginPreferences.load(), retry);
+        assertEquals(List.of("purpose", "acknowledged", "runtime", "refresh", "probe"), retry.calls);
+    }
+
+    @Test
+    void startupWithOldCredentialsWaitsForDeliberateUseAndRestartKeepsAcknowledgement() {
+        Config.setPreferencesInstance(new MemoryPreferences());
+        saveSyntheticAccessValues();
+        try {
+            var runtime = ManagedTileRuntime.initialize(PluginPreferences.load());
+            assertFalse(Config.getPref().getBoolean(ACKNOWLEDGEMENT, false));
+            var before = runtime.stats();
+            RecordingSettingsHost dismissed = new RecordingSettingsHost(false);
+            HeatmapLayerSettingsAction.runSavedSettings(false, PluginPreferences.load(), dismissed);
+            assertEquals(List.of(), dismissed.calls);
+            assertEquals(before, runtime.stats());
+            RecordingSettingsHost first = new RecordingSettingsHost(false);
+            HeatmapLayerSettingsAction.runSavedSettings(true, PluginPreferences.load(), first);
+            assertEquals(List.of("purpose", "acknowledged", "runtime", "refresh", "probe"), first.calls);
+            ManagedTileRuntime.close();
+            ManagedTileRuntime.initialize(PluginPreferences.load());
+            RecordingSettingsHost returning = new RecordingSettingsHost(false);
+            HeatmapLayerSettingsAction.runSavedSettings(true, PluginPreferences.load(), returning);
+            assertEquals(List.of("acknowledged", "runtime", "refresh", "probe"), returning.calls);
+        } finally {
+            ManagedTileRuntime.close();
         }
+    }
+
+    private static void saveSyntheticAccessValues() {
+        Config.getPref().put("wayheatmaptracer.keyPairId", "synthetic-key");
+        Config.getPref().put("wayheatmaptracer.policy", "synthetic-policy");
+        Config.getPref().put("wayheatmaptracer.signature", "synthetic-signature");
+        Config.getPref().put("wayheatmaptracer.session", "synthetic-session");
     }
 
     @Test
@@ -51,14 +107,23 @@ class HeatmapLayerSettingsActionTest {
     private static final class RecordingSettingsHost implements HeatmapLayerSettingsAction.SettingsHost {
         final List<String> calls = new ArrayList<>();
         final boolean fail;
+        boolean continues = true;
+        String prompt;
         RecordingSettingsHost(boolean fail) { this.fail = fail; }
-        public void updateRuntime(ManagedHeatmapConfig config) { calls.add("runtime"); }
+        public boolean confirmOsmEditingPurpose(String message) {
+            calls.add("purpose");
+            prompt = message;
+            return continues;
+        }
+        public void updateRuntime(ManagedHeatmapConfig config) {
+            if (Config.getPref().getBoolean(ACKNOWLEDGEMENT, false)) { calls.add("acknowledged"); }
+            calls.add("runtime");
+        }
         public void refresh(ManagedHeatmapConfig config) {
             calls.add("refresh");
             if (fail) { throw new IllegalStateException("synthetic-refresh-failure"); }
         }
         public void probe(ManagedHeatmapConfig config) { calls.add("probe"); }
-        public void information(String message) { calls.add("information"); }
         public void failure() { calls.add("failure"); }
     }
 
