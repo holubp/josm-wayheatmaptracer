@@ -17,7 +17,7 @@ public final class ReviewOsmEvidence {
     /** Geographic bounding box for a small affected segment, in degrees. */
     public record Extent(double minLon, double minLat, double maxLon, double maxLat) { }
     private record Point(double lon, double lat) { }
-    private record Item(String type, long id, boolean deleted, boolean modified, boolean incomplete,
+    private record Item(String type, long id, int version, boolean deleted, boolean modified, boolean incomplete,
                         Map<String,String> tags, List<String> members, List<List<Point>> geometry) { }
     /** Immutable comparison state; the OSM file is written independently. */
     public static final class Snapshot {
@@ -25,6 +25,25 @@ public final class ReviewOsmEvidence {
         private final Map<String,Item> items;
         private final List<Extent> bounds;
         private Snapshot(DataSet identity, Map<String,Item> items, List<Extent> bounds) { this.identity = identity; this.items = Map.copyOf(items); this.bounds = List.copyOf(bounds); }
+        /** Records incomplete and deleted objects because JOSM readers can omit their known state. */
+        public void writeIncompleteJson(Path path) throws IOException {
+            try (BufferedWriter out = Files.newBufferedWriter(path, StandardCharsets.UTF_8)) {
+                out.write("{\"schema\":1,\"incomplete\":["); boolean first = true;
+                for (Item item : new TreeMap<>(items).values()) if (item.incomplete || item.deleted) {
+                    if (!first) out.write(','); first = false;
+                    out.write("{\"type\":"+quote(item.type)+",\"id\":"+item.id+",\"version\":"+item.version+",\"incomplete\":"+item.incomplete+",\"deleted\":"+item.deleted+",\"modified\":"+item.modified+",\"tags\":{");
+                    boolean firstTag = true;
+                    for (var entry : new TreeMap<>(item.tags).entrySet()) { if (!firstTag) out.write(','); firstTag = false; out.write(quote(entry.getKey())+":"+quote(entry.getValue())); }
+                    out.write("},\"members\":["); boolean firstMember = true;
+                    for (String member : item.members) { if (!firstMember) out.write(','); firstMember = false; out.write(quote(member)); }
+                    out.write("],\"geometry\":["); boolean firstLine = true;
+                    for (List<Point> line : item.geometry) { if (!firstLine) out.write(','); firstLine = false; out.write('['); boolean firstPoint = true;
+                        for (Point point : line) { if (!firstPoint) out.write(','); firstPoint = false; out.write("["+point.lon+","+point.lat+"]"); } out.write(']'); }
+                    out.write("]}");
+                }
+                out.write("]}\n");
+            }
+        }
     }
     /** Delta is descriptive, not an exhaustive ground-truth inventory. */
     public static final class Delta {
@@ -54,13 +73,12 @@ public final class ReviewOsmEvidence {
         try {
             Map<String,Item> items = new TreeMap<>();
             for (OsmPrimitive p : data.allPrimitives()) {
-                if (p.isIncomplete()) throw new IOException("Dataset contains incomplete OSM primitives; a complete snapshot cannot be written");
                 String type = p.getType().getAPIName();
                 List<String> members = new ArrayList<>();
                 if (p instanceof Way w) for (Node n : w.getNodes()) members.add("node/"+n.getUniqueId());
                 if (p instanceof Relation r) for (RelationMember m : r.getMembers()) members.add(m.getType().getAPIName()+"/"+m.getUniqueId()+"/"+m.getRole());
                 List<List<Point>> geometry = geometry(p, new HashSet<>());
-                items.put(type+"/"+p.getUniqueId(), new Item(type,p.getUniqueId(),p.isDeleted(),p.isModified(),p.isIncomplete(),Map.copyOf(p.getKeys()),List.copyOf(members),geometry));
+                items.put(type+"/"+p.getUniqueId(), new Item(type,p.getUniqueId(),p.getVersion(),p.isDeleted(),p.isModified(),p.isIncomplete(),Map.copyOf(p.getKeys()),List.copyOf(members),geometry));
             }
             List<Extent> bounds = new ArrayList<>();
             for (Bounds b : data.getDataSourceBounds()) bounds.add(new Extent(b.getMinLon(),b.getMinLat(),b.getMaxLon(),b.getMaxLat()));
@@ -109,6 +127,7 @@ public final class ReviewOsmEvidence {
                 if (!a.tags.equals(b.tags)) kinds.add("tags");
                 if (!a.members.equals(b.members)) kinds.add("membership");
                 if (!a.geometry.equals(b.geometry)) kinds.add("geometry");
+                if (a.version != b.version) kinds.add("version_changed_origin_uncertain");
                 if (a.modified != b.modified || a.incomplete != b.incomplete) kinds.add("state");
             }
             changes.add("{\"type\":\""+x.type+"\",\"id\":"+x.id+",\"kinds\":["+kinds.stream().map(k -> "\""+k+"\"").reduce((u,v)->u+","+v).orElse("")+"]}");
@@ -127,6 +146,18 @@ public final class ReviewOsmEvidence {
                 for (int j=0;j<count;j++) addBox(boxes, interpolate(a,b,(double)j/count),interpolate(a,b,(double)(j+1)/count));
             }
         }
+    }
+    private static String quote(String value) {
+        StringBuilder b = new StringBuilder("\"");
+        for (int i=0;i<value.length();i++) { char c=value.charAt(i); switch (c) {
+            case '\\': b.append("\\\\"); break;
+            case '"': b.append("\\\""); break;
+            case '\n': b.append("\\n"); break;
+            case '\r': b.append("\\r"); break;
+            case '\t': b.append("\\t"); break;
+            default: if (c < 32) b.append(String.format(Locale.ROOT,"\\u%04x",(int)c)); else b.append(c);
+        } }
+        return b.append('"').toString();
     }
     private static Point interpolate(Point a, Point b, double t) { return new Point(a.lon+(b.lon-a.lon)*t,a.lat+(b.lat-a.lat)*t); }
     private static void addBox(List<Extent> boxes, Point a, Point b) {

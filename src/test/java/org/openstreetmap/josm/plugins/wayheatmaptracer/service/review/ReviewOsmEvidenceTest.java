@@ -25,6 +25,11 @@ class ReviewOsmEvidenceTest {
         String xml = Files.readString(dir.resolve("before.osm"));
         assertTrue(xml.contains("ref='" + w.getUniqueId() + "'"));
         assertTrue(xml.contains("id='" + r.getUniqueId() + "'"));
+        var parsed = org.openstreetmap.josm.io.OsmReader.parseDataSet(Files.newInputStream(dir.resolve("before.osm")), null);
+        assertEquals(1, parsed.getRelations().size());
+        assertTrue(parsed.getRelations().iterator().next().isDeleted());
+        baseline.writeIncompleteJson(dir.resolve("sidecar.json"));
+        assertTrue(Files.readString(dir.resolve("sidecar.json")).contains("way/" + w.getUniqueId() + "/part"));
         a.setCoor(new LatLon(49.0002, 16));
         Node added = new Node(new LatLon(49.002, 16.002)); data.addPrimitive(added);
         var current = ReviewOsmEvidence.capture(data, dir.resolve("after.osm"));
@@ -49,8 +54,12 @@ class ReviewOsmEvidenceTest {
         var other = ReviewOsmEvidence.capture(new DataSet(),dir.resolve("other.osm"));
         assertThrows(IllegalArgumentException.class, () -> ReviewOsmEvidence.compare(before,other));
     }
-    @Test void rejectsIncompleteInsteadOfSilentlyDroppingIt() {
+    @Test void recordsIncompleteReferencesInSidecar() throws Exception {
         DataSet data = new DataSet(); data.addPrimitive(new Node(456));
-        assertThrows(java.io.IOException.class, () -> ReviewOsmEvidence.capture(data,dir.resolve("incomplete.osm")));
+        var snapshot = ReviewOsmEvidence.capture(data,dir.resolve("incomplete.osm"));
+        snapshot.writeIncompleteJson(dir.resolve("incomplete.json"));
+        assertTrue(Files.readString(dir.resolve("incomplete.json")).contains("456"));
+        var parsed = org.openstreetmap.josm.io.OsmReader.parseDataSet(Files.newInputStream(dir.resolve("incomplete.osm")), null);
+        assertNotNull(parsed);
     }
 }
