@@ -51,7 +51,15 @@ unavailable in the ordinary panel.
 - [ ] The maintainer confirms the viewport workflow with their own open
   layers. Record those mapper observations separately from synthetic tests.
 
-## Resume
+## Next RC after the RC4 field recordings
+
+The [RC5 field detection and release plan](../../../docs/superpowers/plans/2026-12-10-g011-rc5-field-detection.md)
+starts from published RC4 (`86b283a5`). Its current milestone is planning.
+Use it for short mapped-track matches, busy scans, faint-line sensitivity
+and GitHub prerelease qualification. The notes below record the earlier
+viewport rollout.
+
+## Earlier viewport rollout
 
 1. Read the design, plan and latest ledger from `codex/g011-integration`
    in `build/worktrees/g011-integration`. Recheck the branch tip, worktree
