@@ -85,8 +85,7 @@ class HighwayReviewDialogTest {
         for (int width : List.of(200, 260, 440)) {
             panel.setSize(width, 420);
             layoutTree(panel);
-            for (String action : List.of("Verify OSM coverage", "Scan this view", "Explain map centre",
-                    "Clear marks in view", "Clear all marks", "Previous", "Next", "Ignore", "Done", "To review")) {
+            for (String action : List.of("Verify OSM coverage", "Scan this view", "Previous", "Next", "Ignore", "Done", "To review")) {
                 var button = findButton(panel, action);
                 assertTrue(button.getWidth() >= button.getPreferredSize().width,
                         () -> action + " clipped at dock width " + width);
@@ -97,6 +96,7 @@ class HighwayReviewDialogTest {
     @Test void distancesKeepTheirOwnCaptionAndUnitAndFiltersNameTheirControl() {
         var panel = new HighwayReviewDialog.Panel(new Recording(),
                 new org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanOptions(25, 7));
+        findButton(panel, "Settings & details").doClick(0);
         for (int width : List.of(200, 260, 440)) {
             panel.setSize(width, 420);
             layoutTree(panel);
@@ -125,6 +125,47 @@ class HighwayReviewDialogTest {
             assertTrue(panel.coverageMode.getWidth() >= panel.coverageMode.getPreferredSize().width,
                     "Every coverage choice must fit at dock width " + width);
         }
+    }
+
+    @Test void shortDockStartsWithFindingsAndOpensDetailsOnDemand() {
+        var panel = new HighwayReviewDialog.Panel(new Recording(),
+                new org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanOptions(25, 7));
+        panel.liveControls(true, true, false, "");
+        for (int width : List.of(260, 320)) {
+            panel.setSize(width, 230);
+            layoutTree(panel);
+            assertTrue(panel.rows.getHeight() >= 30, "Findings must have usable space in a short dock");
+            assertTrue(findButton(panel, "Settings & details").isVisible());
+            assertFalse(findButton(panel, "Back to findings").getParent().isVisible());
+
+        }
+        findButton(panel, "Settings & details").doClick(0);
+        layoutTree(panel);
+        assertTrue(findButton(panel, "Back to findings").getParent().isVisible());
+        findButton(panel, "Back to findings").doClick(0);
+        layoutTree(panel);
+        assertTrue(panel.rows.getHeight() >= 30);
+    }
+
+    @Test void activeScanLeavesSpaceForFindingsInShortDockWithLargeButtons() {
+        var empty = new Footprint(new Area());
+        var panel = new HighwayReviewDialog.Panel(new Recording(),
+                new org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanOptions(25, 7));
+        panel.liveControls(true, true, false, "");
+        panel.update(new View(Optional.empty(), ScanState.SCANNING, Failure.NONE, ReviewTilePreparation.State.IDLE,
+                ReviewTilePreparation.Reason.NONE, empty, empty, empty, empty, empty, Map.of(), false,
+                List.of(), List.of(), Optional.empty(), new Actions(false, true, true, false, false, false)));
+        for (String action : List.of("Scan this view", "Cancel scan", "Verify OSM coverage", "Settings & details",
+                "Next", "Previous", "Ignore", "Done", "To review")) {
+            var button = findButton(panel, action);
+            button.setFont(button.getFont().deriveFont(16f));
+        }
+        panel.scanProgress(52);
+        panel.setSize(320, 230);
+        layoutTree(panel);
+        assertTrue(panel.rows.getParent().getHeight() >= 40, "Keep at least two rows visible during the scan");
+        var bar = child(panel, javax.swing.JProgressBar.class, b -> b.isVisible());
+        assertEquals("Scanning: 52%", bar.getString());
     }
 
     private static javax.swing.JButton findButton(java.awt.Container parent, String text) {

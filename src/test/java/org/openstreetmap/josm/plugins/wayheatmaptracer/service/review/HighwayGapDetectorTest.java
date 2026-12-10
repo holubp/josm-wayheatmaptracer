@@ -24,12 +24,14 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScan
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanInput.ScanSource;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanInput.TileIdentity;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanResult.Coverage;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanResult.RidgeDecision;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.CancellationToken;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileAddress;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileGeneration;
 
 class HighwayGapDetectorTest {
     private static final ReviewScanOptions STANDARD = new ReviewScanOptions(20, 6);
+    private static final ReviewScanOptions SIDE_BAND_OPTIONS = new ReviewScanOptions(20, 7);
 
     @Test void locationInspectionDistinguishesMappedShortMissingAndUnassessed() {
         Scene scene = new Scene(0, 0);
@@ -41,9 +43,9 @@ class HighwayGapDetectorTest {
         int reads = scene.readCalls;
         var registration = new ReviewRasterRegistration("EPSG:3857", 0, 0);
         var mapped = registration.toMap(result);
-        double lon = Scene.lon(scene.originX);
+        double lon = scene.lon(scene.originX);
         java.util.function.DoubleFunction<String> at = y ->
-                mapped.explain(lon, Scene.lat(scene.originY - y / scene.pitch), STANDARD);
+                mapped.explain(lon, scene.lat(scene.originY - y / scene.pitch), STANDARD);
         assertTrue(at.apply(21).contains("follows a mapped highway"), at.apply(21));
         assertTrue(at.apply(0).contains("Reporting requires 20.0 m"), at.apply(0));
         assertTrue(at.apply(-21).startsWith("Missing way."), at.apply(-21));
@@ -95,6 +97,95 @@ class HighwayGapDetectorTest {
 
         scene.ridge(-1, -3, 1, -3, .90, 1.2);
         assertPortion(scene.scan(), Reason.SUSPICIOUS_DEVIATION, 24, 35);
+    }
+
+    @Test void dominantBroadMappedTraceDoesNotFlagAnAttachedWeakSideband() {
+        for (double phase : new double[] {0, .35, .65}) {
+            Scene scene = nativeSideband(phase, .39);
+            scene.broadRidge(-35, 35, 3.8, 11.6);
+            var result = scene.scan(SIDE_BAND_OPTIONS);
+            assertTrue(portions(result).isEmpty(), () -> "Phase " + phase + ": "
+                    + portions(result).stream().map(SupportedPortion::reason).toList());
+            assertTrue(scene.contains(result, Coverage.ASSESSED, 0, 12));
+            // The narrow sideband is resolved at this phase. At other phases the
+            // native samples may have too little lateral contrast to form a ridge.
+            if (phase == .35) assertEquals(Optional.of(RidgeDecision.SHADOWED), scene.decision(result, 0, 12));
+        }
+    }
+
+    @Test void nearFlatAlignedCoreTakesPrecedenceOverAnIsolatedLateralPeakTest() {
+        Scene scene = nativeSideband(.35, .39);
+        scene.paint(-35, -11.8, 35, 11.8, (x, y) -> {
+            double distance = Math.abs(y);
+            if (distance <= 3.5) return 1 - .02 * distance;
+            if (distance <= 5.3) return .93 - .2 * (distance - 3.5);
+            return .57 * Math.max(0, (11.8 - distance) / 6.5);
+        });
+        var result = scene.scan(SIDE_BAND_OPTIONS);
+        assertTrue(portions(result).isEmpty(), portions(result).toString());
+        assertEquals(Optional.of(RidgeDecision.SHADOWED), scene.decision(result, 0, 12));
+    }
+
+    @Test void weakSecondaryTraceWithAClearValleyIsStillMissingBesideABroadMappedTrace() {
+        for (double phase : new double[] {0, .35, .65}) {
+            Scene scene = nativeSideband(phase, .39);
+            scene.broadRidge(-35, 35, 3.8, 7.8);
+            assertPortion(scene.scan(SIDE_BAND_OPTIONS), Reason.MISSING_WAY, 36, 58);
+        }
+    }
+
+    @Test void strongSecondaryTraceWithAClearValleyIsMissingBesideABroadMappedTrace() {
+        for (double phase : new double[] {0, .35, .65}) {
+            Scene scene = nativeSideband(phase, .92);
+            scene.broadRidge(-35, 35, 3.8, 7.8);
+            assertPortion(scene.scan(SIDE_BAND_OPTIONS), Reason.MISSING_WAY, 36, 58);
+        }
+    }
+
+    @Test void aComparableSideBandRemainsAReviewFindingWithoutEvidenceOfAWeakShoulder() {
+        Scene scene = nativeSideband(.35, .92);
+        scene.broadRidge(-35, 35, 3.8, 11.6);
+        var result = scene.scan(SIDE_BAND_OPTIONS);
+        assertFalse(portions(result).isEmpty());
+        assertFalse(scene.decision(result, 0, 12).filter(RidgeDecision.SHADOWED::equals).isPresent());
+    }
+
+    @Test void aDeepValleyFartherFromTheSidebandStillSeparatesTheTwoTraces() {
+        Scene scene = nativeSideband(.35, .39);
+        scene.broadRidge(-35, 35, 3.8, 4.2);
+        scene.paint(-27, 7.4, 27, 12, (x, y) -> y >= 7.4 && y <= 12 ? .21 : 0);
+        assertPortion(scene.scan(SIDE_BAND_OPTIONS), Reason.MISSING_WAY, 36, 58);
+    }
+
+    @Test void sameWeakTraceWithoutTheBroadMappedTraceIsStillADeviation() {
+        for (double phase : new double[] {0, .35, .65}) {
+            assertPortion(nativeSideband(phase, .39).scan(SIDE_BAND_OPTIONS), Reason.SUSPICIOUS_DEVIATION, 36, 58);
+        }
+    }
+
+    @Test void aBrightCrossingDoesNotExplainTheWeakDisplacedLine() {
+        Scene scene = nativeSideband(.35, .39);
+        scene.paint(-8, -18, 8, 7, (x, y) -> y >= -18 && y <= 7
+                ? Math.max(0, Math.min(1, (8 - Math.abs(x)) / 4))
+                : 0);
+        assertPortion(scene.scan(SIDE_BAND_OPTIONS), Reason.SUSPICIOUS_DEVIATION, 36, 58);
+    }
+
+    @Test void uniformOnRoadGlowDoesNotExplainTheWeakDisplacedLine() {
+        Scene scene = nativeSideband(.35, .39);
+        scene.flatBand(-70, 70, -67, 8.5);
+        assertPortion(scene.scan(SIDE_BAND_OPTIONS), Reason.SUSPICIOUS_DEVIATION, 36, 58);
+    }
+
+    @Test void unknownCoverageBetweenTheBroadCoreAndSideBandCannotSupportAClassification() {
+        Scene scene = nativeSideband(.35, .39);
+        scene.broadRidge(-35, 35, 3.8, 11.6);
+        scene.hole = scene.box(-27, 3, 27, 3.8);
+        var result = scene.scan(SIDE_BAND_OPTIONS);
+        assertTrue(portions(result).isEmpty(), portions(result).toString());
+        assertTrue(scene.contains(result, Coverage.UNKNOWN_IMAGERY, 0, 12));
+        assertFalse(scene.contains(result, Coverage.ASSESSED, 0, 12));
+        assertTrue(scene.decision(result, 0, 12).isEmpty());
     }
 
     @Test void alternatingOnRoadCentresDoNotFormAnIndependentLine() {
@@ -363,7 +454,7 @@ class HighwayGapDetectorTest {
 
     @Test void anUnusedPreparedTileStillHasItsFrozenIdentityRead() {
         Scene scene = displaced(30, 9);
-        scene.extraUnused = new ManagedTileAddress("all", "hot", Scene.ZOOM, Scene.TILE_X + 7, scene.tileY);
+        scene.extraUnused = new ManagedTileAddress("all", "hot", scene.zoom, scene.tileX + 7, scene.tileY);
         scene.changed = scene.extraUnused;
         var result = scene.scan();
         assertTrue(result.areas().isEmpty());
@@ -412,7 +503,7 @@ class HighwayGapDetectorTest {
 
     @Test void nativePixelsTooCoarseToResolveTheComparisonAreUnassessed() {
         int zoom = 13;
-        var source = new ScanSource(Scene.SOURCE.scope(), Scene.SOURCE.generation(), "hot", zoom);
+        var source = Scene.source(zoom);
         var address = new ManagedTileAddress("all", "hot", zoom, 1 << (zoom - 1), 1 << (zoom - 1));
         var identity = new TileIdentity(source, address, "a".repeat(64));
         var region = new Footprint(new Area(new Rectangle2D.Double(.001, -.002, .002, .001)));
@@ -468,6 +559,13 @@ class HighwayGapDetectorTest {
         return scene;
     }
 
+    private static Scene nativeSideband(double pixelPhase, double strength) {
+        Scene scene = new Scene(50, pixelPhase, 15);
+        scene.road(1, -40, 0, 40, 0);
+        scene.ridge(-24, 12, 24, 12, strength, 2.4);
+        return scene;
+    }
+
     private static void assertPortion(ReviewScanResult result, Reason reason, double low, double high) {
         var portions = portions(result);
         assertEquals(1, portions.size(), portions.toString());
@@ -481,15 +579,12 @@ class HighwayGapDetectorTest {
     }
 
     private static final class Scene implements PreparedRasterReader {
-        private static final int ZOOM = 17;
         private static final int TILE = 512;
         private static final double CIRCUMFERENCE = 40_075_016.6856;
-        private static final double GRID = (1L << ZOOM) * (double) TILE;
-        private static final int TILE_X = 1 << (ZOOM - 1);
-        private static final ScanSource SOURCE = new ScanSource(
-                new ReviewScanInput.FeatureScope("synthetic", "review", "all"),
-                new ManagedTileGeneration(1), "hot", ZOOM);
+        final int zoom;
+        final int tileX;
         final int tileY;
+        final double grid;
         final double originX;
         final double originY;
         final double pitch;
@@ -511,15 +606,22 @@ class HighwayGapDetectorTest {
         boolean extraTilesPrepared;
 
         Scene(double latitude, double pixelPhase) {
+            this(latitude, pixelPhase, 17);
+        }
+
+        Scene(double latitude, double pixelPhase, int zoom) {
+            this.zoom = zoom;
+            tileX = 1 << (zoom - 1);
+            grid = (1L << zoom) * (double) TILE;
             double sin = Math.sin(Math.toRadians(latitude));
-            double worldY = GRID * (.5 - Math.log((1 + sin) / (1 - sin)) / (4 * Math.PI));
+            double worldY = grid * (.5 - Math.log((1 + sin) / (1 - sin)) / (4 * Math.PI));
             tileY = (int) Math.round(worldY / TILE);
-            originX = TILE_X * TILE + pixelPhase;
+            originX = tileX * TILE + pixelPhase;
             originY = tileY * TILE + pixelPhase;
-            pitch = CIRCUMFERENCE * Math.cos(Math.toRadians(lat(tileY * TILE))) / GRID;
+            pitch = CIRCUMFERENCE * Math.cos(Math.toRadians(lat(tileY * TILE))) / grid;
             for (int y = tileY - 1; y <= tileY; y++) {
-                for (int x = TILE_X - 1; x <= TILE_X; x++) {
-                    tiles.put(new ManagedTileAddress("all", "hot", ZOOM, x, y),
+                for (int x = tileX - 1; x <= tileX; x++) {
+                    tiles.put(new ManagedTileAddress("all", "hot", zoom, x, y),
                             new BufferedImage(TILE, TILE, BufferedImage.TYPE_INT_RGB));
                 }
             }
@@ -545,10 +647,16 @@ class HighwayGapDetectorTest {
             paint(west, south, east, north, (x, y) -> x >= west && x < east && y >= south && y < north ? 1 : 0);
         }
 
+        void broadRidge(double west, double east, double coreHalfWidth, double outerHalfWidth) {
+            paint(west, -outerHalfWidth, east, outerHalfWidth, (x, y) -> x >= west && x <= east
+                    ? Math.max(0, Math.min(1, (outerHalfWidth - Math.abs(y)) / (outerHalfWidth - coreHalfWidth)))
+                    : 0);
+        }
+
         private void paint(double west, double south, double east, double north, Signal signal) {
             for (int iy = (int) Math.floor(originY - north / pitch); iy <= (int) (originY - south / pitch); iy++) {
                 for (int ix = (int) Math.floor(originX + west / pitch); ix <= (int) (originX + east / pitch); ix++) {
-                    BufferedImage image = tiles.get(new ManagedTileAddress("all", "hot", ZOOM, ix / TILE, iy / TILE));
+                    BufferedImage image = tiles.get(new ManagedTileAddress("all", "hot", zoom, ix / TILE, iy / TILE));
                     int pixel = (int) Math.round(255 * signal.value((ix + .5 - originX) * pitch,
                             (originY - iy - .5) * pitch));
                     int old = image.getRGB(ix % TILE, iy % TILE) & 255;
@@ -566,6 +674,7 @@ class HighwayGapDetectorTest {
         }
 
         ReviewScanResult scan(ReviewScanOptions options, HighwayGapDetector detector) {
+            ScanSource source = source(zoom);
             Area downloaded = box(-72, -69, 72, 69);
             downloaded.subtract(hole);
             Area unknownImagery = new Area();
@@ -577,7 +686,7 @@ class HighwayGapDetectorTest {
             }
             var outside = new ArrayList<ManagedTileAddress>();
             for (int i = 0; i < unpreparedTiles; i++) {
-                var address = new ManagedTileAddress("all", "hot", ZOOM, TILE_X + 3 + 2 * i, tileY);
+                var address = new ManagedTileAddress("all", "hot", zoom, tileX + 3 + 2 * i, tileY);
                 outside.add(address);
                 double west = lon(address.x() * TILE);
                 double east = lon((address.x() + 1) * TILE);
@@ -596,20 +705,20 @@ class HighwayGapDetectorTest {
             Map<ManagedTileAddress, TileIdentity> manifest = new LinkedHashMap<>();
             for (var address : addresses) {
                 if (!unknown.contains(address)) {
-                    manifest.put(address, new TileIdentity(SOURCE, address, "a".repeat(64)));
+                    manifest.put(address, new TileIdentity(source, address, "a".repeat(64)));
                 }
             }
             if (extraTilesPrepared) {
-                for (var address : outside) manifest.put(address, new TileIdentity(SOURCE, address, "a".repeat(64)));
+                for (var address : outside) manifest.put(address, new TileIdentity(source, address, "a".repeat(64)));
             }
             Footprint empty = new Footprint(new Area());
             var eligible = new java.util.LinkedHashSet<>(addresses);
             eligible.addAll(outside);
             if (extraUnused != null) {
                 eligible.add(extraUnused);
-                manifest.put(extraUnused, new TileIdentity(SOURCE, extraUnused, "a".repeat(64)));
+                manifest.put(extraUnused, new TileIdentity(source, extraUnused, "a".repeat(64)));
             }
-            var input = new ReviewScanInput(SOURCE, options, new Footprint(downloaded), new Footprint(assessable),
+            var input = new ReviewScanInput(source, options, new Footprint(downloaded), new Footprint(assessable),
                     new Footprint(unknownImagery), empty, empty, empty,
                     Optional.of(support == null ? HighwayGapDetector.comparisonSupport(options) : support),
                     roads, eligible, manifest, "synthetic");
@@ -628,6 +737,11 @@ class HighwayGapDetectorTest {
             return footprint.area().contains(lon(originX + x / pitch), lat(originY - y / pitch));
         }
 
+        Optional<RidgeDecision> decision(ReviewScanResult result, double x, double y) {
+            return result.ridges().nearest(lon(originX + x / pitch), lat(originY - y / pitch))
+                    .map(ReviewScanResult.RidgeMeasurement::decision);
+        }
+
         @Override public Optional<TileIdentity> identify(ScanSource source, ManagedTileAddress address, CancellationToken token) {
             throw new AssertionError("detect must read the frozen digest directly");
         }
@@ -642,12 +756,17 @@ class HighwayGapDetectorTest {
                     ? Optional.empty() : Optional.of(tiles.getOrDefault(address, blank));
         }
 
-        private static double lon(double pixel) {
-            return pixel / GRID * 360 - 180;
+        private static ScanSource source(int zoom) {
+            return new ScanSource(new ReviewScanInput.FeatureScope("synthetic", "review", "all"),
+                    new ManagedTileGeneration(1), "hot", zoom);
         }
 
-        private static double lat(double pixel) {
-            return Math.toDegrees(Math.atan(Math.sinh(Math.PI * (1 - 2 * pixel / GRID))));
+        private double lon(double pixel) {
+            return pixel / grid * 360 - 180;
+        }
+
+        private double lat(double pixel) {
+            return Math.toDegrees(Math.atan(Math.sinh(Math.PI * (1 - 2 * pixel / grid))));
         }
     }
 

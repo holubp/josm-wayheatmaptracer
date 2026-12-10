@@ -655,6 +655,7 @@ public final class MissingHighwayGuiSmokeMain {
     }
 
     private static void verifyLiveFindings(Path run, HighwayReviewDialog panel, MapView map) throws Exception {
+        click(panel, "Settings & details");
         edt(() -> {
             setCoverageOverlay(panel, "Unverified OSM");
             require(overlayColor(map, LiveScene.OSM_HOLE, new Color(50, 120, 255, 80), 0)
@@ -670,6 +671,7 @@ public final class MissingHighwayGuiSmokeMain {
             setCoverageOverlay(panel, "Off");
             return null;
         });
+        click(panel, "Back to findings");
         passed(run, Check.LIVE_COVERAGE_HOLE_AND_MISSING_TILE);
 
         var robot = new Robot();
@@ -698,8 +700,11 @@ public final class MissingHighwayGuiSmokeMain {
     }
 
     private static void setCoverageOverlay(HighwayReviewDialog panel, String mode) {
-        descendants(panel, JComboBox.class).stream().filter(combo -> combo.getItemCount() > 0
-                && "Off".equals(combo.getItemAt(0))).findFirst().orElseThrow().setSelectedItem(mode);
+        var combo = descendants(panel, JComboBox.class).stream().filter(c -> c.getItemCount() > 0
+                && "Off".equals(c.getItemAt(0))).findFirst().orElseThrow();
+        combo.scrollRectToVisible(new Rectangle(0, 0, combo.getWidth(), combo.getHeight()));
+        require(combo.isShowing() && !combo.getVisibleRect().isEmpty(), "Coverage selector is not visible");
+        combo.setSelectedItem(mode);
     }
 
     private static boolean overlayColor(MapView map, LatLon location, Color color, int tolerance) {
@@ -978,6 +983,7 @@ public final class MissingHighwayGuiSmokeMain {
     }
 
     private static void confirmReset(HighwayReviewDialog panel, String action, String scope, int count) throws Exception {
+        click(panel, "Settings & details");
         var control = edt(() -> {
             var reset = button(panel, action);
             int x = reset.getWidth() / 2;
@@ -1002,6 +1008,7 @@ public final class MissingHighwayGuiSmokeMain {
             pane.setValue(JOptionPane.OK_OPTION);
             return null;
         });
+        click(panel, "Back to findings");
     }
 
     private static ExistingShortcut reserveNext(AtomicInteger calls) {
@@ -1049,12 +1056,17 @@ public final class MissingHighwayGuiSmokeMain {
     private static MapView map() { return MainApplication.getMap().mapView; }
 
     private static void selectAll(HighwayReviewDialog panel) throws Exception {
+        click(panel, "Settings & details");
         edt(() -> {
-            descendants(panel, JComboBox.class).stream()
-                    .filter(combo -> combo.getItemCount() == 4 && "All".equals(combo.getItemAt(1)))
-                    .findFirst().orElseThrow().setSelectedIndex(1);
+            var combo = descendants(panel, JComboBox.class).stream()
+                    .filter(c -> c.getItemCount() == 4 && "All".equals(c.getItemAt(1)))
+                    .findFirst().orElseThrow();
+            combo.scrollRectToVisible(new Rectangle(0, 0, combo.getWidth(), combo.getHeight()));
+            require(combo.isShowing() && !combo.getVisibleRect().isEmpty(), "Finding filter is not visible");
+            combo.setSelectedIndex(1);
             return null;
         });
+        click(panel, "Back to findings");
     }
 
     private static void clickRow(Robot robot, HighwayReviewDialog panel, Predicate<String> matches) throws Exception {
@@ -1160,7 +1172,7 @@ public final class MissingHighwayGuiSmokeMain {
     private static void click(Container parent, String text) throws Exception {
         edt(() -> {
             var button = button(parent, text);
-            require(button.isEnabled(), "Button unavailable: " + text);
+            require(button.isShowing() && button.isEnabled(), "Button unavailable: " + text);
             button.doClick(0);
             return null;
         });

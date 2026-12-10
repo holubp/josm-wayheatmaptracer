@@ -321,6 +321,11 @@ and click Scan again to include it.
 
 **Missing way** identifies a sustained ridge with no plausible mapped
 highway, or a separate ridge where the nearby highway has its own support.
+The map comparison uses ways tagged `highway=*`. A mapped Nordic ski piste
+carrying only ski-route and piste tags can still appear as a missing highway.
+Beside a strong trace centred on a mapped highway, a faint side band needs
+a sustained dark gap to count as a separate path. **Explain map centre**
+can identify a weak band that the scanner set aside.
 **Suspicious deviations** identify a sustained displaced ridge that may
 correspond to the mapped highway. Click a finding to centre the map. Ctrl-click
 to add or remove individual areas, or Shift-click to select a range. The map
@@ -328,7 +333,9 @@ fits the selected areas together. Select one area to mark it. **Ignore**,
 **Done**, and **To review** update geographic marks for the current session.
 The review leaves OSM data and Undo/Redo history intact.
 
-Under **Scan thresholds**, both settings show ground metres beside the value.
+Open **Settings & details** for the scan thresholds, coverage, map-centre
+inspector and status resets. **Back to findings** returns to the list.
+Both scan thresholds show ground metres beside the value.
 **Minimum trace length** defaults to
 25 m of supported length along one linked trace outside a plausible mapped
 highway. The scanner can bridge a small interruption, but the gap contributes

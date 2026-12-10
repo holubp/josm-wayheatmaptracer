@@ -22,7 +22,7 @@ public record ReviewScanResult(List<ReviewArea> areas, Map<Coverage, Footprint> 
         Optional<RidgeMeasurement> nearest(double lon, double lat);
     }
 
-    public enum RidgeDecision { MATCHED, SHORT, MISSING, DEVIATION }
+    public enum RidgeDecision { MATCHED, SHORT, MISSING, DEVIATION, SHADOWED }
     public record RidgeMeasurement(RidgeDecision decision, double supportedMetres) { }
 
     /** Explain this point using only the coverage and measurements from the completed scan. */
@@ -40,8 +40,9 @@ public record ReviewScanResult(List<ReviewArea> areas, Map<Coverage, Footprint> 
         if (!contains(Coverage.ASSESSED, lon, lat)) return "This point is outside the assessed scan area.";
         return ridges.nearest(lon, lat).map(note -> switch (note.decision()) {
             case MATCHED -> "A nearby heatmap line follows a mapped highway within the " + metres(options.highwayToleranceMetres()) + " tolerance.";
+            case SHADOWED -> "A stronger heatmap trace follows the mapped highway here. The weaker side band has insufficient evidence of a separate path.";
             case SHORT -> "Only " + metres(note.supportedMetres()) + " of supported line on this stretch. Reporting requires " + metres(options.minimumOutsideLengthMetres()) + ".";
-            case MISSING -> "Missing way. " + metres(note.supportedMetres()) + " of supported heatmap line qualifies here. Check the list filter for marked areas.";
+            case MISSING -> "Missing way. " + metres(note.supportedMetres()) + " of heatmap line lacks a matching highway. The scan compares against OSM ways tagged highway=*.";
             case DEVIATION -> "Suspicious deviation. " + metres(note.supportedMetres()) + " of supported line runs outside the highway tolerance here.";
         }).orElse("Assessed. No linked heatmap line was measured within 5 m of this point. Faint, broad or interrupted marks may be visible here.");
     }

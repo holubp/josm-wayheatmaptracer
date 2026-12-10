@@ -61,6 +61,11 @@ public final class HighwayGapDetector {
     private static final double MIN_COMPARISON_OVERLAP_METRES = 6;
     private static final double MIN_GROUP_OVERLAP_METRES = 8;
     private static final double GROUP_DIRECTION = Math.cos(Math.toRadians(18));
+    private static final double BROAD_CORE_HALF_WIDTH_METRES = 1.5;
+    private static final double BROAD_CORE_FLAT_FRACTION = .90;
+    private static final double BROAD_CORE_DOMINANCE = 2;
+    private static final double SEPARATE_VALLEY_FRACTION = .40;
+    private static final int MAX_SEPARATION_PROBES = 128;
     private final int cachedTiles;
 
     public HighwayGapDetector() {
@@ -758,13 +763,13 @@ public final class HighwayGapDetector {
     private record RoadNode(double left, double top, double right, double bottom, int start, int end,
             RoadNode first, RoadNode second) { }
 
-    private enum Evidence { EXPLAINED, MISSING, DEVIATION, UNKNOWN }
+    private enum Evidence { EXPLAINED, MISSING, DEVIATION, SHADOWED, UNKNOWN }
 
     private record OnRoadPeak(double x, double y, double strength) { }
 
-    private record OnRoad(OnRoadPeak peak, boolean available) {
-        private static final OnRoad BLANK = new OnRoad(null, true);
-        private static final OnRoad UNAVAILABLE = new OnRoad(null, false);
+    private record OnRoad(OnRoadPeak peak, Evidence evidence, boolean broad) {
+        private static final OnRoad BLANK = new OnRoad(null, Evidence.DEVIATION, false);
+        private static final OnRoad UNAVAILABLE = new OnRoad(null, Evidence.UNKNOWN, false);
     }
 
     private record RidgeEdge(RidgePoint a, RidgePoint b, double x, double y, double dx, double dy,
@@ -987,35 +992,36 @@ public final class HighwayGapDetector {
 
     private static void classifyAlongRoad(List<RidgeEdge> edges, Evidence[] labels, int start, int end,
             Raster raster, ReviewScanOptions options, CancellationToken token) {
-        int independentStart = start;
+        int supportStart = start;
         double overlap = 0;
-        OnRoadPeak previousPeak = null;
+        OnRoad previous = OnRoad.BLANK;
         for (int i = start; i < end; i++) {
             check(token);
             RidgeEdge edge = edges.get(i);
             OnRoad onRoad = onRoad(edge, raster, options);
-            double advance = previousPeak == null || onRoad.peak == null ? 0
-                    : onRoadAdvance(previousPeak, onRoad.peak, edges.get(i - 1), edge, raster);
+            // A broad core and a narrow peak must each establish their own sustained overlap.
+            double advance = previous.peak == null || onRoad.peak == null || previous.broad != onRoad.broad ? 0
+                    : onRoadAdvance(previous.peak, onRoad.peak, edges.get(i - 1), edge, raster);
             if (advance <= 0 || !Double.isFinite(advance)) {
-                rejectShortOnRoadRun(labels, independentStart, i, overlap);
-                independentStart = i;
+                rejectShortOnRoadRun(labels, supportStart, i, overlap);
+                supportStart = i;
                 overlap = 0;
             }
-            if (!onRoad.available || Double.isNaN(advance)) {
+            if (onRoad.evidence == Evidence.UNKNOWN || Double.isNaN(advance)) {
                 labels[i] = Evidence.UNKNOWN;
-                independentStart = i + 1;
-                previousPeak = null;
+                supportStart = i + 1;
+                previous = OnRoad.BLANK;
             } else if (onRoad.peak == null) {
                 labels[i] = Evidence.DEVIATION;
-                independentStart = i + 1;
-                previousPeak = null;
+                supportStart = i + 1;
+                previous = OnRoad.BLANK;
             } else {
-                labels[i] = Evidence.MISSING;
+                labels[i] = onRoad.evidence;
                 overlap += advance;
-                previousPeak = onRoad.peak;
+                previous = onRoad;
             }
         }
-        rejectShortOnRoadRun(labels, independentStart, end, overlap);
+        rejectShortOnRoadRun(labels, supportStart, end, overlap);
     }
 
     private static void rejectShortOnRoadRun(Evidence[] labels, int start, int end, double overlap) {
@@ -1081,8 +1087,12 @@ public final class HighwayGapDetector {
         double shoulderRadius = radius + PROFILE_METRES / edge.pitch;
         double westX = road.x - nx * shoulderRadius, westY = road.y - ny * shoulderRadius;
         double eastX = road.x + nx * shoulderRadius, eastY = road.y + ny * shoulderRadius;
-        if (!raster.frame.containsSegment(raster.available, westX, westY, eastX, eastY)
-                || !Double.isFinite(raster.sample(westX, westY)) || !Double.isFinite(raster.sample(eastX, eastY))) {
+        if (!raster.frame.containsSegment(raster.available, westX, westY, eastX, eastY)) {
+            return OnRoad.UNAVAILABLE;
+        }
+        double westShoulder = raster.sample(westX, westY);
+        double eastShoulder = raster.sample(eastX, eastY);
+        if (!Double.isFinite(westShoulder) || !Double.isFinite(eastShoulder)) {
             return OnRoad.UNAVAILABLE;
         }
         for (int i = 0; i < profile.length; i++) {
@@ -1090,6 +1100,8 @@ public final class HighwayGapDetector {
             profile[i] = raster.sample(road.x + nx * offset, road.y + ny * offset);
             if (!Double.isFinite(profile[i])) return OnRoad.UNAVAILABLE;
         }
+        OnRoad broad = broadOnRoad(edge, raster, nx, ny, radius, profile[steps], Math.max(westShoulder, eastShoulder));
+        if (broad != OnRoad.BLANK) return broad;
         OnRoadPeak best = null;
         for (int i = 1; i + 1 < profile.length; i++) {
             double peak = profile[i];
@@ -1113,7 +1125,68 @@ public final class HighwayGapDetector {
                 best = new OnRoadPeak(x, y, peak);
             }
         }
-        return best == null ? OnRoad.BLANK : new OnRoad(best, true);
+        return best == null ? OnRoad.BLANK : new OnRoad(best, Evidence.MISSING, false);
+    }
+
+    /**
+     * A saturated mapped band may have a wide core and no unique peak. Its position is
+     * supported at the road foot when a native-resolved, nearly flat core straddles
+     * it and both shoulders decline. The longitudinal overlap check still applies.
+     */
+    private static OnRoad broadOnRoad(RidgeEdge edge, Raster raster, double nx, double ny, double radius,
+            double centre, double shoulder) {
+        double coreRadius = Math.max(1, BROAD_CORE_HALF_WIDTH_METRES / edge.pitch);
+        double prominence = Math.max(MIN_DIP, centre * .24);
+        if (coreRadius > radius || centre < MIN_PEAK || centre - shoulder < prominence) {
+            return OnRoad.BLANK;
+        }
+        RoadHit road = edge.road;
+        double first = raster.sample(road.x - nx * coreRadius, road.y - ny * coreRadius);
+        double second = raster.sample(road.x + nx * coreRadius, road.y + ny * coreRadius);
+        if (!Double.isFinite(first) || !Double.isFinite(second)) return OnRoad.UNAVAILABLE;
+        double core = Math.min(centre, Math.min(first, second));
+        double top = Math.max(centre, Math.max(first, second));
+        if (core < Math.max(MIN_PEAK, top * BROAD_CORE_FLAT_FRACTION) || core - shoulder < prominence) {
+            return OnRoad.BLANK;
+        }
+        double weakPeak = Math.min(core, Math.min(edge.a.strength, edge.b.strength));
+        Evidence evidence = sidebandSeparation(edge, raster, weakPeak,
+                core >= BROAD_CORE_DOMINANCE * Math.max(edge.a.strength, edge.b.strength));
+        return switch (evidence) {
+            case MISSING, SHADOWED -> new OnRoad(new OnRoadPeak(road.x, road.y, centre), evidence, true);
+            case UNKNOWN -> OnRoad.UNAVAILABLE;
+            default -> OnRoad.BLANK;
+        };
+    }
+
+    /** A faint but independent line has a deep valley at least one source pixel wide. */
+    private static Evidence sidebandSeparation(RidgeEdge edge, Raster raster, double weakerPeak, boolean dominantCore) {
+        double dx = edge.road.x - edge.x, dy = edge.road.y - edge.y;
+        double separation = Math.hypot(dx, dy);
+        int intervals = Math.max(4, Math.min(MAX_SEPARATION_PROBES, (int) Math.ceil(separation * 4)));
+        // A capped scan that skips more than half a native pixel cannot rule out a resolvable valley.
+        if (separation / intervals > .5) return Evidence.DEVIATION;
+        if (!raster.frame.containsSegment(raster.available, edge.x, edge.y, edge.road.x, edge.road.y)) {
+            return Evidence.UNKNOWN;
+        }
+        double lowThreshold = weakerPeak * SEPARATE_VALLEY_FRACTION;
+        double firstLow = Double.NaN;
+        boolean separated = false;
+        for (int step = 1; step < intervals; step++) {
+            double fraction = (double) step / intervals;
+            double distance = fraction * separation;
+            double intensity = raster.sample(edge.x + dx * fraction, edge.y + dy * fraction);
+            if (!Double.isFinite(intensity)) return Evidence.UNKNOWN;
+            if (intensity > lowThreshold) {
+                firstLow = Double.NaN;
+            } else if (Double.isNaN(firstLow)) {
+                firstLow = distance;
+            } else if (distance - firstLow >= 1) {
+                separated = true;
+            }
+        }
+        if (separated) return Evidence.MISSING;
+        return dominantCore ? Evidence.SHADOWED : Evidence.DEVIATION;
     }
 
     private static void markUnknownComparison(MeasuredPath path, Frame frame, ScanCoverage coverage,
@@ -1163,9 +1236,15 @@ public final class HighwayGapDetector {
                 if ((end & 255) == 0) check(token);
             }
             if (label != Evidence.UNKNOWN) {
-                RidgeDecision decision = label == Evidence.EXPLAINED ? RidgeDecision.MATCHED :
-                        length < options.minimumOutsideLengthMetres() ? RidgeDecision.SHORT :
-                        label == Evidence.MISSING ? RidgeDecision.MISSING : RidgeDecision.DEVIATION;
+                RidgeDecision decision = switch (label) {
+                    case EXPLAINED -> RidgeDecision.MATCHED;
+                    case SHADOWED -> RidgeDecision.SHADOWED;
+                    case MISSING -> length < options.minimumOutsideLengthMetres() ? RidgeDecision.SHORT
+                            : RidgeDecision.MISSING;
+                    case DEVIATION -> length < options.minimumOutsideLengthMetres() ? RidgeDecision.SHORT
+                            : RidgeDecision.DEVIATION;
+                    case UNKNOWN -> throw new AssertionError();
+                };
                 notes.record(edges, i, end, decision, length);
             }
             if ((label == Evidence.MISSING || label == Evidence.DEVIATION)

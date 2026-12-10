@@ -1,6 +1,7 @@
 package org.openstreetmap.josm.plugins.wayheatmaptracer.ui;
 
 import java.awt.BorderLayout;
+import java.awt.CardLayout;
 import java.awt.Component;
 import java.awt.Dimension;
 import java.awt.FlowLayout;
@@ -154,6 +155,9 @@ public final class HighwayReviewDialog extends ToggleDialog {
         private final Operations operations;
         private final JLabel preparation = new WrappingLabel();
         private final JLabel scanState = new WrappingLabel();
+        private final JLabel compactStatus = new JLabel();
+        private final CardLayout cards = new CardLayout();
+        private final JPanel cardPanel = new JPanel(cards);
         private final JLabel coverage = new WrappingLabel();
         private final JLabel scope = new WrappingLabel();
         private final JLabel permission = new WrappingLabel();
@@ -183,6 +187,7 @@ public final class HighwayReviewDialog extends ToggleDialog {
         private boolean live;
         private boolean hasLayer;
         private boolean verifying;
+        private String liveNoticeText = "";
         final JComboBox<String> coverageMode = new JComboBox<>();
 
         Panel(Operations operations, ReviewScanOptions options) {
@@ -204,7 +209,7 @@ public final class HighwayReviewDialog extends ToggleDialog {
             thresholds.add(distanceField("Minimum trace length", minimum, "Along the trace"));
             thresholds.add(distanceField("Highway tolerance", tolerance, "Sideways from road"));
             controls.add(thresholds);
-            controls.add(buttonRow(cancelPreparation, cancelScan));
+            controls.add(buttonRow(cancelPreparation));
             JComboBox<String> filter = new JComboBox<>(new String[]{"To review", "All", "Ignored", "Done"});
             controls.add(labelledField("Show findings", filter, filter));
             coverageMode.addItem("Off");
@@ -236,38 +241,52 @@ public final class HighwayReviewDialog extends ToggleDialog {
             var legend = new WrappingLabel();
             legend.setText("Magenta marks a missing way, cyan a deviation, amber the review area and blue the chosen coverage overlay.");
             controls.add(legend);
+            for (Component child : controls.getComponents())
+                if (child instanceof JComponent component) component.setAlignmentX(LEFT_ALIGNMENT);
             coverageMode.addActionListener(e -> updateCoverage());
             var secondary = new JScrollPane(controls);
             secondary.setHorizontalScrollBarPolicy(ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER);
             secondary.setPreferredSize(new Dimension(0, 100));
             secondary.setMinimumSize(new Dimension(0, 28));
 
+            JButton details = new JButton("Settings & details");
+            JButton back = new JButton("Back to findings");
+            JPanel detailPage = new JPanel(new BorderLayout());
+            detailPage.add(back, BorderLayout.NORTH);
+            detailPage.add(secondary, BorderLayout.CENTER);
+            details.addActionListener(e -> cards.show(cardPanel, "details"));
+            back.addActionListener(e -> cards.show(cardPanel, "findings"));
+
             JPanel header = new JPanel();
             header.setLayout(new BoxLayout(header, BoxLayout.Y_AXIS));
-            header.add(buttonRow(prepare, scan));
-            header.add(buttonRow(verify));
+            header.add(buttonRow(prepare, scan, cancelScan));
+            header.add(buttonRow(verify, details));
+            header.add(compactStatus);
             verify.setToolTipText("Verify downloaded OSM coverage for the current map view.");
             verify.setVisible(false);
-            verify.getParent().setVisible(false);
+
             liveNotice.setVisible(false);
+            cancelScan.setVisible(false);
             progress.setStringPainted(true);
             progress.setVisible(false);
             header.add(progress);
-            add(header, BorderLayout.NORTH);
+            for (Component child : header.getComponents())
+                if (child instanceof JComponent component) component.setAlignmentX(LEFT_ALIGNMENT);
 
             var findings = new JScrollPane(rows);
             findings.setMinimumSize(new Dimension(0, 38));
-            var split = new JSplitPane(JSplitPane.VERTICAL_SPLIT, secondary, findings);
-            split.setResizeWeight(.45);
-            split.setContinuousLayout(true);
-            split.setBorder(null);
-            add(split, BorderLayout.CENTER);
+            JPanel findingsPage = new JPanel(new BorderLayout());
+            findingsPage.add(header, BorderLayout.NORTH);
+            findingsPage.add(findings, BorderLayout.CENTER);
+            cardPanel.add(findingsPage, "findings");
+            cardPanel.add(detailPage, "details");
+            add(cardPanel, BorderLayout.CENTER);
             JPanel actions = new JPanel();
             actions.setLayout(new BoxLayout(actions, BoxLayout.Y_AXIS));
             JButton previous = new JButton("Previous"), next = new JButton("Next");
             actions.add(buttonRow(previous, next));
             actions.add(buttonRow(ignored, done, reopen));
-            add(actions, BorderLayout.SOUTH);
+            findingsPage.add(actions, BorderLayout.SOUTH);
             prepare.addActionListener(e -> operations.prepare()); cancelPreparation.addActionListener(e -> operations.cancelPreparation());
             scan.addActionListener(e -> operations.scan());
             verify.addActionListener(e -> operations.verifyOsmCoverage());
@@ -434,7 +453,11 @@ public final class HighwayReviewDialog extends ToggleDialog {
                     }
                 }
             };
-            for (JButton button : buttons) row.add(button);
+            for (JButton button : buttons) {
+                var margin = button.getMargin();
+                if (margin != null) button.setMargin(new java.awt.Insets(margin.top, 5, margin.bottom, 5));
+                row.add(button);
+            }
             return row;
         }
         private static JPanel distanceField(String caption, JSpinner spinner, String meaning) {
@@ -522,7 +545,7 @@ public final class HighwayReviewDialog extends ToggleDialog {
             prepare.setVisible(!live);
             preparation.setVisible(!live);
             cancelPreparation.setVisible(!live);
-            verify.getParent().setVisible(live);
+
             verify.setVisible(live);
             verify.setEnabled(live && hasLayer && !verifying);
             scan.setText(live ? "Scan this view" : "Scan for missing paths");
@@ -530,6 +553,7 @@ public final class HighwayReviewDialog extends ToggleDialog {
             clearArea.setText(live ? "Clear marks in view" : "Clear area marks");
             clearArea.setToolTipText(live ? "Clear session marks in the last scanned view." : "Clear marks in the downloaded area.");
             clearAll.setToolTipText(live ? "Clear every mark made in this session." : "Clear all saved marks.");
+            liveNoticeText = notice;
             liveNotice.setText(notice.isEmpty() ? "" : "<html>" + escape(notice) + "</html>");
             liveNotice.setVisible(live && !notice.isEmpty());
             if (currentView != null) updateStatus(currentView);
@@ -561,6 +585,12 @@ public final class HighwayReviewDialog extends ToggleDialog {
                     return text.append("</html>").toString();
                 }).orElse("Source unavailable"));
             }
+            String summary = live ? liveScanText(view) : "Scan: " + view.scanState();
+            if (live && !hasLayer) summary = "Open an editable OSM data layer.";
+            if (live && summary.isEmpty()) summary = liveNoticeText;
+            compactStatus.setText(summary);
+            compactStatus.setToolTipText(summary);
+            compactStatus.setVisible(!summary.isEmpty() && view.scanState() != ScanState.SCANNING);
             String prepCoverage = view.preparationState() == org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewTilePreparation.State.CHECKING_LOCAL
                     ? "checking" : (view.preparationUncovered().area().isEmpty() ? "none" : "present");
             coverage.setText(coverageText(view, prepCoverage, live));
@@ -569,6 +599,7 @@ public final class HighwayReviewDialog extends ToggleDialog {
             cancelPreparation.setEnabled(view.preparationState().active());
             scan.setEnabled(live ? hasLayer : actions.canScan());
             cancelScan.setEnabled(actions.canCancelScan() || live && verifying);
+            cancelScan.setVisible(cancelScan.isEnabled());
             boolean canMark = view.selectedRows().size() == 1 && actions.canMarkSelected();
             ignored.setEnabled(canMark);
             done.setEnabled(canMark);
