@@ -444,6 +444,12 @@ public final class MissingHighwayGuiSmokeMain {
                 if (!preexisting) passed(run, Check.LIVE_STOCK_DOWNLOAD_AND_MANAGED_DISPLAY);
 
                 var beforeFirstScan = liveQueries(api);
+                if (!preexisting) {
+                    click(panel, "Settings & details");
+                    click(panel, "Start recording");
+                    await("recording baseline ready", () -> button(panel, "Save review ZIP…").isEnabled());
+                    click(panel, "Back to findings");
+                }
                 assertBareScanDoesNotRepaint(map, panel);
                 var afterFirstScan = liveQueries(api);
                 require(afterFirstScan.equals(beforeFirstScan), "Unverified Scan made a request: " + beforeFirstScan + " -> " + afterFirstScan);
@@ -517,6 +523,12 @@ public final class MissingHighwayGuiSmokeMain {
                     passed(run, Check.LIVE_VERIFY_PREEXISTING_DOWNLOAD);
                 } else {
                     passed(run, Check.LIVE_EDIT_LAYER_AND_HISTORY_UNCHANGED);
+                    // This is a new, intentional mapper edit, made after the review-only assertions.
+                    edt(() -> {
+                        dataset.addPrimitive(new Node(new LatLon(LiveScene.MISSING.lat(), LiveScene.MISSING.lon())));
+                        return null;
+                    });
+                    saveFieldRecording(run, panel);
                 }
             } finally {
                 var loaded = plugin;
@@ -691,6 +703,15 @@ public final class MissingHighwayGuiSmokeMain {
         clickRow(robot, panel, row -> normalize(row).contains("missing way"));
         await("selected Missing way highlighted the separate ridge", () -> selected(panel, "Missing way")
                 && overlayColor(map, LiveScene.MISSING, Color.MAGENTA, 6));
+        click(panel, "Settings & details");
+        SwingUtilities.invokeLater(() -> button(panel, "Label selected finding…").doClick(0));
+        await("field label dialog", () -> showingDialog("Label finding for debug ZIP").isPresent());
+        edt(() -> {
+            var labeling = showingDialog("Label finding for debug ZIP").orElseThrow();
+            descendants(labeling, JOptionPane.class).get(0).setValue(JOptionPane.OK_OPTION);
+            return null;
+        });
+        click(panel, "Back to findings");
         click(panel, "Next");
         await("Next selected and highlighted the displaced ridge", () -> selected(panel, SUSPICIOUS_DEVIATIONS)
                 && overlayColor(map, LiveScene.DEVIATION, Color.CYAN, 6));
@@ -702,6 +723,40 @@ public final class MissingHighwayGuiSmokeMain {
         click(panel, "Done");
         await("session Done", () -> rowTexts(panel).stream().anyMatch(row ->
                 normalize(row).contains("missing way") && status(row, "Done")));
+    }
+
+    private static Optional<JDialog> showingDialog(String title) {
+        return Arrays.stream(Window.getWindows()).filter(JDialog.class::isInstance).map(JDialog.class::cast)
+                .filter(d -> d.isShowing() && title.equals(d.getTitle())).findFirst();
+    }
+
+    private static void saveFieldRecording(Path run, HighwayReviewDialog panel) throws Exception {
+        Path target = run.resolve("generated-review-session.zip").toAbsolutePath();
+        click(panel, "Settings & details");
+        SwingUtilities.invokeLater(() -> button(panel, "Save review ZIP…").doClick(0));
+        String title = "Save private missing-highway review ZIP";
+        await("private review ZIP chooser", () -> showingDialog(title).isPresent());
+        edt(() -> {
+            var chooser = descendants(showingDialog(title).orElseThrow(), javax.swing.JFileChooser.class).get(0);
+            chooser.setSelectedFile(target.toFile());
+            chooser.approveSelection();
+            return null;
+        });
+        await("private review ZIP saved", () -> Files.isRegularFile(target));
+        try (var zip = new java.util.zip.ZipFile(target.toFile())) {
+            for (String required : List.of("session.json", "baseline/before.osm", "edited/after.osm",
+                    "edited/changes.json", "tile-activity.json"))
+                require(zip.getEntry(required) != null, "Recording missing " + required);
+            var session = jakarta.json.Json.createReader(zip.getInputStream(zip.getEntry("session.json"))).readObject();
+            require(session.getJsonArray("scans").size() >= 3, "Missing individual scans");
+            require(session.getJsonArray("annotations").getJsonObject(0).getString("label")
+                    .equals("EXISTING_HIGHWAY_CLOSE_ENOUGH"), "No no-edit annotation");
+            require(zip.stream().anyMatch(e -> e.getName().endsWith("/map-result.json")), "No registered findings");
+            require(zip.stream().anyMatch(e -> e.getName().endsWith(".png")), "No actual local raster");
+            String delta = new String(zip.getInputStream(zip.getEntry("edited/changes.json")).readAllBytes(),
+                    java.nio.charset.StandardCharsets.UTF_8);
+            require(delta.contains("local_addition"), "Missing mapper edit");
+        }
     }
 
     private static void setCoverageOverlay(HighwayReviewDialog panel, String mode) {

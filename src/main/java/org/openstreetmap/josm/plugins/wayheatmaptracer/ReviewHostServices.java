@@ -129,8 +129,8 @@ record ReviewHostServices(TileFetchCoordinator coordinator, ReviewSourceCapabili
         return coverage.plan(captured.editLayer(), captured.display().viewport(), token);
     }
 
-    ReviewOsmCoverage.Result verify(ReviewOsmCoverage.Plan plan, CancellationToken token) {
-        return coverage.verify(plan, token);
+    ReviewOsmCoverage.Result verify(ReviewOsmCoverage.Plan plan, CancellationToken token, ReviewOsmCoverage.ReadObserver observer) {
+        return coverage.verify(plan, token, observer);
     }
 
     Optional<ReviewOsmCoverage.ValidatedReceipt> validateVerification(LiveView captured, ReviewOsmCoverage.Result result,

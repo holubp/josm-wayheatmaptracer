@@ -28,6 +28,10 @@ public final class HighwayReviewDialog extends ToggleDialog {
         default void prepare() { }
         default void cancelPreparation() { }
         default void scan() { }
+        default void startRecording() { }
+        default void saveRecording() { }
+        default void discardRecording() { }
+        default void labelFinding() { }
         default void verifyOsmCoverage() { }
         default void cancelScan() { }
         default void hidden() { }
@@ -73,6 +77,10 @@ public final class HighwayReviewDialog extends ToggleDialog {
 
     /** Publish scan progress for the current scan. */
     public void scanProgress(int percent) { panel.scanProgress(percent); }
+
+    public void recordingControls(boolean canStart, boolean canSave, boolean canLabel, String notice) {
+        panel.recordingControls(canStart, canSave, canLabel, notice);
+    }
 
     public void liveControls(boolean live, boolean hasLayer, boolean verifying, String notice) {
         panel.liveControls(live, hasLayer, verifying, notice);
@@ -165,6 +173,12 @@ public final class HighwayReviewDialog extends ToggleDialog {
         private final JProgressBar progress = new JProgressBar(0, 100);
         private final JLabel inspection = new WrappingLabel();
         private final JButton inspect = new JButton("Explain map centre");
+        private final JLabel recordingNotice = new WrappingLabel();
+        private final JPanel recordingPanel = new JPanel();
+        private final JButton startRecording = new JButton("Start recording");
+        private final JButton saveRecording = new JButton("Save review ZIP…");
+        private final JButton discardRecording = new JButton("End recording");
+        private final JButton labelFinding = new JButton("Label selected finding…");
         private final JButton verify = new JButton("Verify OSM coverage");
         private final JButton prepare = new JButton("Prepare imagery");
         private final JButton cancelPreparation = new JButton("Cancel preparation");
@@ -200,6 +214,18 @@ public final class HighwayReviewDialog extends ToggleDialog {
             minimum.setToolTipText("Minimum supported length along one linked trace outside the highway tolerance, in ground metres. Small bridged gaps add no length.");
             tolerance.setToolTipText("A trace following a highway within this sideways distance counts as mapped. Measured in ground metres.");
             controls.add(liveNotice);
+            recordingPanel.setLayout(new BoxLayout(recordingPanel, BoxLayout.Y_AXIS));
+            recordingPanel.setBorder(BorderFactory.createTitledBorder("Local debug recording"));
+            recordingPanel.add(recordingNotice);
+            recordingPanel.add(buttonRow(startRecording));
+            recordingPanel.add(buttonRow(labelFinding));
+            recordingPanel.add(buttonRow(saveRecording, discardRecording));
+            recordingPanel.setVisible(false);
+            controls.add(recordingPanel);
+            startRecording.addActionListener(e -> operations.startRecording());
+            saveRecording.addActionListener(e -> operations.saveRecording());
+            discardRecording.addActionListener(e -> operations.discardRecording());
+            labelFinding.addActionListener(e -> operations.labelFinding());
             controls.add(preparation);
             controls.add(scanState);
             controls.add(scope);
@@ -533,7 +559,16 @@ public final class HighwayReviewDialog extends ToggleDialog {
             };
         }
 
+        void recordingControls(boolean canStart, boolean canSave, boolean canLabel, String notice) {
+            recordingNotice.setText(notice);
+            startRecording.setVisible(canStart);
+            saveRecording.setEnabled(canSave);
+            discardRecording.setEnabled(canSave);
+            labelFinding.setEnabled(canLabel);
+        }
+
         void liveControls(boolean mode, boolean layer, boolean verifyingCoverage, String notice) {
+            recordingPanel.setVisible(mode);
             if (live != mode) {
                 coverageMode.setSelectedIndex(0);
                 live = mode;

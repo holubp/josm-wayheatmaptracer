@@ -15,6 +15,12 @@ The 2014 correspondence concerned use of heatmap tiles in JOSM for editing. In 2
 
 ## First use
 
+The optional missing-highway debug recording is an explicit local save by the mapper
+for diagnosing the OSM editing workflow. It copies the locally available scan inputs
+and cached original tiles near annotated findings and edits. The mapper chooses the
+ZIP destination and whether to transfer it privately. Use generated recordings in
+public tests. The recorder makes no imagery requests.
+
 Show this once when the mapper first enables managed Strava imagery. **Continue** records the acknowledgement locally across plugin upgrades. **Cancel** leaves activation unconfirmed and makes no activation request. The acknowledgement records the mapper's purpose and grants no additional provider capabilities.
 
 > I’m using the Strava Global Heatmap to review or edit OpenStreetMap. I’ll check each suggestion before changing the map.

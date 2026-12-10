@@ -164,7 +164,7 @@ public class WayHeatmapTracerPlugin extends Plugin {
             if (frame == null) throw new IllegalStateException("Sample map frame unavailable");
             detachReviewHost();
             reviewFrame = frame;
-            reviewHost = new HighwayReviewHost(frame, services, sample);
+            reviewHost = new HighwayReviewHost(frame, services, sample, getPluginInformation().version);
             reviewAction.setEnabled(true);
             frame.mapView.zoomTo(new org.openstreetmap.josm.data.Bounds(ReviewSample.point((1<<15)+2,80,411), ReviewSample.point((1<<15)+4,432,101)));
             reviewHost.open();
@@ -186,7 +186,7 @@ public class WayHeatmapTracerPlugin extends Plugin {
         if (frame != null) {
             ReviewHostServices services = reviewServices == null
                     ? ReviewHostServices.production(tileCoordinator) : reviewServices;
-            reviewHost = new HighwayReviewHost(frame, services);
+            reviewHost = new HighwayReviewHost(frame, services, null, getPluginInformation().version);
             reviewFrame = frame;
             reviewAction.setEnabled(true);
         }

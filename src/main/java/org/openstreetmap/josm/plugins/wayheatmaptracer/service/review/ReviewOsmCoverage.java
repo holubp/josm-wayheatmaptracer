@@ -177,6 +177,15 @@ public final class ReviewOsmCoverage {
 
     /** The only network entry point. The successful responses are read and compared off the editor. */
     public Result verify(Plan plan, CancellationToken token) {
+        return verify(plan, token, null);
+    }
+
+    @FunctionalInterface
+    public interface ReadObserver {
+        void observe(Bounds bounds, String stage, Throwable error);
+    }
+
+    public Result verify(Plan plan, CancellationToken token, ReadObserver observer) {
         var issues = new ArrayList<>(plan.issues);
         Area verified = new Area();
         for (var request : plan.requests) {
@@ -187,13 +196,17 @@ public final class ReviewOsmCoverage {
                 problem = Reason.WRONG_SERVER;
             } else {
                 try {
+                    if (observer != null) observer.observe(bounds, "requested", null);
                     DataSet response = downloader.read(plan.server, new Bounds(bounds), token);
+                    if (observer != null) observer.observe(bounds, "received", null);
                     check(token);
                     problem = Objects.equals(plan.server, currentServer())
                             ? reconcile(plan.local, request, response, token) : Reason.WRONG_SERVER;
                 } catch (ApiChangedException changed) {
+                    if (observer != null) observer.observe(bounds, "api-changed", changed);
                     problem = Reason.WRONG_SERVER;
                 } catch (OsmTransferException failure) {
+                    if (observer != null) observer.observe(bounds, "transfer-failed", failure);
                     check(token);
                     problem = Reason.TRANSFER_FAILED;
                 }

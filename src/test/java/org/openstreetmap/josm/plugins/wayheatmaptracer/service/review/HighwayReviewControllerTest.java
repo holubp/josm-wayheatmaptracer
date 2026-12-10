@@ -738,7 +738,8 @@ class HighwayReviewControllerTest {
                 quiescent.add(outcome);
             }
         });
-        try (var background = java.util.concurrent.Executors.newSingleThreadExecutor()) {
+        var background = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try {
             var pending = background.submit(workers.removeFirst());
             try {
                 assertTrue(entered.await(5, TimeUnit.SECONDS));
@@ -755,6 +756,8 @@ class HighwayReviewControllerTest {
             assertEquals(List.of(new ReviewScanEvidence.Outcome(ScanState.CANCELLED, Failure.NONE, false, true)),
                     quiescent);
             assertEquals(1, immediate.size());
+        } finally {
+            background.shutdownNow();
         }
     }
 

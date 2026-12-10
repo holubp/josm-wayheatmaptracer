@@ -337,6 +337,34 @@ fits the selected areas together. Select one area to mark it. **Ignore**,
 **Done**, and **To review** update geographic marks for the current session.
 The review leaves OSM data and Undo/Redo history intact.
 
+**Record a case for debugging.** In **Settings & details**, click **Start recording**
+before editing. Wait for **Recording**, then scan as many views as needed in the
+same OSM layer. Each attempt keeps its own footprint, thresholds, coverage,
+and results, including views with no findings. You can draw missing ways or
+adjust existing ones in that layer. The ZIP compares the layer before and
+after. Unmarked areas are unknown, and the examples need not be exhaustive.
+
+If a **Missing way** finding follows an existing highway, select the finding
+and open **Settings & details → Label selected finding…**. Choose **Existing
+highway is close enough** or **Existing highway needs moving**. You can also
+select the OSM way and tick the box to link its ID. Labelling works without
+changing the map. **Ignore** and **Done** are progress marks for your own review.
+
+Click **Save review ZIP…** before closing JOSM. If a scan appears stuck,
+save it **while it is stuck**, before cancelling or restarting. The export
+runs on a separate worker. It records the scan's last observed phase, progress,
+worker stack, available exception frames and local tile activity. **End recording**
+removes the temporary capture. You can save again to a new filename before ending.
+Each recording accepts 32 scan attempts. If the panel reports that limit,
+save the ZIP and start a fresh recording.
+
+The ZIP contains both OSM snapshots, observed edits, optional labels, the
+scan-time imagery available to the recorder, and cached imagery near examples.
+Its manifests identify missing tiles, unverified OSM coverage and any capture
+limits. The plugin cannot reconstruct earlier JOSM network traffic. Recording
+and saving make no imagery requests. Share the file privately: it contains real
+map locations, edits and imagery.
+
 Open **Settings & details** for the scan thresholds, coverage, map-centre
 inspector and status resets. **Back to findings** returns to the list.
 Both scan thresholds show ground metres beside the value.
