@@ -156,6 +156,26 @@ public final class HighwayReviewController implements AutoCloseable {
     public interface Detector {
         ReviewScanResult detect(ReviewScanInput input, PreparedRasterReader reader, CancellationToken token,
                                 IntConsumer progress);
+
+        default ReviewScanResult detect(ReviewScanInput input, PreparedRasterReader reader, CancellationToken token,
+                IntConsumer progress, ReviewScanEvidence evidence) {
+            return detect(input, reader, token, progress);
+        }
+    }
+
+    private static Detector liveDetector() {
+        var implementation = new HighwayGapDetector();
+        return new Detector() {
+            @Override public ReviewScanResult detect(ReviewScanInput input, PreparedRasterReader reader,
+                    CancellationToken token, IntConsumer progress) {
+                return implementation.detect(input, reader, token, progress);
+            }
+
+            @Override public ReviewScanResult detect(ReviewScanInput input, PreparedRasterReader reader,
+                    CancellationToken token, IntConsumer progress, ReviewScanEvidence evidence) {
+                return implementation.detect(input, reader, token, progress, evidence::ridge);
+            }
+        };
     }
 
     private static final Footprint EMPTY = new Footprint(new Area());
@@ -213,7 +233,7 @@ public final class HighwayReviewController implements AutoCloseable {
                 (context, sourceReader, token) -> ReviewScanSnapshot.capture((OsmDataLayer) context.layerKey(),
                         context.source().orElseThrow(), context.options(), sourceReader, token, context.provenance(),
                         HighwayGapDetector.comparisonSupport(context.options())),
-                new HighwayGapDetector()::detect, stores, worker, owner, listener);
+                liveDetector(), stores, worker, owner, listener);
     }
 
     public HighwayReviewController(Preparation preparation, ReviewSourceCapabilities.Resolver resolver,
@@ -371,15 +391,29 @@ public final class HighwayReviewController implements AutoCloseable {
      */
     public void requestLiveScan(Context clicked, ReviewRasterRegistration registration, Snapshotter capture,
             BooleanSupplier stillCurrent, BooleanSupplier publicationCurrent, DataSet dataset) {
-        if (closed) return;
-        var liveInput = new LiveInput(registration, capture, stillCurrent, publicationCurrent, dataset);
-        setLiveContext(clicked);
-        stopScan(ScanState.IDLE, Failure.NONE);
+        requestLiveScan(clicked, registration, capture, stillCurrent, publicationCurrent, dataset, null);
+    }
+
+    /** Starts a live scan and, when supplied, writes evidence to the recording's private scan directory. */
+    public void requestLiveScan(Context clicked, ReviewRasterRegistration registration, Snapshotter capture,
+            BooleanSupplier stillCurrent, BooleanSupplier publicationCurrent, DataSet dataset,
+            ReviewScanEvidence.Recording recording) {
+        var recordingAttempt = recording == null ? null : new RecordingAttempt(recording);
+        if (closed) {
+            if (recordingAttempt != null) recordingAttempt.resolve(ScanState.CANCELLED, Failure.NONE, false);
+            return;
+        }
+        var liveInput = new LiveInput(registration, capture, stillCurrent, publicationCurrent, dataset, recordingAttempt);
         try {
+            setLiveContext(clicked);
+            stopScan(ScanState.IDLE, Failure.NONE);
+            if (recordingAttempt != null) recordingAttempt.phase("opening-local-raster-lease");
             current = new Attempt(clicked, new CancellationToken(), reader.openScan(clicked.source().orElseThrow()), liveInput);
             startScan(current);
         } catch (RuntimeException unavailable) {
+            if (recordingAttempt != null) recordingAttempt.problem("accepting-scan", unavailable);
             stopScan(ScanState.FAILED, Failure.SNAPSHOT_FAILED);
+            if (recordingAttempt != null) recordingAttempt.resolve(ScanState.FAILED, Failure.SNAPSHOT_FAILED, false);
             emit();
         }
     }
@@ -419,18 +453,20 @@ public final class HighwayReviewController implements AutoCloseable {
         scanState = ScanState.SCANNING;
         emit();
         progressListener.accept(0);
+        if (attempt.recording() != null) attempt.recording().phase("scan-queued");
         try {
             worker.execute(() -> {
                 boolean queued = false;
                 try {
                     if (attempt.token().isCancelled()) return;
-                    Outcome outcome = runScan(attempt);
+                    Outcome outcome = runWithEvidence(attempt);
                     queued = post(() -> finishScan(attempt, outcome));
                 } finally {
                     if (!queued) attempt.lease().close();
                 }
             });
         } catch (RejectedExecutionException exception) {
+            if (attempt.recording() != null) attempt.recording().problem("queueing-scan", exception);
             finishScan(attempt, Outcome.failed(Failure.WORKER_UNAVAILABLE));
         }
     }
@@ -445,14 +481,44 @@ public final class HighwayReviewController implements AutoCloseable {
         emit();
     }
 
-    private Outcome runScan(Attempt attempt) {
+    private Outcome runWithEvidence(Attempt attempt) {
+        var recording = attempt.recording();
+        if (recording == null) return runScan(attempt, null);
+        if (!recording.begin()) return Outcome.cancelled();
+        recording.phase("worker-started");
+        ReviewScanEvidence evidence = null;
+        try {
+            evidence = new ReviewScanEvidence(recording.target.directory(), attempt.token());
+        } catch (IOException | RuntimeException unavailable) {
+            recording.problem("opening-evidence", unavailable);
+        }
+        try {
+            Outcome outcome = runScan(attempt, evidence);
+            if (evidence != null) evidence.summary(attempt.live().registration(), attempt.context().downloaded(),
+                    outcome.state(), outcome.failure());
+            return outcome;
+        } finally {
+            if (evidence != null) {
+                evidence.close();
+                if (evidence.problem() != null) recording.problem("writing-evidence", evidence.problem());
+            }
+            recording.phase("worker-stopped");
+            recording.workerStopped(evidence != null && evidence.written());
+        }
+    }
+
+    private Outcome runScan(Attempt attempt, ReviewScanEvidence evidence) {
         Context frozen = attempt.context();
         ScanSource source = frozen.source().orElseThrow();
         PreparedRasterReader inputReader = attempt.lease();
+        var recording = attempt.recording();
         ReviewScanInput input;
+        if (recording != null) recording.phase("capturing-input");
         try {
             var capture = attempt.live() == null ? snapshotter : attempt.live().snapshotter();
-            input = capture.capture(frozen, inputReader, attempt.token());
+            input = capture.capture(frozen, evidence == null ? inputReader : evidence.observe(inputReader), attempt.token());
+            if (recording != null) recording.phase(input.tileManifest().isEmpty() ? "no-identified-tiles" : "tiles-identified");
+            if (evidence != null) evidence.input(input);
             if (!input.source().equals(source) || !input.options().equals(frozen.options())
                     || attempt.live() == null && (!input.eligibleAddresses().equals(frozen.requiredAddresses())
                     || !sameFootprint(input.downloaded(), frozen.downloaded()))) return Outcome.failed(Failure.CONTEXT_CHANGED);
@@ -461,21 +527,37 @@ public final class HighwayReviewController implements AutoCloseable {
                         || !entry.getKey().equals(entry.getValue().address())) return Outcome.failed(Failure.CHANGED_IMAGERY);
             }
         } catch (CancellationException exception) {
+            if (evidence != null) evidence.discardAllOriginals();
             return Outcome.cancelled();
         } catch (ReviewScanSnapshot.CapacityException exception) {
+            if (recording != null) recording.problem("capturing-input", exception);
+            if (evidence != null) evidence.discardAllOriginals();
             return Outcome.failed(Failure.CAPACITY);
         } catch (ReviewScanSnapshot.CoordinateSupportException exception) {
+            if (recording != null) recording.problem("capturing-input", exception);
+            if (evidence != null) evidence.discardAllOriginals();
             return Outcome.failed(Failure.UNSUPPORTED_COORDINATES);
         } catch (RuntimeException exception) {
+            if (recording != null) recording.problem("capturing-input", exception);
+            if (evidence != null) evidence.discardAllOriginals();
             return Outcome.failed(Failure.SNAPSHOT_FAILED);
         }
         if (attempt.live() == null && input.tileManifest().isEmpty()) {
             return new Outcome(ScanState.NO_LOCAL_IMAGERY, Failure.NONE, null, null);
         }
+        if (recording != null) recording.phase("detector-started");
         try {
-            var result = detector.detect(input, inputReader, attempt.token(), percent -> progressOwner.execute(() -> {
-                if (!closed && current == attempt && !attempt.token().isCancelled()) progressListener.accept(percent);
-            }));
+            IntConsumer report = percent -> {
+                if (recording != null) recording.progress(percent);
+                if (evidence != null) evidence.progress(percent);
+                progressOwner.execute(() -> {
+                    if (!closed && current == attempt && !attempt.token().isCancelled()) progressListener.accept(percent);
+                });
+            };
+            var result = evidence == null ? detector.detect(input, inputReader, attempt.token(), report)
+                    : detector.detect(input, inputReader, attempt.token(), report, evidence);
+            if (recording != null) recording.phase("detector-completed");
+            if (evidence != null) evidence.result("detector-result.json", result, null);
             if (result.coverage().containsKey(Coverage.CHANGED_IMAGERY)) return Outcome.failed(Failure.CHANGED_IMAGERY);
             if (result.coverage().containsKey(Coverage.CAPACITY)) return Outcome.failed(Failure.CAPACITY);
             if (attempt.live() != null) {
@@ -487,13 +569,16 @@ public final class HighwayReviewController implements AutoCloseable {
                             .stream().map(result.coverage()::get).anyMatch(mask -> mask != null && !mask.area().isEmpty());
                 ScanState state = footprint.area().isEmpty() ? ScanState.PARTIAL : input.tileManifest().isEmpty()
                         ? ScanState.NO_LOCAL_IMAGERY : partial ? ScanState.PARTIAL : ScanState.COMPLETE;
-                return new Outcome(state, Failure.NONE, footprint, registration.toMap(result));
+                var mapped = registration.toMap(result);
+                if (evidence != null) evidence.result("map-result.json", mapped, source.scope());
+                return new Outcome(state, Failure.NONE, footprint, mapped);
             }
             return new Outcome(input.tileManifest().keySet().equals(input.eligibleAddresses()) ? ScanState.COMPLETE : ScanState.PARTIAL,
                     Failure.NONE, input.downloaded(), result);
         } catch (CancellationException exception) {
             return Outcome.cancelled();
         } catch (RuntimeException exception) {
+            if (recording != null) recording.problem("detecting-and-registering", exception);
             return Outcome.failed(Failure.DETECTION_FAILED);
         }
     }
@@ -503,6 +588,7 @@ public final class HighwayReviewController implements AutoCloseable {
             attempt.lease().close();
             return;
         }
+        if (attempt.recording() != null) attempt.recording().phase("owner-received-scan");
         if (!validateLiveAttempt(attempt)) {
             emit();
             return;
@@ -527,6 +613,7 @@ public final class HighwayReviewController implements AutoCloseable {
             current = null;
             scanState = outcome.state();
             failure = outcome.failure();
+            finishRecording(attempt, scanState, failure, false);
         }
         if (failure == Failure.CHANGED_IMAGERY) forgetChangedImagery();
         if (outcome.result() != null)
@@ -539,6 +626,7 @@ public final class HighwayReviewController implements AutoCloseable {
         try {
             if (attempt.live().stillCurrent().getAsBoolean()) return true;
         } catch (RuntimeException unavailable) {
+            if (attempt.recording() != null) attempt.recording().problem("validating-scan", unavailable);
             stopScan(ScanState.FAILED, Failure.SNAPSHOT_FAILED);
             return false;
         }
@@ -552,14 +640,22 @@ public final class HighwayReviewController implements AutoCloseable {
     }
 
     private void stopScan(ScanState next, Failure reason) {
-        if (current != null) {
-            current.lease().close();
-            current.token().cancel();
+        var stopped = current;
+        if (stopped != null) {
+            stopped.lease().close();
+            stopped.token().cancel();
         }
         current = null;
         pendingPublication = null;
         scanState = next;
         failure = reason;
+        if (stopped != null) finishRecording(stopped, next == ScanState.IDLE ? ScanState.CANCELLED : next,
+                next == ScanState.IDLE ? Failure.CONTEXT_CHANGED : reason, false);
+    }
+
+    private void finishRecording(Attempt attempt, ScanState state, Failure reason, boolean committed) {
+        var recording = attempt.recording();
+        if (recording != null) recording.resolve(state, reason, committed);
     }
 
     public void setFilter(Optional<ReviewStatus> value) {
@@ -808,6 +904,9 @@ public final class HighwayReviewController implements AutoCloseable {
             return;
         }
         computingRows = input;
+        var recording = pendingPublication != null && pendingPublication.evidence() == input.evidence()
+                ? input.evidence().attempt().recording() : null;
+        if (recording != null) recording.phase("composing-result-rows");
         Optional<Row> previous = row(selection);
         AreaKey previousKey = selection;
         try {
@@ -818,12 +917,14 @@ public final class HighwayReviewController implements AutoCloseable {
                     AreaKey suggested = previous.map(prior -> survivingSelection(prior, composed)).orElse(null);
                     queued = post(() -> finishRows(input, composed, previousKey, suggested, Failure.NONE));
                 } catch (RuntimeException exception) {
+                    if (recording != null) recording.problem("composing-result-rows", exception);
                     queued = post(() -> finishRows(input, null, previousKey, null, Failure.DETECTION_FAILED));
                 } finally {
                     if (!queued && input.evidence() != null) input.evidence().attempt().lease().close();
                 }
             });
         } catch (RejectedExecutionException exception) {
+            if (recording != null) recording.problem("queueing-result-rows", exception);
             completeRows(input, null, previousKey, null, Failure.WORKER_UNAVAILABLE);
         }
     }
@@ -853,6 +954,7 @@ public final class HighwayReviewController implements AutoCloseable {
             return;
         }
         var attempt = pending.evidence().attempt();
+        if (attempt.recording() != null) attempt.recording().phase("checking-publication");
         if (!validateLiveAttempt(attempt)) return;
         var lease = attempt.lease();
         Runnable publish = () -> {
@@ -873,7 +975,10 @@ public final class HighwayReviewController implements AutoCloseable {
         } else if (current == attempt) {
             stopScan(ScanState.CANCELLED, Failure.CONTEXT_CHANGED);
             forgetChangedImagery();
-        } else lease.close();
+        } else {
+            lease.close();
+            finishRecording(attempt, scanState, Failure.NONE, true);
+        }
     }
 
     private static void publishWithDatasetReadLock(LiveInput live, Runnable publish) {
@@ -890,6 +995,7 @@ public final class HighwayReviewController implements AutoCloseable {
         try {
             return live.publicationCurrent().getAsBoolean();
         } catch (RuntimeException unavailable) {
+            if (live.recording() != null) live.recording().problem("checking-publication", unavailable);
             return false;
         }
     }
@@ -1049,7 +1155,7 @@ public final class HighwayReviewController implements AutoCloseable {
         return new Row(key(scope, area), scope, status, footprint, reasons, displayed);
     }
 
-    private static AreaKey key(FeatureScope scope, Area area) {
+    static AreaKey key(FeatureScope scope, Area area) {
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
             for (String name : List.of(scope.provider(), scope.series(), scope.activity())) {
@@ -1144,9 +1250,91 @@ public final class HighwayReviewController implements AutoCloseable {
     }
 
     private record LiveInput(ReviewRasterRegistration registration, Snapshotter snapshotter, BooleanSupplier stillCurrent,
-                             BooleanSupplier publicationCurrent, DataSet dataset) { }
+                             BooleanSupplier publicationCurrent, DataSet dataset, RecordingAttempt recording) { }
     private record Attempt(Context context, CancellationToken token,
-                           PreparedRasterReader.ScanLease lease, LiveInput live) { }
+                           PreparedRasterReader.ScanLease lease, LiveInput live) {
+        RecordingAttempt recording() { return live == null ? null : live.recording(); }
+    }
+
+    private final class RecordingAttempt {
+        private final ReviewScanEvidence.Recording target;
+        private boolean writing;
+        private boolean written;
+        private boolean delivered;
+        private ReviewScanEvidence.Outcome resolution;
+
+        private RecordingAttempt(ReviewScanEvidence.Recording target) { this.target = target; }
+
+        void phase(String stage) {
+            try {
+                target.phase(stage);
+            } catch (RuntimeException unavailable) {
+                // A recording callback must not change scan authority.
+            }
+        }
+
+        void progress(int percent) {
+            try {
+                target.progress(percent);
+            } catch (RuntimeException unavailable) {
+                // A recording callback must not change scan authority.
+            }
+        }
+
+        void problem(String stage, Throwable error) {
+            try {
+                target.problem(stage, error);
+            } catch (RuntimeException unavailable) {
+                // A recording callback must not change scan authority.
+            }
+        }
+
+        synchronized boolean begin() {
+            if (resolution != null) return false;
+            writing = true;
+            return true;
+        }
+
+        void workerStopped(boolean evidenceWritten) {
+            boolean resolved;
+            synchronized (this) {
+                written = evidenceWritten;
+                writing = false;
+                resolved = resolution != null;
+            }
+            if (resolved) {
+                try {
+                    // A scan can be cancelled by close while its worker is still writing.
+                    owner.execute(this::deliver);
+                } catch (RejectedExecutionException unavailable) {
+                    // There is no surviving owner to consume the outcome.
+                }
+            }
+        }
+
+        void resolve(ScanState state, Failure failure, boolean committed) {
+            synchronized (this) {
+                if (resolution != null) return;
+                resolution = new ReviewScanEvidence.Outcome(state, failure, committed, false);
+            }
+            deliver();
+        }
+
+        private void deliver() {
+            ReviewScanEvidence.Outcome outcome;
+            synchronized (this) {
+                if (writing || delivered || resolution == null) return;
+                delivered = true;
+                outcome = new ReviewScanEvidence.Outcome(resolution.state(), resolution.failure(),
+                        resolution.committed(), written);
+            }
+            try {
+                target.finished(outcome);
+            } catch (RuntimeException unavailable) {
+                // A recording callback must not change scan authority.
+            }
+        }
+    }
     private record Published(Attempt attempt, Footprint footprint, ReviewScanResult result) {
         Context context() { return attempt.context(); }
     }

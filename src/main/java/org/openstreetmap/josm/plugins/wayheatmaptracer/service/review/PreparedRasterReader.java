@@ -2,6 +2,7 @@ package org.openstreetmap.josm.plugins.wayheatmaptracer.service.review;
 
 import java.awt.image.BufferedImage;
 import java.util.Optional;
+import java.util.function.BiConsumer;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.CancellationToken;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileAddress;
 
@@ -9,6 +10,14 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileAddress;
 public interface PreparedRasterReader {
     Optional<ReviewScanInput.TileIdentity> identify(ReviewScanInput.ScanSource source, ManagedTileAddress address, CancellationToken token);
     Optional<BufferedImage> read(ReviewScanInput.TileIdentity identity, CancellationToken token);
+
+    /** Optionally observes the exact encoded original during the same local identify operation. */
+    default Optional<ReviewScanInput.TileIdentity> identifyOriginal(ReviewScanInput.ScanSource source,
+            ManagedTileAddress address, CancellationToken token,
+            BiConsumer<ReviewScanInput.TileIdentity, byte[]> observer) {
+        return identify(source, address, token);
+    }
+
 
     /**
      * Opens the reader held from scan capture until owner-thread publication or abandonment.
@@ -19,6 +28,12 @@ public interface PreparedRasterReader {
             @Override public Optional<ReviewScanInput.TileIdentity> identify(ReviewScanInput.ScanSource scanSource,
                     ManagedTileAddress address, CancellationToken token) {
                 return PreparedRasterReader.this.identify(scanSource, address, token);
+            }
+
+            @Override public Optional<ReviewScanInput.TileIdentity> identifyOriginal(ReviewScanInput.ScanSource scanSource,
+                    ManagedTileAddress address, CancellationToken token,
+                    BiConsumer<ReviewScanInput.TileIdentity, byte[]> observer) {
+                return PreparedRasterReader.this.identifyOriginal(scanSource, address, token, observer);
             }
 
             @Override public Optional<BufferedImage> read(ReviewScanInput.TileIdentity identity, CancellationToken token) {

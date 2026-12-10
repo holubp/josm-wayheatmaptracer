@@ -611,6 +611,98 @@ class HighwayReviewControllerTest {
         }
     }
 
+    @Test void recordedScanCopiesOnlyBoundOriginalBytesAndReportsActualPublication() throws Exception {
+        var classifier = new TileDecoderClassifier();
+        var cache = new ManagedTileCache(directory.resolve("live-tiles"), classifier);
+        byte[] original = png(256);
+        try (var coordinator = new TileFetchCoordinator((request, credentials) -> {
+            throw new AssertionError("Recording must not use transport");
+        }, cache, classifier, TileReliabilityPolicy.defaults())) {
+            coordinator.updateActiveGeneration(SOURCE.generation());
+            cache.write(cacheRequest(LEFT, TileCachePolicy.USE_CACHE), original);
+            startLiveController(new ManagedReviewRasterReader(coordinator));
+            var outcomes = new java.util.ArrayList<ReviewScanEvidence.Outcome>();
+            var registration = new ReviewRasterRegistration("EPSG:3857", 0, 0);
+            var context = context(layer, SOURCE, DOWNLOAD, 1);
+            Path spool = directory.resolve("recorded");
+            requestLive(context, registration, DOWNLOAD, Set.of(LEFT, RIGHT), Set.of(LEFT), () -> true,
+                    new DataSet(), recording(spool, outcomes));
+            workers.removeFirst().run();
+            assertTrue(outcomes.isEmpty());
+            settlePresentation();
+            assertEquals(List.of(new ReviewScanEvidence.Outcome(ScanState.PARTIAL, Failure.NONE, true, true)),
+                    outcomes);
+            try (var originals = Files.list(spool.resolve("tiles"))) {
+                var files = originals.toList();
+                assertEquals(1, files.size());
+                org.junit.jupiter.api.Assertions.assertArrayEquals(original, Files.readAllBytes(files.get(0)));
+            }
+            assertTrue(Files.readString(spool.resolve("tiles.json")).contains("not-identified"));
+            assertTrue(Files.readString(spool.resolve("scan.json")).contains("source-native"));
+
+            requestLive(context, registration, DOWNLOAD, Set.of(LEFT), Set.of(LEFT), () -> false,
+                    new DataSet(), recording(directory.resolve("stale"), outcomes));
+            runWorker();
+            assertEquals(new ReviewScanEvidence.Outcome(ScanState.CANCELLED, Failure.CONTEXT_CHANGED, false, true),
+                    outcomes.get(1));
+        }
+    }
+
+    @Test void recordingReportsQueuedCancellationAndCaptureFailureOnTheOwner() {
+        var reader = new PreparedRasterReader() {
+            @Override public Optional<TileIdentity> identify(ScanSource source, ManagedTileAddress address,
+                    CancellationToken token) { return Optional.empty(); }
+            @Override public Optional<BufferedImage> read(TileIdentity identity, CancellationToken token) {
+                return Optional.empty();
+            }
+        };
+        startLiveController(reader);
+        var order = new java.util.ArrayList<String>();
+        var outcomes = new java.util.ArrayList<ReviewScanEvidence.Outcome>();
+        var ownerThread = Thread.currentThread();
+        var registration = new ReviewRasterRegistration("EPSG:3857", 0, 0);
+        var clicked = context(layer, SOURCE, DOWNLOAD, 1);
+        var captureFailure = new IllegalStateException("private synthetic sentinel");
+        var first = directory.resolve("queued-cancelled");
+        controller.requestLiveScan(clicked, registration, (context, lease, token) -> {
+            throw new AssertionError("A cancelled queued scan must never capture input");
+        }, () -> true, () -> true, new DataSet(), recording(first, outcomes));
+        controller.cancelScan();
+        runWorker();
+        assertFalse(Files.exists(first));
+        assertEquals(new ReviewScanEvidence.Outcome(ScanState.CANCELLED, Failure.NONE, false, false), outcomes.get(0));
+
+        var failed = directory.resolve("snapshot-failed");
+        controller.requestLiveScan(clicked, registration, (context, lease, token) -> {
+            throw captureFailure;
+        }, () -> true, () -> true, new DataSet(), new ReviewScanEvidence.Recording() {
+            @Override public Path directory() { return failed; }
+            @Override public void phase(String stage) { order.add(stage); }
+            @Override public void problem(String stage, Throwable error) {
+                assertTrue(error == captureFailure);
+                order.add(stage + "-problem");
+            }
+            @Override public void finished(ReviewScanEvidence.Outcome outcome) {
+                assertTrue(Thread.currentThread() == ownerThread);
+                outcomes.add(outcome);
+                order.add("recording-finished");
+            }
+        });
+        runWorker();
+        assertEquals(new ReviewScanEvidence.Outcome(ScanState.FAILED, Failure.SNAPSHOT_FAILED, false, true),
+                outcomes.get(1));
+        assertEquals(List.of("opening-local-raster-lease", "scan-queued", "worker-started", "capturing-input",
+                "capturing-input-problem", "worker-stopped", "owner-received-scan", "recording-finished"), order);
+    }
+
+    private static ReviewScanEvidence.Recording recording(Path path,
+            List<ReviewScanEvidence.Outcome> outcomes) {
+        return new ReviewScanEvidence.Recording() {
+            @Override public Path directory() { return path; }
+            @Override public void finished(ReviewScanEvidence.Outcome outcome) { outcomes.add(outcome); }
+        };
+    }
+
     @Test void outOfOrderLiveAttemptsAndCloseNeverPublishTheOldRows() throws Exception {
         var classifier = new TileDecoderClassifier();
         var cache = new ManagedTileCache(directory.resolve("live-tiles"), classifier);
@@ -850,6 +942,12 @@ class HighwayReviewControllerTest {
     private void requestLive(Context clicked, ReviewRasterRegistration registration, Footprint nativeBounds,
             Set<ManagedTileAddress> eligible, Set<ManagedTileAddress> displayed, java.util.function.BooleanSupplier current,
             DataSet data) {
+        requestLive(clicked, registration, nativeBounds, eligible, displayed, current, data, null);
+    }
+
+    private void requestLive(Context clicked, ReviewRasterRegistration registration, Footprint nativeBounds,
+            Set<ManagedTileAddress> eligible, Set<ManagedTileAddress> displayed, java.util.function.BooleanSupplier current,
+            DataSet data, ReviewScanEvidence.Recording recording) {
         controller.requestLiveScan(clicked, registration, (context, lease, token) -> {
             var manifest = new java.util.HashMap<ManagedTileAddress, TileIdentity>();
             Area missing = nativeBounds.area();
@@ -863,7 +961,7 @@ class HighwayReviewControllerTest {
                     new Footprint(missing), empty(), empty(), empty(),
                     Optional.of(HighwayGapDetector.comparisonSupport(options())), List.of(),
                     eligible, manifest, "detached-live-revision");
-        }, current, current, data);
+        }, current, current, data, recording);
     }
 
     private static byte[] blankPng() throws Exception {

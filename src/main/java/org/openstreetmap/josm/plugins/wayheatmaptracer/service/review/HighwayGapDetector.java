@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CancellationException;
+import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.model.IntensitySamplingMode;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.ManagedModernPreviewSource;
@@ -104,6 +105,11 @@ public final class HighwayGapDetector {
 
     ReviewScanResult detect(ReviewScanInput input, PreparedRasterReader reader, CancellationToken token,
             IntConsumer reportPercent) {
+        return detect(input, reader, token, reportPercent, null);
+    }
+
+    ReviewScanResult detect(ReviewScanInput input, PreparedRasterReader reader, CancellationToken token,
+            IntConsumer reportPercent, Consumer<ReviewScanEvidence.RidgeEdge> evidence) {
         ScanProgress progress = new ScanProgress(reportPercent);
         Objects.requireNonNull(input);
         Objects.requireNonNull(reader);
@@ -158,7 +164,7 @@ public final class HighwayGapDetector {
                 if (road.length > 0) segments.add(road);
             }
             RoadIndex roads = new RoadIndex(segments, work, true);
-            coverage.notes = new RidgeNotes(frame, paths.stream().mapToInt(path -> path.size() - 1).sum());
+            coverage.notes = new RidgeNotes(frame, paths.stream().mapToInt(path -> path.size() - 1).sum(), evidence);
             List<ReviewArea> results = compare(paths, roads, raster, coverage, input.options(), token, progress);
             progress.update(95, 95, 0, 1);
             results = groupAreas(results, frame, coverage.assessed, work);
@@ -593,13 +599,18 @@ public final class HighwayGapDetector {
         }
     }
 
-    private record Road(double ax, double ay, double bx, double by, double dx, double dy, double length) {
+    private record Road(double ax, double ay, double bx, double by, double dx, double dy, double length,
+                        HighwaySegment source) {
         Road(HighwaySegment segment, Frame frame) {
-            this(frame.x(segment.lon1()), frame.y(segment.lat1()), frame.x(segment.lon2()), frame.y(segment.lat2()));
+            this(frame.x(segment.lon1()), frame.y(segment.lat1()), frame.x(segment.lon2()), frame.y(segment.lat2()), segment);
         }
 
         Road(double ax, double ay, double bx, double by) {
-            this(ax, ay, bx, by, bx - ax, by - ay, Math.hypot(bx - ax, by - ay));
+            this(ax, ay, bx, by, null);
+        }
+
+        Road(double ax, double ay, double bx, double by, HighwaySegment source) {
+            this(ax, ay, bx, by, bx - ax, by - ay, Math.hypot(bx - ax, by - ay), source);
         }
 
         RoadHit hit(double x, double y, double tx, double ty, double direction) {
@@ -793,24 +804,37 @@ public final class HighwayGapDetector {
         private final Frame frame;
         private final double[] xs, ys;
         private final RidgeMeasurement[] measurements;
+        private final Consumer<ReviewScanEvidence.RidgeEdge> evidence;
         private int size;
 
-        RidgeNotes(Frame frame, int capacity) {
+        RidgeNotes(Frame frame, int capacity, Consumer<ReviewScanEvidence.RidgeEdge> evidence) {
             this.frame = frame;
             xs = new double[capacity];
             ys = new double[capacity];
             measurements = new RidgeMeasurement[capacity];
+            this.evidence = evidence;
         }
 
         void record(List<RidgeEdge> edges, int start, int end, RidgeDecision decision, double length) {
-            var measurement = new RidgeMeasurement(decision, length);
+            var measurement = decision == null ? null : new RidgeMeasurement(decision, length);
             for (int i = start; i < end; i++) {
                 RidgeEdge edge = edges.get(i);
-                if (!edge.direct) continue;
+                if (evidence != null) capture(edge, decision, length);
+                if (!edge.direct || measurement == null) continue;
                 xs[size] = edge.x;
                 ys[size] = edge.y;
                 measurements[size++] = measurement;
             }
+        }
+
+        private void capture(RidgeEdge edge, RidgeDecision decision, double length) {
+            RoadHit hit = edge.road;
+            ReviewScanEvidence.RoadMatch road = hit == null || hit.road.source == null ? null :
+                    new ReviewScanEvidence.RoadMatch(hit.road.source.wayId(), hit.road.source.index(),
+                            frame.point(hit.x, hit.y), hit.distance * edge.pitch);
+            evidence.accept(new ReviewScanEvidence.RidgeEdge(
+                    frame.point(edge.a.x, edge.a.y), frame.point(edge.b.x, edge.b.y),
+                    edge.direct, edge.supportedLength(), decision == null ? "UNKNOWN" : decision.name(), length, road));
         }
 
         @Override public java.util.Optional<RidgeMeasurement> nearest(double lon, double lat) {
@@ -1246,6 +1270,8 @@ public final class HighwayGapDetector {
                     case UNKNOWN -> throw new AssertionError();
                 };
                 notes.record(edges, i, end, decision, length);
+            } else if (notes.evidence != null) {
+                notes.record(edges, i, end, null, length);
             }
             if ((label == Evidence.MISSING || label == Evidence.DEVIATION)
                     && length >= options.minimumOutsideLengthMetres()) {

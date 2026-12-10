@@ -33,6 +33,22 @@ class HighwayGapDetectorTest {
     private static final ReviewScanOptions STANDARD = new ReviewScanOptions(20, 6);
     private static final ReviewScanOptions SIDE_BAND_OPTIONS = new ReviewScanOptions(20, 7);
 
+    @Test void recordingCapturesRejectedAndAcceptedEdgesWithActualRoadWitnesses() {
+        Scene scene = new Scene(0, 0);
+        scene.ridge(-27, 21, 27, 21, .95, 1.1);
+        scene.road(413, -30, 23, 30, 23);
+        scene.ridge(-6, 0, 6, 0, .95, 1.1);
+        scene.ridge(-27, -21, 27, -21, .95, 1.1);
+        var edges = new ArrayList<ReviewScanEvidence.RidgeEdge>();
+        var result = scene.scan(STANDARD, new HighwayGapDetector(), edges::add);
+        assertPortion(result, Reason.MISSING_WAY, 45, 59);
+        assertTrue(edges.stream().anyMatch(edge -> edge.direct() && "MATCHED".equals(edge.decision())
+                && edge.road() != null && edge.road().wayId() == 413
+                && edge.road().distanceMetres() > 0 && edge.road().distanceMetres() < 4));
+        assertTrue(edges.stream().anyMatch(edge -> "MISSING".equals(edge.decision()) && edge.road() == null));
+        assertTrue(edges.stream().anyMatch(edge -> "SHORT".equals(edge.decision()) && edge.supportedMetres() < 20));
+    }
+
     @Test void locationInspectionDistinguishesMappedShortMissingAndUnassessed() {
         Scene scene = new Scene(0, 0);
         scene.ridge(-27, 21, 27, 21, .95, 1.1);
@@ -674,6 +690,11 @@ class HighwayGapDetectorTest {
         }
 
         ReviewScanResult scan(ReviewScanOptions options, HighwayGapDetector detector) {
+            return scan(options, detector, null);
+        }
+
+        ReviewScanResult scan(ReviewScanOptions options, HighwayGapDetector detector,
+                java.util.function.Consumer<ReviewScanEvidence.RidgeEdge> evidence) {
             ScanSource source = source(zoom);
             Area downloaded = box(-72, -69, 72, 69);
             downloaded.subtract(hole);
@@ -722,7 +743,7 @@ class HighwayGapDetectorTest {
                     new Footprint(unknownImagery), empty, empty, empty,
                     Optional.of(support == null ? HighwayGapDetector.comparisonSupport(options) : support),
                     roads, eligible, manifest, "synthetic");
-            return detector.detect(input, this, new CancellationToken());
+            return detector.detect(input, this, new CancellationToken(), percent -> { }, evidence);
         }
 
         Area box(double west, double south, double east, double north) {

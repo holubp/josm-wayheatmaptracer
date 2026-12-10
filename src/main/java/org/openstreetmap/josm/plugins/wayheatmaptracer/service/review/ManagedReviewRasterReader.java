@@ -8,6 +8,7 @@ import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.BiConsumer;
 import javax.imageio.ImageIO;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.CancellationToken;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileAddress;
@@ -30,6 +31,17 @@ public final class ManagedReviewRasterReader implements PreparedRasterReader {
                     ManagedTileAddress address, CancellationToken token) {
                 if (!source.equals(captured) || !matches(source, address)) return Optional.empty();
                 return identity(lease.flatMap(scan -> scan.readAndBind(address, token)), source, address);
+            }
+
+            @Override public Optional<ReviewScanInput.TileIdentity> identifyOriginal(ReviewScanInput.ScanSource captured,
+                    ManagedTileAddress address, CancellationToken token,
+                    BiConsumer<ReviewScanInput.TileIdentity, byte[]> observer) {
+                if (!source.equals(captured) || !matches(source, address)) return Optional.empty();
+                return lease.flatMap(scan -> scan.readAndBind(address, token)).flatMap(tile -> {
+                    var identified = identity(Optional.of(tile), source, address);
+                    identified.ifPresent(value -> observer.accept(value, tile.pngBytes()));
+                    return identified;
+                });
             }
 
             @Override public Optional<BufferedImage> read(ReviewScanInput.TileIdentity identity, CancellationToken token) {
