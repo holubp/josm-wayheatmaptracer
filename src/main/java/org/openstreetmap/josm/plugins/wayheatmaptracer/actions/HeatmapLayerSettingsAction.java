@@ -28,6 +28,7 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.SelectedSourceHealth
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.SelectedSourceProbeResult;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.TileCachePolicy;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.ui.HeatmapSettingsDialog;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.ui.StravaOsmEditingAcknowledgement;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.util.PluginLog;
 import org.openstreetmap.josm.tools.Shortcut;
 
@@ -61,6 +62,9 @@ public class HeatmapLayerSettingsAction extends JosmAction {
         }
 
         runSavedSettings(true, PluginPreferences.load(), new SettingsHost() {
+            public boolean confirmOsmEditingPurpose(String message) {
+                return StravaOsmEditingAcknowledgement.showPrompt(MainApplication.getMainFrame(), message);
+            }
             public void updateRuntime(ManagedHeatmapConfig config) { ManagedTileRuntime.updateConfig(config); }
             public void refresh(ManagedHeatmapConfig config) {
                 ImageryLayer layer = config.hasManagedAccessValues()
@@ -80,6 +84,7 @@ public class HeatmapLayerSettingsAction extends JosmAction {
 
     /** Side-effect boundary for the save/refresh workflow; inference never runs here. */
     interface SettingsHost {
+        boolean confirmOsmEditingPurpose(String message);
         void updateRuntime(ManagedHeatmapConfig config);
         void refresh(ManagedHeatmapConfig config) throws Exception;
         void probe(ManagedHeatmapConfig config);
@@ -87,7 +92,10 @@ public class HeatmapLayerSettingsAction extends JosmAction {
     }
 
     static void runSavedSettings(boolean accepted, ManagedHeatmapConfig config, SettingsHost host) {
-        if (!accepted) { return; }
+        if (!accepted || config.hasManagedAccessValues()
+                && !StravaOsmEditingAcknowledgement.confirm(host::confirmOsmEditingPurpose)) {
+            return;
+        }
         host.updateRuntime(config);
         try {
             host.refresh(config);

@@ -28,6 +28,8 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.model.SelectionContext;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.AlignmentService;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.SelectionResolver;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.TileHeatmapSampler;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileRuntime;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.ui.StravaOsmEditingAcknowledgement;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.util.PluginDirectories;
 import org.openstreetmap.josm.tools.GBC;
 import org.openstreetmap.josm.tools.Shortcut;
@@ -74,7 +76,10 @@ public class ExportCalibrationTilesAction extends JosmAction {
             List<EastNorth> sourcePolyline = selection.segmentNodes().stream()
                 .map(this::eastNorth)
                 .toList();
-            TileHeatmapSampler.TileMosaicSet mosaics = new TileHeatmapSampler().prepare(
+            if (!StravaOsmEditingAcknowledgement.confirm(MainApplication.getMainFrame())) {
+                return;
+            }
+            TileHeatmapSampler.TileMosaicSet mosaics = new TileHeatmapSampler(ManagedTileRuntime.initialize(config)).prepare(
                 config,
                 sourcePolyline,
                 CALIBRATION_COLORS,
