@@ -302,60 +302,35 @@ def test_public_gui_smoke_is_xvfb_gated_and_failure_remains_a_job_failure() -> N
     assert report_upload["with"]["if-no-files-found"] == "ignore"
 
 
-def test_legacy_normal_performance_runs_three_forks_and_uploads_raw_evidence() -> None:
-    workflow = _workflow()
-    jobs = workflow["jobs"]
-    assert isinstance(jobs, dict)
-    job = jobs["legacy-normal-performance"]
-    assert isinstance(job, dict)
-    assert job["runs-on"] == "ubuntu-24.04"
-    assert job["timeout-minutes"] == "30"
-    steps = job["steps"]
-    assert isinstance(steps, list)
-    host = next(step for step in steps if step.get("name") == "Prepare pinned JOSM 19555 host")
-    assert "scripts/prepare-ci-josm19555.py" in host["run"]
-    assert "ORG_GRADLE_PROJECT_josm19555HostJar=" in host["run"]
-    assert steps.index(host) < next(index for index, step in enumerate(steps)
-                                    if step.get("name") == "Run three fresh public Legacy normal-policy forks")
-    run = next(step for step in steps if step.get("name") == "Run three fresh public Legacy normal-policy forks")
-    assert "for fork in 0 1 2" in run["run"]
-    assert "legacyNormalPerformance" in run["run"]
-    assert '-PlegacyNormalPerformanceFork="$fork"' in run["run"]
-    assert run["env"]["PERF_ROOT"] == "${{ runner.temp }}/legacy-normal-performance"
-    gate = next(step for step in steps if step.get("name") == "Gate raw fork results")
-    assert "legacy-normal-performance-gate.py" in gate["run"]
-    assert gate["if"] == "always()"
-    upload = next(step for step in steps if step.get("uses") == "actions/upload-artifact@v4")
-    assert upload["if"] == "always()"
-    assert upload["with"]["name"] == "public-legacy-normal-performance"
-    assert upload["with"]["if-no-files-found"] == "ignore"
-    assert upload["with"]["path"] == "${{ runner.temp }}/legacy-normal-performance/"
-    assert upload["with"]["overwrite"] == "true"
-
-
-def test_tracker_performance_uses_explicit_same_policy_and_retains_failed_forks() -> None:
-    job = _workflow()["jobs"]["legacy-tracker-performance"]
-    steps = job["steps"]
-    run = next(step for step in steps if step.get("name") == "Run three fresh public Legacy tracker-policy forks")
-    host = next(step for step in steps if step.get("name") == "Prepare pinned JOSM 19555 host")
-    gate = next(step for step in steps if step.get("name") == "Gate raw tracker-policy fork results")
-    policy = run["env"]["TRACKER_POLICY"]
-    assert policy.startswith("native-reciprocal-support-paired-chord-v")
-    assert f"--candidate-policy {policy}" in gate["run"]
-    assert steps.index(host) < steps.index(run)
-    assert "scripts/prepare-ci-josm19555.py" in host["run"]
-    assert "for fork in 0 1 2" in run["run"]
-    assert '-PlegacyTrackerPerformancePolicy="$TRACKER_POLICY"' in run["run"]
-    assert "legacyNormalPerformancePreflight" not in run["run"]
-    assert 'exit "$failed"' in run["run"]
-    assert gate["if"] == "always()"
-    assert "legacy-tracker-performance-gate.py" in gate["run"]
-    for fork in range(3):
-        assert f'--fork-dir "$PERF_ROOT/fork-{fork}"' in gate["run"]
-    upload = next(step for step in steps if step.get("uses") == "actions/upload-artifact@v4")
-    assert upload["if"] == "always()"
-    assert upload["with"]["path"] == "${{ runner.temp }}/legacy-tracker-performance/"
-    assert upload["with"]["overwrite"] == "true"
+def test_legacy_performance_jobs_use_bounded_same_runner_confirmation_and_upload_evidence() -> None:
+    jobs = _workflow()["jobs"]
+    for mode in ("normal", "tracker"):
+        name = f"legacy-{mode}-performance"
+        job = jobs[name]
+        assert job["runs-on"] == "ubuntu-24.04"
+        assert job["timeout-minutes"] == "30"
+        steps = job["steps"]
+        host = next(step for step in steps if step.get("name") == "Prepare pinned JOSM 19555 host")
+        assert "scripts/prepare-ci-josm19555.py" in host["run"]
+        assert "ORG_GRADLE_PROJECT_josm19555HostJar=" in host["run"]
+        run = next(step for step in steps if "scripts/run-legacy-performance-ci.py" in step.get("run", ""))
+        assert steps.index(host) < steps.index(run)
+        assert run["env"]["PERF_ROOT"] == f"${{{{ runner.temp }}}}/{name}"
+        assert '--output-dir "$PERF_ROOT"' in run["run"]
+        assert "continue-on-error" not in run
+        assert "if" not in run
+        if mode == "tracker":
+            assert run["env"]["TRACKER_POLICY"].startswith("native-reciprocal-support-paired-chord-v")
+            assert '--candidate-policy "$TRACKER_POLICY"' in run["run"]
+        else:
+            assert "TRACKER_POLICY" not in run["env"]
+            assert "--candidate-policy" not in run["run"]
+        upload = next(step for step in steps if step.get("uses") == "actions/upload-artifact@v4")
+        assert upload["if"] == "always()"
+        assert upload["with"]["name"] == f"public-{name}"
+        assert upload["with"]["if-no-files-found"] == "ignore"
+        assert upload["with"]["path"] == f"${{{{ runner.temp }}}}/{name}/"
+        assert upload["with"]["overwrite"] == "true"
 
 
 def test_rc_package_is_promoted_only_after_every_release_gate():

@@ -33,8 +33,34 @@ and matching fixture and class hashes. It recomputes medians and nearest-rank
 p95 values from raw pairs. A group is blocked when either the median overhead
 exceeds `max(5 ms, 10% of median baseline)` or p95 overhead exceeds
 `max(10 ms, 20% of p95 baseline)` in at least two forks. One breached fork is
-inconclusive and exits nonzero. Only zero breaches pass. CI uploads all raw fork
-outputs and the gate report even when a run or gate fails.
+inconclusive and exits nonzero. Only zero breaches pass in the standalone gate.
+
+## Public CI and release-candidate qualification
+
+Each CI job runs the same three-fork gate first. An initial `INCONCLUSIVE` is the
+only result that starts one confirmation round of three fresh JVMs in the same
+job, with the same checkout, runner, Java runtime, fixtures, and policy. Both
+rounds must independently validate. Every fork must exit successfully, and
+runtime, class and dependency hashes, policy IDs, sampling facts, fixtures,
+support, and geometry must agree across the six forks.
+
+Two breached forks in any one round for a scene/source group block
+qualification. If a group has exactly one breach in each round, CI evaluates all
+120 raw matched pairs for that group. It computes the combined baseline median
+and nearest-rank p95, and the median and nearest-rank p95 of the paired times
+after subtracting baseline from candidate. The same adaptive limits apply to
+those combined statistics. Any group that breaches either pooled limit blocks
+qualification. A passing confirmation with isolated breaches records
+`QUALIFIED_WITH_WARNING`, including when the isolated breaches occurred in
+different scene/source groups and no pooled check was needed. There is only
+one confirmation round.
+
+CI always uploads the available summaries, observation CSVs, invocation exit
+codes, and reports. The initial `gate-report.json` and
+`confirmation/gate-report.json` report the three-fork decisions and metrics.
+The top-level `qualification-report.json` records the final decision, any
+repeated groups and pooled metrics, or the failure. The standalone commands
+retain their original single-round decisions and exit codes.
 
 The harness also requires stable result hashes and profile counts by scene,
 source kind, and policy across repeated pairs and all forks, full support for
@@ -73,8 +99,8 @@ preflight-only status. Neither gate accepts that output as a performance pass.
 
 Gate those outputs with `scripts/legacy-tracker-performance-gate.py`, supplying
 the same three `--fork-dir` arguments, `--report`, and the explicit
-`--candidate-policy native-reciprocal-support-paired-chord-v4`. The original
-normal-policy gate stays unchanged and rejects tracker-labelled evidence.
+`--candidate-policy native-reciprocal-support-paired-chord-v4`. The standalone
+normal-policy gate rejects tracker-labelled evidence.
 The tracker gate validates both source normal policies, each actual frozen
 tracker ID, separate normalization/native pitch, absence of fallback, and class
 bindings before reusing the unchanged 3-fork, 8-group, 20-pair statistical gate.

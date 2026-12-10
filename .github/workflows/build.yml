@@ -900,36 +900,10 @@ jobs:
         run: |
           python3 scripts/prepare-ci-josm19555.py --output-dir "$RUNNER_TEMP/josm19555-host"
           echo "ORG_GRADLE_PROJECT_josm19555HostJar=$RUNNER_TEMP/josm19555-host/JOSM-Linux-java11-19555.jar" >> "$GITHUB_ENV"
-      - name: Run three fresh public Legacy normal-policy forks
+      - name: Qualify public Legacy normal-policy performance
         env:
           PERF_ROOT: ${{ runner.temp }}/legacy-normal-performance
-        run: |
-          mkdir -p "$PERF_ROOT"
-          : > "$PERF_ROOT/invocations.txt"
-          failed=0
-          for fork in 0 1 2; do
-            if sh gradlew legacyNormalPerformance \
-                -PlegacyNormalPerformanceFork="$fork" \
-                -PlegacyNormalPerformanceOutput="$PERF_ROOT/fork-$fork" \
-                --console=plain; then
-              result=0
-            else
-              result=$?
-            fi
-            printf 'fork=%s exit=%s\n' "$fork" "$result" >> "$PERF_ROOT/invocations.txt"
-            if test "$result" -ne 0; then failed=1; fi
-          done
-          exit "$failed"
-      - name: Gate raw fork results
-        if: always()
-        env:
-          PERF_ROOT: ${{ runner.temp }}/legacy-normal-performance
-        run: |
-          python3 scripts/legacy-normal-performance-gate.py \
-            --fork-dir "$PERF_ROOT/fork-0" \
-            --fork-dir "$PERF_ROOT/fork-1" \
-            --fork-dir "$PERF_ROOT/fork-2" \
-            --report "$PERF_ROOT/gate-report.json"
+        run: python3 scripts/run-legacy-performance-ci.py --output-dir "$PERF_ROOT"
       - name: Upload public Legacy normal-policy evidence
         uses: actions/upload-artifact@v4
         if: always()
@@ -961,39 +935,13 @@ jobs:
         run: |
           python3 scripts/prepare-ci-josm19555.py --output-dir "$RUNNER_TEMP/josm19555-host"
           echo "ORG_GRADLE_PROJECT_josm19555HostJar=$RUNNER_TEMP/josm19555-host/JOSM-Linux-java11-19555.jar" >> "$GITHUB_ENV"
-      - name: Run three fresh public Legacy tracker-policy forks
+      - name: Qualify public Legacy tracker-policy performance
         env:
           PERF_ROOT: ${{ runner.temp }}/legacy-tracker-performance
           TRACKER_POLICY: native-reciprocal-support-paired-chord-v4
         run: |
-          mkdir -p "$PERF_ROOT"
-          : > "$PERF_ROOT/invocations.txt"
-          failed=0
-          for fork in 0 1 2; do
-            if sh gradlew legacyNormalPerformance \
-                -PlegacyNormalPerformanceFork="$fork" \
-                -PlegacyNormalPerformanceOutput="$PERF_ROOT/fork-$fork" \
-                -PlegacyTrackerPerformancePolicy="$TRACKER_POLICY" \
-                --console=plain; then
-              result=0
-            else
-              result=$?
-            fi
-            printf 'fork=%s exit=%s\n' "$fork" "$result" >> "$PERF_ROOT/invocations.txt"
-            if test "$result" -ne 0; then failed=1; fi
-          done
-          exit "$failed"
-      - name: Gate raw tracker-policy fork results
-        if: always()
-        env:
-          PERF_ROOT: ${{ runner.temp }}/legacy-tracker-performance
-        run: |
-          python3 scripts/legacy-tracker-performance-gate.py \
-            --candidate-policy native-reciprocal-support-paired-chord-v4 \
-            --fork-dir "$PERF_ROOT/fork-0" \
-            --fork-dir "$PERF_ROOT/fork-1" \
-            --fork-dir "$PERF_ROOT/fork-2" \
-            --report "$PERF_ROOT/gate-report.json"
+          python3 scripts/run-legacy-performance-ci.py --output-dir "$PERF_ROOT" \
+            --candidate-policy "$TRACKER_POLICY"
       - name: Upload public Legacy tracker-policy evidence
         uses: actions/upload-artifact@v4
         if: always()

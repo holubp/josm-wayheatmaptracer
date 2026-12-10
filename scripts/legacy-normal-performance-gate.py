@@ -184,6 +184,25 @@ def _validate_fork(summary_value: Any, expected_fork: int) -> dict[str, Any]:
     }, "pairs": group_pairs}
 
 
+def paired_timing_report(pairs: list[dict[str, float]]) -> dict[str, Any]:
+    """Apply the paired overhead limits to a validated set of raw measurements."""
+    baseline = [float(pair["baselineNs"]) for pair in pairs]
+    overhead = [float(pair["candidateNs"]) - old for old, pair in zip(baseline, pairs)]
+    baseline_median = median(baseline)
+    baseline_p95 = _percentile(baseline, 0.95)
+    overhead_median = median(overhead)
+    overhead_p95 = _percentile(overhead, 0.95)
+    median_limit = max(5_000_000.0, 0.10 * baseline_median)
+    p95_limit = max(10_000_000.0, 0.20 * baseline_p95)
+    return {
+        "pairedCount": len(pairs),
+        "medianBaselineNs": baseline_median, "p95BaselineNs": baseline_p95,
+        "medianOverheadNs": overhead_median, "p95OverheadNs": overhead_p95,
+        "medianLimitNs": median_limit, "p95LimitNs": p95_limit,
+        "breach": overhead_median > median_limit or overhead_p95 > p95_limit,
+    }
+
+
 def evaluate_forks(summaries: list[dict[str, Any]]) -> dict[str, Any]:
     """Validate three raw forks and recompute the declared per-scene/source gate."""
     if not isinstance(summaries, list) or len(summaries) != FORK_COUNT:
@@ -210,27 +229,11 @@ def evaluate_forks(summaries: list[dict[str, Any]]) -> dict[str, Any]:
         fork_reports = []
         group_breaches = 0
         for fork in forks:
-            pairs = fork["pairs"][group]
-            baseline = [pair["baselineNs"] for pair in pairs]
-            candidate = [pair["candidateNs"] for pair in pairs]
-            overhead = [new - old for old, new in zip(baseline, candidate)]
-            baseline_median = median(baseline)
-            baseline_p95 = _percentile(baseline, 0.95)
-            overhead_median = median(overhead)
-            overhead_p95 = _percentile(overhead, 0.95)
-            median_limit = max(5_000_000.0, 0.10 * baseline_median)
-            p95_limit = max(10_000_000.0, 0.20 * baseline_p95)
-            breached = overhead_median > median_limit or overhead_p95 > p95_limit
-            if breached:
+            timing = paired_timing_report(fork["pairs"][group])
+            if timing["breach"]:
                 group_breaches += 1
                 breach_count += 1
-            fork_reports.append({
-                "fork": fork["fork"], "pairedCount": len(pairs),
-                "medianBaselineNs": baseline_median, "p95BaselineNs": baseline_p95,
-                "medianOverheadNs": overhead_median, "p95OverheadNs": overhead_p95,
-                "medianLimitNs": median_limit, "p95LimitNs": p95_limit,
-                "breach": breached,
-            })
+            fork_reports.append({"fork": fork["fork"], **timing})
         if group_breaches >= 2:
             blocked_groups.append(group)
         elif group_breaches == 1:
