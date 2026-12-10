@@ -1,0 +1,87 @@
+package org.openstreetmap.josm.plugins.wayheatmaptracer.service.review;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import jakarta.json.Json;
+import java.awt.geom.Area;
+import java.awt.geom.Rectangle2D;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.HighwayReviewController.Failure;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.HighwayReviewController.ScanState;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewArea.GeographicPoint;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanInput.FeatureScope;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanInput.Footprint;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanInput.HighwaySegment;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanInput.ScanSource;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanInput.TileIdentity;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanResult.Coverage;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.CancellationToken;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileAddress;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileGeneration;
+
+class ReviewScanEvidenceTest {
+    @TempDir Path directory;
+
+    @Test void detailLimitsLeaveCompleteUnfilteredResultAndImageryManifest() throws Exception {
+        Path published = directory.resolve("scan");
+        var tile = new ManagedTileAddress("ride", "hot", 15, 16384, 16384);
+        var source = new ScanSource(new FeatureScope("fixture", "heatmap", "ride"), new ManagedTileGeneration(1), "hot", 15);
+        var identity = new TileIdentity(source, tile, "b".repeat(64));
+        var assessed = new Footprint(new Area(new Rectangle2D.Double(0, -0.01, 0.01, 0.01)));
+        var empty = new Footprint(new Area());
+        var first = new GeographicPoint(.001, -.003);
+        var second = new GeographicPoint(.004, -.003);
+        var input = new ReviewScanInput(source, new ReviewScanOptions(20, 6), assessed, assessed,
+                empty, empty, empty, empty, Optional.empty(),
+                List.of(new HighwaySegment(431, 0, first.lon(), first.lat(), second.lon(), second.lat())),
+                Set.of(tile), Map.of(tile, identity), "synthetic");
+        var finding = new ReviewArea(assessed, List.of(new ReviewArea.SupportedPortion(
+                ReviewArea.Reason.MISSING_WAY, 30, List.of(first, second), assessed)));
+        var result = new ReviewScanResult(List.of(finding), Map.of(Coverage.ASSESSED, assessed));
+        var evidence = new ReviewScanEvidence(published, new CancellationToken(),
+                Map.of("ridges.csv", 270L, "comparison-highways.json", 10L, "detector-result.json", 12L));
+        try (evidence) {
+            var edge = new ReviewScanEvidence.RidgeEdge(first, second, true, 30, "MISSING", 30, null);
+            for (int i = 0; i < 10; i++) evidence.ridge(edge);
+            evidence.input(input);
+            evidence.nativeResult(result);
+            evidence.mapResult(result, source.scope());
+            evidence.summary(new ReviewRasterRegistration("EPSG:3857", 0, 0), assessed,
+                    ScanState.COMPLETE, Failure.NONE);
+            assertFalse(Files.exists(published));
+        }
+        assertTrue(evidence.written());
+        try (var reader = Json.createReader(Files.newInputStream(published.resolve("map-result.json")))) {
+            var mapped = reader.readObject();
+            assertEquals(1, mapped.getJsonArray("findings").size());
+            assertEquals(1, mapped.getJsonObject("coverage").getJsonArray("ASSESSED").size());
+        }
+        try (var reader = Json.createReader(Files.newInputStream(published.resolve("tiles.json")))) {
+            assertEquals(identity.sha256(), reader.readArray().getJsonObject(0).getString("identifiedSha256"));
+        }
+        try (var reader = Json.createReader(Files.newInputStream(published.resolve("artifact-status.json")))) {
+            var statuses = reader.readObject().getJsonObject("artifacts");
+            assertEquals("truncated-byte-limit", statuses.getString("ridges.csv"));
+            assertEquals("omitted-byte-limit", statuses.getString("comparison-highways.json"));
+            assertEquals("omitted-byte-limit", statuses.getString("detector-result.json"));
+            assertEquals("complete", statuses.getString("map-result.json"));
+        }
+        assertFalse(Files.exists(published.resolve("comparison-highways.json")));
+        assertFalse(Files.exists(published.resolve("detector-result.json")));
+        var ridgeRows = Files.readAllLines(published.resolve("ridges.csv"));
+        assertTrue(ridgeRows.size() > 1 && ridgeRows.size() < 11);
+        assertTrue(ridgeRows.stream().allMatch(row -> row.split(",", -1).length == 13));
+        try (var files = Files.walk(directory)) {
+            assertFalse(files.anyMatch(path -> path.getFileName().toString().startsWith(".")));
+        }
+    }
+}

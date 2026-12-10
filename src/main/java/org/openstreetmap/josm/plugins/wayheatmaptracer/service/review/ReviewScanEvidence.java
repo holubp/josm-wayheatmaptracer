@@ -4,12 +4,14 @@ import jakarta.json.Json;
 import jakarta.json.stream.JsonGenerator;
 import java.awt.geom.PathIterator;
 import java.awt.image.BufferedImage;
-import java.io.BufferedWriter;
+import java.io.BufferedOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
+import java.util.Comparator;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -29,25 +31,43 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileAddress;
 
 /** Worker-owned artifacts for one explicitly user-recorded live scan. */
 public final class ReviewScanEvidence implements AutoCloseable {
-    private static final long MAX_TILE_BYTES = 8L * 1024 * 1024;
-    private static final long MAX_METADATA_BYTES = 16L * 1024 * 1024;
-    private static final Map<String, ?> JSON_OPTIONS = Map.of();
+    private static final long MIB = 1024L * 1024;
+    private static final long MAX_TILE_BYTES = 8 * MIB;
+    private static final String RIDGES = "ridges.csv";
+    private static final String CATALOG = "artifact-status.json";
+    private static final Map<String, Long> FILE_LIMITS = Map.of(
+            "tiles.json", 12 * MIB, "map-result.json", 12 * MIB, "detector-result.json", 12 * MIB,
+            "input.json", 3 * MIB, "comparison-highways.json", 6 * MIB, RIDGES, 6 * MIB,
+            "scan.json", 128 * 1024L, CATALOG, 128 * 1024L);
     private final Path directory;
+    private final Path scratch;
+    private final Path complete;
+    private final Path originals;
     private final CancellationToken token;
+    private final Map<String, Long> limits;
     private final Instant started = Instant.now();
     private final long startNanos = System.nanoTime();
     private final Map<TileIdentity, TileCopy> copies = new HashMap<>();
+    private final Map<String, String> statuses = new LinkedHashMap<>();
     private final ArrayList<Progress> progress = new ArrayList<>();
-    private final BufferedWriter ridges;
+    private final OutputStream ridges;
     private long remainingTileBytes = MAX_TILE_BYTES;
-    private long remainingMetadataBytes = MAX_METADATA_BYTES;
+    private long remainingRidgeBytes;
     private Throwable problem;
+    private ReviewScanInput detachedInput;
+    private ReviewScanResult nativeResult;
+    private boolean ridgeTruncated;
+    private boolean ridgeWriteFailed;
+    private boolean published;
 
     /** The directory is a fresh path with an existing private parent. finished runs on the owner
      * after the worker stops writing and the attempt has a terminal outcome. */
     public interface Recording {
         Path directory();
         void finished(Outcome outcome);
+
+        /** The owner has accepted, refused or cancelled the scan. May precede quiescence. */
+        default void resolved(Outcome outcome) { }
 
         /** For a live diagnostic snapshot. May run on the owner or worker and must return promptly. */
         default void phase(String stage) { }
@@ -70,14 +90,33 @@ public final class ReviewScanEvidence implements AutoCloseable {
     private record Progress(int percent, long elapsedMillis) { }
 
     ReviewScanEvidence(Path directory, CancellationToken token) throws IOException {
+        this(directory, token, Map.of());
+    }
+
+    ReviewScanEvidence(Path directory, CancellationToken token, Map<String, Long> limitOverrides) throws IOException {
         this.directory = directory;
         this.token = token;
-        Files.createDirectory(directory);
-        Files.createDirectory(directory.resolve("tiles"));
-        ridges = new BufferedWriter(new java.io.OutputStreamWriter(metadataStream("ridges.csv"),
-                java.nio.charset.StandardCharsets.UTF_8));
-        ridges.write("from_lon,from_lat,to_lon,to_lat,direct,edge_supported_metres,decision,"
-                + "run_supported_metres,road_way_id,road_segment_index,road_lon,road_lat,road_distance_metres\n");
+        limits = new HashMap<>(FILE_LIMITS);
+        limits.putAll(limitOverrides);
+        scratch = Files.createTempDirectory(directory.toAbsolutePath().getParent(), ".working-scan-");
+        try {
+            complete = Files.createDirectory(scratch.resolve("complete"));
+            originals = Files.createDirectory(scratch.resolve("originals"));
+        } catch (IOException | RuntimeException error) {
+            clearScratch();
+            throw error;
+        }
+        remainingRidgeBytes = limits.get(RIDGES);
+        OutputStream ridgeOutput = null;
+        try {
+            ridgeOutput = new BufferedOutputStream(Files.newOutputStream(scratch.resolve(RIDGES)));
+        } catch (IOException | RuntimeException error) {
+            ridgeWriteFailed = true;
+            noteFailure(error);
+        }
+        ridges = ridgeOutput;
+        ridgeRow("from_lon,from_lat,to_lon,to_lat,direct,edge_supported_metres,decision,"
+                + "run_supported_metres,road_way_id,road_segment_index,road_lon,road_lat,road_distance_metres");
     }
 
     PreparedRasterReader observe(PreparedRasterReader reader) {
@@ -102,24 +141,65 @@ public final class ReviewScanEvidence implements AutoCloseable {
     }
 
     private void original(TileIdentity identity, byte[] png) {
-        if (problem != null || token.isCancelled() || copies.containsKey(identity)) return;
+        if (token.isCancelled() || copies.containsKey(identity)) return;
         if (png.length > remainingTileBytes) {
             copies.put(identity, new TileCopy("tile-budget-exceeded", null));
             return;
         }
+        // Keep unattested candidates outside the directory that can ever be published.
+        remainingTileBytes -= png.length;
+        var address = identity.address();
+        String name = address.zoom() + "-" + address.x() + "-" + address.y() + "-" + identity.sha256() + ".png";
         try {
-            var address = identity.address();
-            String path = "tiles/" + address.zoom() + "-" + address.x() + "-" + address.y() + "-" + identity.sha256() + ".png";
-            Files.write(directory.resolve(path), png, java.nio.file.StandardOpenOption.CREATE_NEW,
+            Files.write(originals.resolve(name), png, java.nio.file.StandardOpenOption.CREATE_NEW,
                     java.nio.file.StandardOpenOption.WRITE);
-            remainingTileBytes -= png.length;
-            copies.put(identity, new TileCopy("exact-identified-original", path));
-        } catch (IOException exception) {
-            noteFailure(exception);
+            copies.put(identity, new TileCopy("exact-identified-original", name));
+        } catch (IOException | RuntimeException error) {
+            copies.put(identity, new TileCopy("original-write-error", null));
+            noteFailure(error);
         }
     }
 
     void input(ReviewScanInput input) {
+        detachedInput = input;
+        write("tiles.json", json -> {
+            json.writeStartArray();
+            for (var address : input.eligibleAddresses().stream().sorted(Comparator
+                    .comparingInt(ManagedTileAddress::y).thenComparingInt(ManagedTileAddress::x)).toList()) {
+                json.writeStartObject().write("z", address.zoom()).write("x", address.x()).write("y", address.y());
+                TileIdentity identity = input.tileManifest().get(address);
+                if (identity == null) {
+                    json.write("status", "not-identified");
+                } else {
+                    json.write("identifiedSha256", identity.sha256());
+                    TileCopy copy = bindOriginal(identity);
+                    json.write("status", copy.status());
+                    if (copy.path() != null) json.write("path", copy.path());
+                }
+                json.writeEnd();
+            }
+            json.writeEnd();
+        });
+        copies.clear();
+        // A missing manifest must not leave otherwise unexplained images in the evidence directory.
+        if (!"complete".equals(statuses.get("tiles.json"))) clearTree(complete.resolve("tiles"));
+    }
+
+    private TileCopy bindOriginal(TileIdentity identity) {
+        TileCopy copy = copies.get(identity);
+        if (copy == null) return new TileCopy("identified-original-bytes-unavailable", null);
+        if (copy.path() == null) return copy;
+        try {
+            Path tiles = Files.createDirectories(complete.resolve("tiles"));
+            Files.move(originals.resolve(copy.path()), tiles.resolve(copy.path()));
+            return new TileCopy(copy.status(), "tiles/" + copy.path());
+        } catch (IOException | RuntimeException error) {
+            noteFailure(error);
+            return new TileCopy("original-write-error", null);
+        }
+    }
+
+    private void writeInputDetails(ReviewScanInput input) {
         write("input.json", json -> {
             json.writeStartObject();
             var source = input.source();
@@ -135,69 +215,27 @@ public final class ReviewScanEvidence implements AutoCloseable {
             footprints(json, Map.of("downloaded", input.downloaded(), "assessable", input.assessable(),
                     "unknownImagery", input.unknownImagery(), "unknownOsm", input.unknownOsm(),
                     "boundaryMargin", input.boundaryMargin(), "unknownSupport", input.unknownSupport()));
-            json.writeStartArray("comparisonHighwaySegments");
+            json.writeEnd();
+        });
+        write("comparison-highways.json", json -> {
+            json.writeStartArray();
             for (var segment : input.highways()) {
                 json.writeStartObject().write("wayId", segment.wayId()).write("segmentIndex", segment.index());
                 point(json, "from", new GeographicPoint(segment.lon1(), segment.lat1()));
                 point(json, "to", new GeographicPoint(segment.lon2(), segment.lat2()));
                 json.writeEnd();
             }
-            json.writeEnd().writeEnd();
-        });
-        discardUnbound(input);
-        write("tiles.json", json -> {
-            json.writeStartArray();
-            for (var address : input.eligibleAddresses().stream().sorted(java.util.Comparator
-                    .comparingInt(ManagedTileAddress::y).thenComparingInt(ManagedTileAddress::x)).toList()) {
-                json.writeStartObject().write("z", address.zoom()).write("x", address.x()).write("y", address.y());
-                TileIdentity identity = input.tileManifest().get(address);
-                if (identity == null) {
-                    json.write("status", "not-identified");
-                } else {
-                    json.write("identifiedSha256", identity.sha256());
-                    TileCopy copy = copies.get(identity);
-                    json.write("status", copy == null ? "identified-original-bytes-unavailable" : copy.status());
-                    if (copy != null && copy.path() != null) json.write("path", copy.path());
-                }
-                json.writeEnd();
-            }
             json.writeEnd();
         });
     }
 
-    private void discardUnbound(ReviewScanInput input) {
-        // Snapshot capture may identify an original whose digest differs from the displayed tile.
-        // Such bytes must not leak into the scan spool as if they were bound to its manifest.
-        var iterator = copies.entrySet().iterator();
-        while (iterator.hasNext()) {
-            var entry = iterator.next();
-            TileIdentity identity = entry.getKey();
-            if (identity.equals(input.tileManifest().get(identity.address()))) continue;
-            try {
-                deleteCopy(entry.getValue());
-                iterator.remove();
-            } catch (IOException exception) {
-                noteFailure(exception);
-            }
-        }
+    void nativeResult(ReviewScanResult result) { nativeResult = result; }
+
+    void mapResult(ReviewScanResult result, FeatureScope scope) {
+        result("map-result.json", result, scope);
     }
 
-    private void deleteCopy(TileCopy copy) throws IOException {
-        if (copy.path() != null) Files.deleteIfExists(directory.resolve(copy.path()));
-    }
-
-    void discardAllOriginals() {
-        for (var copy : copies.values()) {
-            try {
-                deleteCopy(copy);
-            } catch (IOException exception) {
-                noteFailure(exception);
-            }
-        }
-        copies.clear();
-    }
-
-    void result(String name, ReviewScanResult result, FeatureScope mapScope) {
+    private void result(String name, ReviewScanResult result, FeatureScope mapScope) {
         write(name, json -> {
             json.writeStartObject();
             Map<String, Footprint> coverage = new LinkedHashMap<>();
@@ -232,16 +270,27 @@ public final class ReviewScanEvidence implements AutoCloseable {
     }
 
     void ridge(RidgeEdge edge) {
-        if (problem != null || token.isCancelled()) return;
+        if (ridgeTruncated || ridgeWriteFailed || token.isCancelled()) return;
         var road = edge.road();
+        ridgeRow(csv(edge.from()) + "," + csv(edge.to()) + "," + edge.direct() + ","
+                + edge.edgeSupportedMetres() + "," + edge.decision() + "," + edge.supportedMetres() + ","
+                + (road == null ? ",,,," : road.wayId() + "," + road.segmentIndex() + ","
+                + csv(road.point()) + "," + road.distanceMetres()));
+    }
+
+    private void ridgeRow(String row) {
+        if (ridgeWriteFailed) return;
+        byte[] line = (row + "\n").getBytes(StandardCharsets.UTF_8);
+        if (line.length > remainingRidgeBytes) {
+            ridgeTruncated = true;
+            return;
+        }
         try {
-            ridges.write(csv(edge.from()) + "," + csv(edge.to()) + "," + edge.direct() + ","
-                    + edge.edgeSupportedMetres() + "," + edge.decision() + "," + edge.supportedMetres() + ","
-                    + (road == null ? ",,,," : road.wayId() + "," + road.segmentIndex() + ","
-                    + csv(road.point()) + "," + road.distanceMetres()));
-            ridges.newLine();
-        } catch (IOException exception) {
-            noteFailure(exception);
+            ridges.write(line);
+            remainingRidgeBytes -= line.length;
+        } catch (IOException | RuntimeException error) {
+            ridgeWriteFailed = true;
+            noteFailure(error);
         }
     }
 
@@ -310,35 +359,58 @@ public final class ReviewScanEvidence implements AutoCloseable {
     }
 
     private void write(String name, java.util.function.Consumer<JsonGenerator> content) {
-        if (problem != null) return;
-        try (var stream = metadataStream(name); var json = Json.createGeneratorFactory(JSON_OPTIONS).createGenerator(stream)) {
-            content.accept(json);
-        } catch (IOException | RuntimeException exception) {
-            noteFailure(exception);
+        Path staged = scratch.resolve(name);
+        try {
+            try (var stream = new CappedOutput(Files.newOutputStream(staged), limits.get(name));
+                    var json = Json.createGenerator(stream)) {
+                content.accept(json);
+            }
+            Files.move(staged, complete.resolve(name));
+            statuses.put(name, "complete");
+        } catch (IOException | RuntimeException error) {
+            if (exceededLimit(error)) {
+                statuses.put(name, "omitted-byte-limit");
+            } else {
+                statuses.put(name, error instanceof IOException ? "omitted-io-error" : "omitted-serialization-error");
+                noteFailure(error);
+            }
+            clearTree(staged);
         }
     }
 
-    private OutputStream metadataStream(String name) throws IOException {
-        var stream = Files.newOutputStream(directory.resolve(name), java.nio.file.StandardOpenOption.CREATE_NEW,
-                java.nio.file.StandardOpenOption.WRITE);
-        return new OutputStream() {
-            @Override public void write(int value) throws IOException {
-                reserve(1);
-                stream.write(value);
-            }
+    private static boolean exceededLimit(Throwable error) {
+        return error instanceof ByteLimit || error.getCause() instanceof ByteLimit;
+    }
 
-            @Override public void write(byte[] bytes, int start, int length) throws IOException {
-                reserve(length);
-                stream.write(bytes, start, length);
-            }
+    private static final class ByteLimit extends IOException {
+        private ByteLimit() { super("Review scan artifact exceeds its byte budget"); }
+    }
 
-            private void reserve(int size) throws IOException {
-                if (size > remainingMetadataBytes) throw new IOException("Review scan evidence exceeds its metadata budget");
-                remainingMetadataBytes -= size;
-            }
+    private static final class CappedOutput extends OutputStream {
+        private final OutputStream stream;
+        private long remaining;
 
-            @Override public void close() throws IOException { stream.close(); }
-        };
+        private CappedOutput(OutputStream stream, long limit) {
+            this.stream = stream;
+            remaining = limit;
+        }
+
+        @Override public void write(int value) throws IOException {
+            reserve(1);
+            stream.write(value);
+        }
+
+        @Override public void write(byte[] bytes, int start, int length) throws IOException {
+            reserve(length);
+            stream.write(bytes, start, length);
+        }
+
+        private void reserve(int size) throws ByteLimit {
+            if (size > remaining) throw new ByteLimit();
+            remaining -= size;
+        }
+
+        @Override public void close() throws IOException { stream.close(); }
     }
 
     private void noteFailure(Throwable error) {
@@ -347,13 +419,67 @@ public final class ReviewScanEvidence implements AutoCloseable {
 
     Throwable problem() { return problem; }
 
-    boolean written() { return problem == null; }
+    /** The completed catalog and only the artifacts it describes are available for attachment. */
+    boolean written() { return published; }
+
+    private void finishRidges() {
+        if (ridges != null) {
+            try {
+                ridges.close();
+            } catch (IOException | RuntimeException error) {
+                ridgeWriteFailed = true;
+                noteFailure(error);
+            }
+        }
+        if (ridgeWriteFailed) {
+            statuses.put(RIDGES, "omitted-io-error");
+        } else if (ridgeTruncated && remainingRidgeBytes == limits.get(RIDGES)) {
+            statuses.put(RIDGES, "omitted-byte-limit");
+        } else {
+            try {
+                Files.move(scratch.resolve(RIDGES), complete.resolve(RIDGES));
+                statuses.put(RIDGES, ridgeTruncated ? "truncated-byte-limit" : "complete");
+            } catch (IOException | RuntimeException error) {
+                statuses.put(RIDGES, "omitted-io-error");
+                noteFailure(error);
+            }
+        }
+    }
+
+    private void clearTree(Path tree) {
+        try {
+            if (!Files.exists(tree)) return;
+            try (var paths = Files.walk(tree)) {
+                for (Path path : paths.sorted(Comparator.reverseOrder()).toList()) Files.deleteIfExists(path);
+            }
+        } catch (IOException | RuntimeException error) {
+            noteFailure(error);
+        }
+    }
+
+    private void clearScratch() { clearTree(scratch); }
 
     @Override public void close() {
         try {
-            ridges.close();
-        } catch (IOException exception) {
-            noteFailure(exception);
+            if (nativeResult != null) result("detector-result.json", nativeResult, null);
+            finishRidges();
+            if (detachedInput != null) writeInputDetails(detachedInput);
+            write(CATALOG, json -> {
+                json.writeStartObject().write("schema", 1).writeStartObject("artifacts");
+                FILE_LIMITS.keySet().stream().filter(name -> !CATALOG.equals(name)).sorted()
+                        .forEach(name -> json.write(name, statuses.getOrDefault(name, "not-produced")));
+                json.writeEnd().writeEnd();
+            });
+            if ("complete".equals(statuses.get(CATALOG))) {
+                // Refuse to attach files if an omitted manifest left images that cannot be described.
+                if (!"complete".equals(statuses.get("tiles.json")) && Files.exists(complete.resolve("tiles"))) return;
+                Files.move(complete, directory);
+                published = true;
+            }
+        } catch (IOException | RuntimeException error) {
+            noteFailure(error);
+        } finally {
+            clearScratch();
         }
     }
 }

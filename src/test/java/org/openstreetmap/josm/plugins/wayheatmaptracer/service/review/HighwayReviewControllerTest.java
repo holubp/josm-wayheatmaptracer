@@ -703,6 +703,61 @@ class HighwayReviewControllerTest {
         };
     }
 
+    @Test void ownerResolvesCancellationWhileTheRecordingWorkerIsStillInCapture() throws Exception {
+        var reader = new PreparedRasterReader() {
+            @Override public Optional<TileIdentity> identify(ScanSource source, ManagedTileAddress address,
+                    CancellationToken token) { return Optional.empty(); }
+            @Override public Optional<BufferedImage> read(TileIdentity identity, CancellationToken token) {
+                return Optional.empty();
+            }
+        };
+        startLiveController(reader);
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var immediate = new java.util.ArrayList<ReviewScanEvidence.Outcome>();
+        var quiescent = new java.util.ArrayList<ReviewScanEvidence.Outcome>();
+        var path = directory.resolve("cancel-in-capture");
+        var ownerThread = Thread.currentThread();
+        var registration = new ReviewRasterRegistration("EPSG:3857", 0, 0);
+        controller.requestLiveScan(context(layer, SOURCE, DOWNLOAD, 1), registration, (context, lease, token) -> {
+            entered.countDown();
+            try {
+                assertTrue(release.await(5, TimeUnit.SECONDS));
+            } catch (InterruptedException stopped) {
+                throw new AssertionError(stopped);
+            }
+            throw new java.util.concurrent.CancellationException();
+        }, () -> true, () -> true, new DataSet(), new ReviewScanEvidence.Recording() {
+            @Override public Path directory() { return path; }
+            @Override public void resolved(ReviewScanEvidence.Outcome outcome) {
+                assertSame(ownerThread, Thread.currentThread());
+                immediate.add(outcome);
+            }
+            @Override public void finished(ReviewScanEvidence.Outcome outcome) {
+                assertSame(ownerThread, Thread.currentThread());
+                quiescent.add(outcome);
+            }
+        });
+        try (var background = java.util.concurrent.Executors.newSingleThreadExecutor()) {
+            var pending = background.submit(workers.removeFirst());
+            try {
+                assertTrue(entered.await(5, TimeUnit.SECONDS));
+                controller.cancelScan();
+                assertEquals(List.of(new ReviewScanEvidence.Outcome(ScanState.CANCELLED, Failure.NONE, false, false)),
+                        immediate);
+                assertTrue(quiescent.isEmpty());
+                assertFalse(Files.exists(path));
+            } finally {
+                release.countDown();
+            }
+            pending.get(5, TimeUnit.SECONDS);
+            pump();
+            assertEquals(List.of(new ReviewScanEvidence.Outcome(ScanState.CANCELLED, Failure.NONE, false, true)),
+                    quiescent);
+            assertEquals(1, immediate.size());
+        }
+    }
+
     @Test void outOfOrderLiveAttemptsAndCloseNeverPublishTheOldRows() throws Exception {
         var classifier = new TileDecoderClassifier();
         var cache = new ManagedTileCache(directory.resolve("live-tiles"), classifier);

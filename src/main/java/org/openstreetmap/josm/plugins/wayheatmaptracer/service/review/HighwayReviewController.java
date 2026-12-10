@@ -527,19 +527,15 @@ public final class HighwayReviewController implements AutoCloseable {
                         || !entry.getKey().equals(entry.getValue().address())) return Outcome.failed(Failure.CHANGED_IMAGERY);
             }
         } catch (CancellationException exception) {
-            if (evidence != null) evidence.discardAllOriginals();
             return Outcome.cancelled();
         } catch (ReviewScanSnapshot.CapacityException exception) {
             if (recording != null) recording.problem("capturing-input", exception);
-            if (evidence != null) evidence.discardAllOriginals();
             return Outcome.failed(Failure.CAPACITY);
         } catch (ReviewScanSnapshot.CoordinateSupportException exception) {
             if (recording != null) recording.problem("capturing-input", exception);
-            if (evidence != null) evidence.discardAllOriginals();
             return Outcome.failed(Failure.UNSUPPORTED_COORDINATES);
         } catch (RuntimeException exception) {
             if (recording != null) recording.problem("capturing-input", exception);
-            if (evidence != null) evidence.discardAllOriginals();
             return Outcome.failed(Failure.SNAPSHOT_FAILED);
         }
         if (attempt.live() == null && input.tileManifest().isEmpty()) {
@@ -557,7 +553,7 @@ public final class HighwayReviewController implements AutoCloseable {
             var result = evidence == null ? detector.detect(input, inputReader, attempt.token(), report)
                     : detector.detect(input, inputReader, attempt.token(), report, evidence);
             if (recording != null) recording.phase("detector-completed");
-            if (evidence != null) evidence.result("detector-result.json", result, null);
+            if (evidence != null) evidence.nativeResult(result);
             if (result.coverage().containsKey(Coverage.CHANGED_IMAGERY)) return Outcome.failed(Failure.CHANGED_IMAGERY);
             if (result.coverage().containsKey(Coverage.CAPACITY)) return Outcome.failed(Failure.CAPACITY);
             if (attempt.live() != null) {
@@ -570,7 +566,7 @@ public final class HighwayReviewController implements AutoCloseable {
                 ScanState state = footprint.area().isEmpty() ? ScanState.PARTIAL : input.tileManifest().isEmpty()
                         ? ScanState.NO_LOCAL_IMAGERY : partial ? ScanState.PARTIAL : ScanState.COMPLETE;
                 var mapped = registration.toMap(result);
-                if (evidence != null) evidence.result("map-result.json", mapped, source.scope());
+                if (evidence != null) evidence.mapResult(mapped, source.scope());
                 return new Outcome(state, Failure.NONE, footprint, mapped);
             }
             return new Outcome(input.tileManifest().keySet().equals(input.eligibleAddresses()) ? ScanState.COMPLETE : ScanState.PARTIAL,
@@ -1313,9 +1309,16 @@ public final class HighwayReviewController implements AutoCloseable {
         }
 
         void resolve(ScanState state, Failure failure, boolean committed) {
+            ReviewScanEvidence.Outcome outcome;
             synchronized (this) {
                 if (resolution != null) return;
-                resolution = new ReviewScanEvidence.Outcome(state, failure, committed, false);
+                outcome = new ReviewScanEvidence.Outcome(state, failure, committed, written);
+                resolution = outcome;
+            }
+            try {
+                target.resolved(outcome);
+            } catch (RuntimeException unavailable) {
+                // A recording callback must not change scan authority.
             }
             deliver();
         }
