@@ -51,15 +51,22 @@ class ReviewOsmEvidenceTest {
         var delta = ReviewOsmEvidence.compare(before,after); delta.writeJson(dir.resolve("changes.json"));
         String json = Files.readString(dir.resolve("changes.json"));
         assertTrue(json.contains("deletion")); assertTrue(json.contains("tags"));
+        node.setOsmId(123, 2);
+        var refreshed = ReviewOsmEvidence.capture(data,dir.resolve("refreshed.osm"));
+        ReviewOsmEvidence.compare(after,refreshed).writeJson(dir.resolve("version.json"));
+        assertTrue(Files.readString(dir.resolve("version.json")).contains("version_changed_origin_uncertain"));
         var other = ReviewOsmEvidence.capture(new DataSet(),dir.resolve("other.osm"));
         assertThrows(IllegalArgumentException.class, () -> ReviewOsmEvidence.compare(before,other));
     }
     @Test void recordsIncompleteReferencesInSidecar() throws Exception {
-        DataSet data = new DataSet(); data.addPrimitive(new Node(456));
+        DataSet data = new DataSet(); Node incomplete = new Node(456); data.addPrimitive(incomplete);
+        Relation relation = new Relation(); relation.addMember(new RelationMember("missing", incomplete)); data.addPrimitive(relation);
         var snapshot = ReviewOsmEvidence.capture(data,dir.resolve("incomplete.osm"));
         snapshot.writeIncompleteJson(dir.resolve("incomplete.json"));
         assertTrue(Files.readString(dir.resolve("incomplete.json")).contains("456"));
         var parsed = org.openstreetmap.josm.io.OsmReader.parseDataSet(Files.newInputStream(dir.resolve("incomplete.osm")), null);
         assertNotNull(parsed);
+        assertEquals(1, parsed.getRelations().size());
+        assertTrue(parsed.getRelations().iterator().next().getMember(0).getMember().isIncomplete());
     }
 }
