@@ -6,6 +6,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
 import java.util.concurrent.locks.Lock;
+import java.util.concurrent.TimeUnit;
 import org.openstreetmap.josm.data.Bounds;
 import org.openstreetmap.josm.data.coor.LatLon;
 import org.openstreetmap.josm.data.osm.*;
@@ -67,12 +68,40 @@ public final class ReviewOsmEvidence {
             }
         }
     }
+    /** The dataset could not be locked within the export time limit. */
+    public static final class Busy extends IOException {
+        public Busy() { super("OSM dataset is busy"); }
+    }
     /** Capture under the dataset read lock; call on a worker thread. */
     public static Snapshot capture(DataSet data, Path targetOsm) throws IOException {
-        Objects.requireNonNull(data); Objects.requireNonNull(targetOsm);
-        if (EventQueue.isDispatchThread()) throw new IllegalStateException("OSM evidence capture must run off the EDT");
-        Lock lock = data.getReadLock(); lock.lock();
+        checkCaptureArguments(data, targetOsm);
+        Lock lock = data.getReadLock();
+        lock.lock();
+        try { return captureLocked(data, targetOsm); }
+        finally { lock.unlock(); }
+    }
+    /** Capture for export, allowing at most two seconds to acquire the read lock. */
+    public static Snapshot captureForExport(DataSet data, Path targetOsm) throws IOException {
+        return captureForExport(data, targetOsm, 2000);
+    }
+    static Snapshot captureForExport(DataSet data, Path targetOsm, long timeoutMillis) throws IOException {
+        checkCaptureArguments(data, targetOsm);
+        Lock lock = data.getReadLock();
         try {
+            if (!lock.tryLock(timeoutMillis, TimeUnit.MILLISECONDS)) throw new Busy();
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Interrupted while waiting for OSM dataset", ex);
+        }
+        try { return captureLocked(data, targetOsm); }
+        finally { lock.unlock(); }
+    }
+    private static void checkCaptureArguments(DataSet data, Path targetOsm) {
+        Objects.requireNonNull(data);
+        Objects.requireNonNull(targetOsm);
+        if (EventQueue.isDispatchThread()) throw new IllegalStateException("OSM evidence capture must run off the EDT");
+    }
+    private static Snapshot captureLocked(DataSet data, Path targetOsm) throws IOException {
             Map<String,Item> items = new TreeMap<>();
             for (OsmPrimitive p : data.allPrimitives()) {
                 String type = p.getType().getAPIName();
@@ -89,7 +118,6 @@ public final class ReviewOsmEvidence {
                 if (out.checkError()) throw new IOException("Failed to write OSM evidence");
             }
             return new Snapshot(data, items, bounds);
-        } finally { lock.unlock(); }
     }
     private static final class EvidenceWriter extends OsmWriter {
         EvidenceWriter(PrintWriter out) { super(out, false, "0.6"); }
@@ -130,7 +158,14 @@ public final class ReviewOsmEvidence {
             if (Objects.equals(a, b) && !indirect) continue;
             Item x = b == null ? a : b;
             List<String> kinds = new ArrayList<>();
-            if (a == null) kinds.add(x.id < 0 ? "local_addition" : "positive_id_appearance_uncertain_download_or_import");
+            if (a == null) {
+                if (x.id < 0) kinds.add("local_addition");
+                else {
+                    kinds.add("positive_id_appearance_uncertain_download_or_import");
+                    if (x.modified) kinds.add("observed_modified_baseline_unavailable");
+                    if (x.deleted) kinds.add("observed_deleted_baseline_unavailable");
+                }
+            }
             else if (b == null) kinds.add("removed_from_dataset_uncertain");
             else {
                 if (a.deleted != b.deleted) kinds.add(b.deleted ? "deletion" : "undeletion");
@@ -143,8 +178,12 @@ public final class ReviewOsmEvidence {
             if (indirect) kinds.add("member_geometry");
             changes.add("{\"type\":\"" + x.type + "\",\"id\":" + x.id + ",\"kinds\":[" + kinds.stream().map(k -> "\""+k+"\"").reduce((u,v)->u+","+v).orElse("") + "]}");
             // New positive IDs, removals and version changes can be downloads or imports.
-            boolean local = a == null ? x.id < 0 : b != null && a.version == b.version;
-            if (!local || x.type.equals("relation")) continue;
+            boolean local = a == null ? x.id < 0 || x.modified || x.deleted : b != null && a.version == b.version;
+            if (!local) continue;
+            if (x.type.equals("relation")) {
+                if (a == null && (x.modified || x.deleted)) extents.addRelation(after, key);
+                continue;
+            }
             if (a == null) extents.addGeometry(b.geometry);
             else if (x.type.equals("node")) {
                 if (!a.geometry.equals(b.geometry) || !a.tags.equals(b.tags) || a.deleted != b.deleted) {
@@ -183,6 +222,23 @@ public final class ReviewOsmEvidence {
         private static final int LIMIT = 4096;
         private final List<Extent> boxes = new ArrayList<>();
         private boolean truncated;
+        void addRelation(Snapshot snapshot, String root) {
+            ArrayDeque<String> pending = new ArrayDeque<>();
+            Set<String> visited = new HashSet<>();
+            pending.add(root);
+            while (!pending.isEmpty()) {
+                String key = pending.remove();
+                if (!visited.add(key)) continue;
+                if (visited.size() > LIMIT || boxes.size() >= LIMIT) { truncated = true; break; }
+                Item item = snapshot.items.get(key);
+                if (item == null) continue;
+                addGeometry(item.geometry);
+                if (item.type.equals("relation")) for (String member : item.members) {
+                    int role = member.indexOf('/', member.indexOf('/') + 1);
+                    if (role >= 0) pending.add(member.substring(0, role));
+                }
+            }
+        }
         void addChangedSegments(List<List<Point>> before, List<List<Point>> after) {
             Set<Segment> a = segments(before), b = segments(after);
             for (Segment segment : a) if (!b.contains(segment)) addSegment(segment.a, segment.b);

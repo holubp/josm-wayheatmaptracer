@@ -102,4 +102,43 @@ class ReviewOsmEvidenceTest {
         assertTrue(Files.readString(dir.resolve("long.json")).contains("extents_truncated\":true"));
     }
 
+    @Test void newlyObservedModifiedAndDeletedPositiveObjectsGetLocalExtents() throws Exception {
+        DataSet data = new DataSet();
+        var before = ReviewOsmEvidence.capture(data, dir.resolve("new-before.osm"));
+        Node edited = new Node(101, 1); edited.setCoor(new LatLon(49, 16)); edited.setModified(true); data.addPrimitive(edited);
+        Node deleted = new Node(102, 1); deleted.setCoor(new LatLon(50, 16)); data.addPrimitive(deleted); deleted.setDeleted(true);
+        Node downloaded = new Node(103, 1); downloaded.setCoor(new LatLon(60, 16)); data.addPrimitive(downloaded);
+        Node relationMember = new Node(104, 1); relationMember.setCoor(new LatLon(51, 16)); data.addPrimitive(relationMember);
+        Relation observedRelation = new Relation(200, 1); observedRelation.addMember(new RelationMember("member", relationMember)); observedRelation.setModified(true); data.addPrimitive(observedRelation);
+        var after = ReviewOsmEvidence.capture(data, dir.resolve("new-after.osm"));
+        var delta = ReviewOsmEvidence.compare(before, after);
+        assertTrue(delta.extents().stream().anyMatch(e -> e.minLat() <= 49 && e.maxLat() >= 49));
+        assertTrue(delta.extents().stream().anyMatch(e -> e.minLat() <= 50 && e.maxLat() >= 50));
+        assertTrue(delta.extents().stream().noneMatch(e -> e.minLat() <= 60 && e.maxLat() >= 60));
+        assertTrue(delta.extents().stream().anyMatch(e -> e.minLat() <= 51 && e.maxLat() >= 51));
+        delta.writeJson(dir.resolve("new.json"));
+        String json = Files.readString(dir.resolve("new.json"));
+        assertTrue(json.contains("observed_modified_baseline_unavailable"));
+        assertTrue(json.contains("observed_deleted_baseline_unavailable"));
+    }
+    @Test void exportCaptureTimesOutOnBusyDataset() throws Exception {
+        DataSet data = new DataSet();
+        var locked = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        Thread holder = new Thread(() -> {
+            data.beginUpdate();
+            try { locked.countDown(); release.await(); }
+            catch (InterruptedException ex) { Thread.currentThread().interrupt(); }
+            finally { data.endUpdate(); }
+        });
+        holder.start();
+        try {
+            assertTrue(locked.await(5, java.util.concurrent.TimeUnit.SECONDS));
+            assertThrows(ReviewOsmEvidence.Busy.class, () -> ReviewOsmEvidence.captureForExport(data, dir.resolve("busy.osm"), 50));
+            assertFalse(Files.exists(dir.resolve("busy.osm")));
+        } finally { release.countDown(); holder.join(5000); }
+        assertFalse(holder.isAlive());
+        assertNotNull(ReviewOsmEvidence.captureForExport(data, dir.resolve("ready.osm")));
+    }
+
 }
