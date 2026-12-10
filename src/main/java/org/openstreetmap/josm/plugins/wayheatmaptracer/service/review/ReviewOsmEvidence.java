@@ -50,13 +50,15 @@ public final class ReviewOsmEvidence {
         private final List<String> changes;
         private final List<Extent> extents;
         private final boolean boundsChanged;
-        private Delta(List<String> changes, List<Extent> extents, boolean boundsChanged) {
-            this.changes = List.copyOf(changes); this.extents = List.copyOf(extents); this.boundsChanged = boundsChanged;
+        private final boolean extentsTruncated;
+        private Delta(List<String> changes, List<Extent> extents, boolean boundsChanged, boolean extentsTruncated) {
+            this.changes = List.copyOf(changes); this.extents = List.copyOf(extents); this.boundsChanged = boundsChanged; this.extentsTruncated = extentsTruncated;
         }
         public List<Extent> extents() { return extents; }
+        public boolean extentsTruncated() { return extentsTruncated; }
         public void writeJson(Path path) throws IOException {
             try (BufferedWriter out = Files.newBufferedWriter(path, StandardCharsets.UTF_8)) {
-                out.write("{\"schema\":1,\"semantics\":\"non_exhaustive_local_dataset_comparison\",\"download_bounds_changed\":" + boundsChanged + ",\"changes\":[");
+                out.write("{\"schema\":1,\"semantics\":\"non_exhaustive_local_dataset_comparison\",\"download_bounds_changed\":" + boundsChanged + ",\"extents_truncated\":" + extentsTruncated + ",\"changes\":[");
                 out.write(String.join(",", changes)); out.write("],\"extents\":[");
                 boolean first = true;
                 for (Extent e : extents) { if (!first) out.write(','); first = false;
@@ -77,7 +79,7 @@ public final class ReviewOsmEvidence {
                 List<String> members = new ArrayList<>();
                 if (p instanceof Way w) for (Node n : w.getNodes()) members.add("node/"+n.getUniqueId());
                 if (p instanceof Relation r) for (RelationMember m : r.getMembers()) members.add(m.getType().getAPIName()+"/"+m.getUniqueId()+"/"+m.getRole());
-                List<List<Point>> geometry = geometry(p, new HashSet<>());
+                List<List<Point>> geometry = geometry(p);
                 items.put(type+"/"+p.getUniqueId(), new Item(type,p.getUniqueId(),p.getVersion(),p.isDeleted(),p.isModified(),p.isIncomplete(),Map.copyOf(p.getKeys()),List.copyOf(members),geometry));
             }
             List<Extent> bounds = new ArrayList<>();
@@ -96,9 +98,7 @@ public final class ReviewOsmEvidence {
             for (Bounds b : data.getDataSourceBounds()) out.printf(Locale.ROOT,"  <bounds minlat='%s' minlon='%s' maxlat='%s' maxlon='%s' />%n",b.getMinLat(),b.getMinLon(),b.getMaxLat(),b.getMaxLon());
         }
     }
-    private static List<List<Point>> geometry(OsmPrimitive p, Set<String> seen) {
-        String key = p.getType().getAPIName()+"/"+p.getUniqueId();
-        if (!seen.add(key)) return List.of();
+    private static List<List<Point>> geometry(OsmPrimitive p) {
         List<List<Point>> result = new ArrayList<>();
         if (p instanceof Node n) { Point pt = point(n); if (pt != null) result.add(List.of(pt)); }
         if (p instanceof Way w) {
@@ -106,18 +106,28 @@ public final class ReviewOsmEvidence {
             for (Node n : w.getNodes()) { Point pt = point(n); if (pt == null) { if (!run.isEmpty()) result.add(List.copyOf(run)); run.clear(); } else run.add(pt); }
             if (!run.isEmpty()) result.add(List.copyOf(run));
         }
-        if (p instanceof Relation r) for (RelationMember m : r.getMembers()) result.addAll(geometry(m.getMember(), seen));
         return List.copyOf(result);
     }
     private static Point point(Node n) { LatLon c = n.getCoor(); return c == null || !Double.isFinite(c.lat()) || !Double.isFinite(c.lon()) ? null : new Point(c.lon(),c.lat()); }
     /** Compares keyed snapshots; positive-ID additions may be downloads or imports. */
     public static Delta compare(Snapshot before, Snapshot after) {
-        Objects.requireNonNull(before); Objects.requireNonNull(after);
+        Objects.requireNonNull(before);
+        Objects.requireNonNull(after);
         if (before.identity != after.identity) throw new IllegalArgumentException("Snapshots must come from the same dataset");
-        Set<String> keys = new TreeSet<>(before.items.keySet()); keys.addAll(after.items.keySet());
-        List<String> changes = new ArrayList<>(); List<Extent> boxes = new ArrayList<>();
+        Set<String> keys = new TreeSet<>(before.items.keySet());
+        keys.addAll(after.items.keySet());
+        Set<String> changedGeometry = new HashSet<>();
         for (String key : keys) {
-            Item a = before.items.get(key), b = after.items.get(key); if (Objects.equals(a,b)) continue;
+            Item a = before.items.get(key), b = after.items.get(key);
+            if ((a == null || b == null || !a.geometry.equals(b.geometry)) && !key.startsWith("relation/")) changedGeometry.add(key);
+        }
+        Set<String> affectedRelations = affectedRelations(before, after, changedGeometry);
+        List<String> changes = new ArrayList<>();
+        ExtentCollector extents = new ExtentCollector();
+        for (String key : keys) {
+            Item a = before.items.get(key), b = after.items.get(key);
+            boolean indirect = affectedRelations.contains(key);
+            if (Objects.equals(a, b) && !indirect) continue;
             Item x = b == null ? a : b;
             List<String> kinds = new ArrayList<>();
             if (a == null) kinds.add(x.id < 0 ? "local_addition" : "positive_id_appearance_uncertain_download_or_import");
@@ -130,21 +140,98 @@ public final class ReviewOsmEvidence {
                 if (a.version != b.version) kinds.add("version_changed_origin_uncertain");
                 if (a.modified != b.modified || a.incomplete != b.incomplete) kinds.add("state");
             }
-            changes.add("{\"type\":\""+x.type+"\",\"id\":"+x.id+",\"kinds\":["+kinds.stream().map(k -> "\""+k+"\"").reduce((u,v)->u+","+v).orElse("")+"]}");
-            if (a != null) addExtents(boxes,a.geometry); if (b != null) addExtents(boxes,b.geometry);
-        }
-        return new Delta(changes, boxes, !before.bounds.equals(after.bounds));
-    }
-    private static void addExtents(List<Extent> boxes, List<List<Point>> geometry) {
-        for (List<Point> line : geometry) {
-            if (line.size() == 1) addBox(boxes,line.get(0),line.get(0));
-            for (int i=1;i<line.size();i++) {
-                Point a=line.get(i-1), b=line.get(i);
-                int count=(int)Math.ceil(Math.max(Math.abs(a.lat-b.lat),Math.abs(a.lon-b.lon))/.005);
-                if (count > 10000) throw new IllegalArgumentException("Affected segment too long for bounded imagery extents");
-                count=Math.max(1,count);
-                for (int j=0;j<count;j++) addBox(boxes, interpolate(a,b,(double)j/count),interpolate(a,b,(double)(j+1)/count));
+            if (indirect) kinds.add("member_geometry");
+            changes.add("{\"type\":\"" + x.type + "\",\"id\":" + x.id + ",\"kinds\":[" + kinds.stream().map(k -> "\""+k+"\"").reduce((u,v)->u+","+v).orElse("") + "]}");
+            // New positive IDs, removals and version changes can be downloads or imports.
+            boolean local = a == null ? x.id < 0 : b != null && a.version == b.version;
+            if (!local || x.type.equals("relation")) continue;
+            if (a == null) extents.addGeometry(b.geometry);
+            else if (x.type.equals("node")) {
+                if (!a.geometry.equals(b.geometry) || !a.tags.equals(b.tags) || a.deleted != b.deleted) {
+                    extents.addGeometry(a.geometry); extents.addGeometry(b.geometry);
+                }
+            } else if (!a.geometry.equals(b.geometry)) {
+                extents.addChangedSegments(a.geometry, b.geometry);
+            } else if (!a.tags.equals(b.tags) || a.deleted != b.deleted || !a.members.equals(b.members)) {
+                extents.addGeometry(a.geometry);
             }
+        }
+        return new Delta(changes, extents.boxes, !before.bounds.equals(after.bounds), extents.truncated);
+    }
+
+    private static Set<String> affectedRelations(Snapshot before, Snapshot after, Set<String> changed) {
+        Map<String, Set<String>> parents = new HashMap<>();
+        for (Snapshot snapshot : List.of(before, after)) {
+            for (var entry : snapshot.items.entrySet()) {
+                if (!entry.getKey().startsWith("relation/")) continue;
+                for (String member : entry.getValue().members) {
+                    int role = member.indexOf('/', member.indexOf('/') + 1);
+                    if (role >= 0) parents.computeIfAbsent(member.substring(0, role), k -> new HashSet<>()).add(entry.getKey());
+                }
+            }
+        }
+        Set<String> affected = new HashSet<>();
+        ArrayDeque<String> queue = new ArrayDeque<>(changed);
+        while (!queue.isEmpty()) for (String parent : parents.getOrDefault(queue.remove(), Set.of())) {
+            if (affected.add(parent)) queue.add(parent);
+        }
+        return affected;
+    }
+
+    private record Segment(Point a, Point b) { }
+    private static final class ExtentCollector {
+        private static final int LIMIT = 4096;
+        private final List<Extent> boxes = new ArrayList<>();
+        private boolean truncated;
+        void addChangedSegments(List<List<Point>> before, List<List<Point>> after) {
+            Set<Segment> a = segments(before), b = segments(after);
+            for (Segment segment : a) if (!b.contains(segment)) addSegment(segment.a, segment.b);
+            for (Segment segment : b) if (!a.contains(segment)) addSegment(segment.a, segment.b);
+        }
+        private static Set<Segment> segments(List<List<Point>> geometry) {
+            Set<Segment> result = new LinkedHashSet<>();
+            for (List<Point> line : geometry) for (int i = 1; i < line.size(); i++) result.add(new Segment(line.get(i - 1), line.get(i)));
+            return result;
+        }
+        void addGeometry(List<List<Point>> geometry) {
+            for (List<Point> line : geometry) {
+                if (line.size() == 1) addBox(line.get(0), line.get(0));
+                for (int i = 1; i < line.size(); i++) addSegment(line.get(i-1), line.get(i));
+            }
+        }
+        private void addSegment(Point a, Point b) {
+            double dx = b.lon - a.lon;
+            if (dx > 180) dx -= 360;
+            if (dx < -180) dx += 360;
+            int count = (int) Math.ceil(Math.max(Math.abs(a.lat-b.lat), Math.abs(dx)) / .005);
+            if (count > 10) { truncated = true; addBox(a, a); addBox(b, b); return; }
+            count = Math.max(1, count);
+            for (int i=0; i<count; i++) {
+                double t1=(double)i/count, t2=(double)(i+1)/count;
+                double lon1=a.lon+dx*t1, lon2=a.lon+dx*t2;
+                double lat1=a.lat+(b.lat-a.lat)*t1, lat2=a.lat+(b.lat-a.lat)*t2;
+                double boundary=dx > 0 ? 180 : -180;
+                if ((dx > 0 && lon1 < boundary && lon2 > boundary)
+                        || (dx < 0 && lon1 > boundary && lon2 < boundary)) {
+                    double t=(boundary-a.lon)/dx;
+                    double lat=a.lat+(b.lat-a.lat)*t;
+                    addBox(new Point(normalize(lon1),lat1),new Point(boundary,lat));
+                    addBox(new Point(-boundary,lat),new Point(normalize(lon2),lat2));
+                } else {
+                    double n1=normalize(lon1), n2=normalize(lon2);
+                    if (Math.abs(n1-n2)>180) {
+                        if (Math.abs(n1)==180) n1=-n1;
+                        if (Math.abs(n2)==180) n2=-n2;
+                    }
+                    addBox(new Point(n1,lat1),new Point(n2,lat2));
+                }
+            }
+        }
+        private double normalize(double lon) { return lon > 180 ? lon - 360 : lon < -180 ? lon + 360 : lon; }
+        private void addBox(Point a, Point b) {
+            if (boxes.size() >= LIMIT) { truncated = true; return; }
+            double pad=.0003;
+            boxes.add(new Extent(Math.max(-180,Math.min(a.lon,b.lon)-pad),Math.max(-90,Math.min(a.lat,b.lat)-pad),Math.min(180,Math.max(a.lon,b.lon)+pad),Math.min(90,Math.max(a.lat,b.lat)+pad)));
         }
     }
     private static String quote(String value) {
@@ -158,10 +245,5 @@ public final class ReviewOsmEvidence {
             default: if (c < 32) b.append(String.format(Locale.ROOT,"\\u%04x",(int)c)); else b.append(c);
         } }
         return b.append('"').toString();
-    }
-    private static Point interpolate(Point a, Point b, double t) { return new Point(a.lon+(b.lon-a.lon)*t,a.lat+(b.lat-a.lat)*t); }
-    private static void addBox(List<Extent> boxes, Point a, Point b) {
-        double pad=.0003;
-        boxes.add(new Extent(Math.max(-180,Math.min(a.lon,b.lon)-pad),Math.max(-90,Math.min(a.lat,b.lat)-pad),Math.min(180,Math.max(a.lon,b.lon)+pad),Math.min(90,Math.max(a.lat,b.lat)+pad)));
     }
 }

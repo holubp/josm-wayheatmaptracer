@@ -69,4 +69,37 @@ class ReviewOsmEvidenceTest {
         assertEquals(1, parsed.getRelations().size());
         assertTrue(parsed.getRelations().iterator().next().getMember(0).getMember().isIncomplete());
     }
+    @Test void downloadedObjectsAndIndirectRelationsDoNotExpandEditExtents() throws Exception {
+        DataSet data = new DataSet();
+        Node node = new Node(10, 1); node.setCoor(new LatLon(49, 16)); data.addPrimitive(node);
+        Node distant = new Node(11, 1); distant.setCoor(new LatLon(49.5, 16.5)); data.addPrimitive(distant);
+        Way way = new Way(20, 1); way.setNodes(List.of(node, distant)); data.addPrimitive(way);
+        Relation relation = new Relation(30, 1); relation.addMember(new RelationMember("route", way)); data.addPrimitive(relation);
+        var before = ReviewOsmEvidence.capture(data, dir.resolve("priority-before.osm"));
+        node.setCoor(new LatLon(49.0001, 16));
+        Node downloaded = new Node(100, 1); downloaded.setCoor(new LatLon(60, 30)); data.addPrimitive(downloaded);
+        var after = ReviewOsmEvidence.capture(data, dir.resolve("priority-after.osm"));
+        var delta = ReviewOsmEvidence.compare(before, after);
+        assertFalse(delta.extents().isEmpty());
+        assertTrue(delta.extents().stream().allMatch(e -> e.maxLat() < 50));
+        delta.writeJson(dir.resolve("priority.json"));
+        String json = Files.readString(dir.resolve("priority.json"));
+        assertTrue(json.contains("positive_id_appearance_uncertain_download_or_import"));
+        assertTrue(json.contains("member_geometry"));
+    }
+    @Test void longAndDatelineSegmentsDoNotAbortOrSpanWorld() throws Exception {
+        DataSet data = new DataSet();
+        var before = ReviewOsmEvidence.capture(data, dir.resolve("long-before.osm"));
+        Node a = new Node(new LatLon(0, 179.999)); Node b = new Node(new LatLon(0, -179.999));
+        Node c = new Node(new LatLon(60, -100));
+        Node edge = new Node(new LatLon(0, 180));
+        data.addPrimitive(a); data.addPrimitive(b); data.addPrimitive(c); data.addPrimitive(edge);
+        Way way = new Way(); way.setNodes(List.of(a,edge,b,c)); data.addPrimitive(way);
+        var delta = ReviewOsmEvidence.compare(before, ReviewOsmEvidence.capture(data, dir.resolve("long-after.osm")));
+        assertTrue(delta.extents().size() <= 4096);
+        assertTrue(delta.extents().stream().allMatch(e -> e.maxLon() - e.minLon() < .02));
+        delta.writeJson(dir.resolve("long.json"));
+        assertTrue(Files.readString(dir.resolve("long.json")).contains("extents_truncated\":true"));
+    }
+
 }
