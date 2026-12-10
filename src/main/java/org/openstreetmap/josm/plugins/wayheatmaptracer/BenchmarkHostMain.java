@@ -161,6 +161,7 @@ public final class BenchmarkHostMain {
         ManagedHeatmapConfig config = fixtureSource.config();
         ProjectionRegistry.setProjection(Projections.getProjectionByCode("EPSG:3857"));
         PluginPreferences.save(config);
+        PluginPreferences.acknowledgeStravaOsmEditingPurpose();
         fixtureSource.saveCacheGenerationPreference();
         PluginPreferences.saveTracingSettings(new TracingSettings(TracingSettings.CURRENT_SCHEMA_VERSION,
                 TrackerMode.PROBABILISTIC, RecoverySettings.defaults(7.01), false,

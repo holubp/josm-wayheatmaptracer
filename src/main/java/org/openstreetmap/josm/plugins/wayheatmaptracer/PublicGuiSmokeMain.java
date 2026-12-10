@@ -105,6 +105,7 @@ public final class PublicGuiSmokeMain {
                 ? AlignmentMode.MOVE_EXISTING_NODES
                 : engine == TrackerMode.CORRIDOR_AWARE ? AlignmentMode.PRECISE_SHAPE : requestedMode;
             // Supported starting engines survive; historical Hybrid remains a migration row.
+            if (!visibleGui) PluginPreferences.acknowledgeStravaOsmEditingPurpose();
             PluginPreferences.save((visibleGui?config(false,false).withAlignmentMode(savedMode):stepwiseConfig(savedMode)).withTrackerMode(engine));
             PluginPreferences.saveTracingSettings(new TracingSettings(
                     TracingSettings.CURRENT_SCHEMA_VERSION, engine,

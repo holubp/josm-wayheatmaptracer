@@ -106,6 +106,7 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.TilePurpose;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.TileReliabilityPolicy;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.TransportResponse;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.ui.HighwayReviewDialog;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.ui.StravaOsmEditingAcknowledgement;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.util.PluginDirectories;
 import org.openstreetmap.josm.spi.preferences.Config;
 import org.openstreetmap.josm.tools.Shortcut;
@@ -413,6 +414,10 @@ public final class MissingHighwayGuiSmokeMain {
                         "Expected three stock reads before explicit coverage verification");
                 if (preexisting) plugin = loadProductionPlugin(candidate);
 
+                require(!PluginPreferences.hasAcknowledgedStravaOsmEditingPurpose(),
+                        "A new profile with synthetic credentials must still ask on first use");
+                answerImageryPrompt("Cancel", false);
+                answerImageryPrompt("Continue", true);
                 var imagery = edt(() -> {
                     var managed = (ManagedHeatmapLayer) ManagedImageryService.applyOrUpdateManagedLayer();
                     managed.getDisplaySettings().setAutoZoom(false);
@@ -886,10 +891,29 @@ public final class MissingHighwayGuiSmokeMain {
         passed(run, Check.OSM_UNCHANGED_AFTER_RESTART);
     }
 
+    private static void answerImageryPrompt(String choice, boolean expected) throws Exception {
+        var result = new FutureTask<>(() -> StravaOsmEditingAcknowledgement.confirm(MainApplication.getMainFrame()));
+        SwingUtilities.invokeLater(result);
+        await("first-use imagery acknowledgement", () -> {
+            for (Window window : Window.getWindows()) {
+                if (window instanceof JDialog dialog && dialog.isShowing() && dialog.isModal()
+                        && dialog.getTitle().equals("WayHeatmapTracer")) {
+                    button(dialog, choice).doClick(0);
+                    return true;
+                }
+            }
+            return false;
+        });
+        require(result.get(10, TimeUnit.SECONDS) == expected
+                        && PluginPreferences.hasAcknowledgedStravaOsmEditingPurpose() == expected,
+                "Unexpected result of imagery acknowledgement " + choice);
+    }
+
     private static void ordinaryTracing(Path run) throws Exception {
         var fixture = PublicGuiSmokeFixture.create(run.resolve("tracing"));
         var config = config(15);
         PluginPreferences.save(config);
+        PluginPreferences.acknowledgeStravaOsmEditingPurpose();
         PluginPreferences.saveTracingSettings(new TracingSettings(TracingSettings.CURRENT_SCHEMA_VERSION,
                 TrackerMode.PROBABILISTIC, RecoverySettings.defaults(7.01), false, AlignmentSourceMode.MANAGED_TILES));
         PluginPreferences.saveGeometryCleanup(GeometryCleanupConfig.disabled());

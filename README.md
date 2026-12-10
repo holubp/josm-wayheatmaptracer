@@ -310,6 +310,10 @@ The shortcut keys below are requested defaults. JOSM may reassign a conflict or 
 
 ### Missing Highway Review
 
+When you first enable managed Strava imagery, **Continue** saves your
+OSM-editing acknowledgement in your JOSM preferences. You can cancel and
+return later. [How the plugin uses Strava imagery](docs/strava-imagery-use.md).
+
 With an editable OSM layer and one visible managed heatmap, open
 **More tools → Missing Highway Review** in Web Mercator. Click **Scan this
 view** to review the current map viewport using the heatmap tiles already

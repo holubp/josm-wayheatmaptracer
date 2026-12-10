@@ -1,6 +1,6 @@
 # Implement the one-time OSM-editing acknowledgement and standing release rule
 
-**Status:** Policy and developer release link recorded. Runtime acknowledgement and integrated verification pending. Base for this independent work is G011 commit `6ede528b`. [Approved decision and exact prompt](../../strava-imagery-use.md).
+**Status:** Implemented at `e920bdff` and integrated for 0.23.0-rc.3. Focused tests cover first use, cancellation, upgrades and historical JOSM session layers. The release qualification runs the actual Continue and Cancel buttons on JOSM 19555 and checks request counts around Scan and rescan. [Approved decision and exact prompt](../../strava-imagery-use.md).
 
 ## Parallel ownership
 
