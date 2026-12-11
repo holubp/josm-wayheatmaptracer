@@ -68,14 +68,21 @@ public final class HighwayGapDetector {
     private static final double SEPARATE_VALLEY_FRACTION = .40;
     private static final int MAX_SEPARATION_PROBES = 128;
     private final int cachedTiles;
+    private final int maximumPortions;
 
     public HighwayGapDetector() {
         this(CACHED_TILES);
     }
 
     HighwayGapDetector(int cachedTiles) {
+        this(cachedTiles, MAX_PORTIONS);
+    }
+
+    HighwayGapDetector(int cachedTiles, int maximumPortions) {
         if (cachedTiles < 1) throw new IllegalArgumentException("Scalar tile cache must hold at least one tile");
+        if (maximumPortions < 1) throw new IllegalArgumentException("Result capacity must hold at least one portion");
         this.cachedTiles = cachedTiles;
+        this.maximumPortions = maximumPortions;
     }
 
     /** Physical image and OSM halo needed around each compared ridge sample. */
@@ -165,9 +172,13 @@ public final class HighwayGapDetector {
             }
             RoadIndex roads = new RoadIndex(segments, work, true);
             coverage.notes = new RidgeNotes(frame, paths.stream().mapToInt(path -> path.size() - 1).sum(), evidence);
-            List<ReviewArea> results = compare(paths, roads, raster, coverage, input.options(), token, progress);
+            List<ReviewArea> results = compare(paths, roads, raster, coverage, input.options(), token, progress,
+                    maximumPortions, work);
             progress.update(95, 95, 0, 1);
             results = groupAreas(results, frame, coverage.assessed, work);
+            if (coverage.notes.capacityExcluded != null) {
+                coverage.exclude(CAPACITY, coverage.notes.capacityExcluded);
+            }
             check(token);
             progress.update(99, 99, 0, 1);
             return coverage.result(results);
@@ -850,6 +861,7 @@ public final class HighwayGapDetector {
         private final RidgeMeasurement[] measurements;
         private final Consumer<ReviewScanEvidence.RidgeEdge> evidence;
         private int size;
+        private Area capacityExcluded;
 
         RidgeNotes(Frame frame, int capacity, Consumer<ReviewScanEvidence.RidgeEdge> evidence) {
             this.frame = frame;
@@ -890,6 +902,10 @@ public final class HighwayGapDetector {
             for (int i = 0; i < size; i++) {
                 double dx = xs[i] - x, dy = ys[i] - y, distance = dx * dx + dy * dy;
                 if (distance < best) {
+                    if (capacityExcluded != null) {
+                        GeographicPoint midpoint = frame.point(xs[i], ys[i]);
+                        if (capacityExcluded.contains(midpoint.lon(), midpoint.lat())) continue;
+                    }
                     best = distance;
                     found = measurements[i];
                 }
@@ -1003,7 +1019,8 @@ public final class HighwayGapDetector {
     }
 
     private static List<ReviewArea> compare(List<List<RidgePoint>> paths, RoadIndex roads, Raster raster,
-            ScanCoverage coverage, ReviewScanOptions options, CancellationToken token, ScanProgress progress) {
+            ScanCoverage coverage, ReviewScanOptions options, CancellationToken token, ScanProgress progress,
+            int maximumPortions, ComparisonWork work) {
         List<MeasuredPath> measuredPaths = new ArrayList<>();
         for (int pathIndex = 0; pathIndex < paths.size(); pathIndex++) {
             check(token);
@@ -1021,12 +1038,43 @@ public final class HighwayGapDetector {
             markUnknownComparison(measured, raster.frame, coverage, token);
             measuredPaths.add(measured);
         }
-        List<ReviewArea> areas = new ArrayList<>();
+        List<PendingArea> pending = new ArrayList<>();
         int totalPortions = 0;
         for (MeasuredPath measured : measuredPaths) {
             keepAssessedEvidence(measured, raster.frame, coverage.assessed, token);
-            totalPortions += appendAreas(areas, measured, raster.frame, coverage.assessed, options,
-                    MAX_PORTIONS - totalPortions, token, coverage.notes);
+            totalPortions += describeAreas(pending, measured, options, token, coverage.notes);
+        }
+        boolean[] retain = null;
+        if (totalPortions > maximumPortions) {
+            List<ReviewOutputBudget.AreaCost> costs = new ArrayList<>(pending.size());
+            for (PendingArea area : pending) {
+                check(token);
+                Rectangle2D bounds = null;
+                for (PendingPortion portion : area.portions) {
+                    Rectangle2D next = portion.bounds(raster.frame, work);
+                    if (bounds == null) bounds = next;
+                    else Rectangle2D.union(bounds, next, bounds);
+                }
+                costs.add(new ReviewOutputBudget.AreaCost(bounds, area.portions.size()));
+            }
+            var budget = ReviewOutputBudget.allocate(coverage.assessed, coverage.downloaded.getBounds2D(),
+                    costs, maximumPortions, work::visit);
+            retain = budget.retained();
+            coverage.notes.capacityExcluded = budget.excluded();
+        }
+        List<ReviewArea> areas = new ArrayList<>();
+        for (int i = 0; i < pending.size(); i++) {
+            check(token);
+            if (retain != null && !retain[i]) continue;
+            List<SupportedPortion> portions = new ArrayList<>();
+            for (PendingPortion portion : pending.get(i).portions) {
+                GeographicShape geometry = shape(portion.edges, portion.start, portion.end,
+                        raster.frame, BasicStroke.CAP_ROUND);
+                geometry.footprint.intersect(coverage.assessed);
+                portions.add(new SupportedPortion(portion.reason, portion.length, geometry.points,
+                        new Footprint(geometry.footprint)));
+            }
+            areas.add(area(portions));
         }
         return areas;
     }
@@ -1531,11 +1579,36 @@ public final class HighwayGapDetector {
         }
     }
 
-    private static int appendAreas(List<ReviewArea> areas, MeasuredPath path, Frame frame, Area assessed,
-            ReviewScanOptions options, int remainingPortions, CancellationToken token, RidgeNotes notes) {
+    private record PendingArea(List<PendingPortion> portions) { }
+
+    private record PendingPortion(List<RidgeEdge> edges, int start, int end, Reason reason, double length) {
+        Rectangle2D bounds(Frame frame, ComparisonWork work) {
+            RidgePoint first = edges.get(start).a;
+            GeographicPoint point = frame.point(first.x, first.y);
+            var raw = new Rectangle2D.Double(point.lon(), point.lat(), 0, 0);
+            for (int i = start; i < end; i++) {
+                work.visit();
+                RidgePoint next = edges.get(i).b;
+                point = frame.point(next.x, next.y);
+                raw.add(point.lon(), point.lat());
+            }
+            AffineTransform metric = metricTransform(raw);
+            double radius = (float) Math.max(3, 2 * edges.get(start).pitch) / 2.0;
+            double dx = radius / metric.getScaleX();
+            double dy = radius / metric.getScaleY();
+            double west = Math.nextDown(raw.getMinX() - dx);
+            double east = Math.nextUp(raw.getMaxX() + dx);
+            double south = Math.nextDown(raw.getMinY() - dy);
+            double north = Math.nextUp(raw.getMaxY() + dy);
+            return new Rectangle2D.Double(west, south, Math.nextUp(east - west), Math.nextUp(north - south));
+        }
+    }
+
+    private static int describeAreas(List<PendingArea> areas, MeasuredPath path, ReviewScanOptions options,
+            CancellationToken token, RidgeNotes notes) {
         List<RidgeEdge> edges = path.edges;
         Evidence[] labels = path.labels;
-        List<SupportedPortion> portions = new ArrayList<>();
+        List<PendingPortion> portions = new ArrayList<>();
         int count = 0;
         int priorEnd = -1;
         for (int i = 0; i < labels.length;) {
@@ -1563,21 +1636,18 @@ public final class HighwayGapDetector {
             }
             if ((label == Evidence.MISSING || label == Evidence.DEVIATION)
                     && length >= options.minimumOutsideLengthMetres()) {
-                if (count == remainingPortions) throw new CapacityExceeded();
                 if (priorEnd != i && !portions.isEmpty()) {
-                    areas.add(area(portions));
-                    portions.clear();
+                    areas.add(new PendingArea(portions));
+                    portions = new ArrayList<>();
                 }
-                GeographicShape geometry = shape(edges, i, end, frame, BasicStroke.CAP_ROUND);
-                geometry.footprint.intersect(assessed);
                 Reason reason = label == Evidence.MISSING ? Reason.MISSING_WAY : Reason.SUSPICIOUS_DEVIATION;
-                portions.add(new SupportedPortion(reason, length, geometry.points, new Footprint(geometry.footprint)));
+                portions.add(new PendingPortion(edges, i, end, reason, length));
                 priorEnd = end;
                 count++;
             }
             i = end;
         }
-        if (!portions.isEmpty()) areas.add(area(portions));
+        if (!portions.isEmpty()) areas.add(new PendingArea(portions));
         return count;
     }
 

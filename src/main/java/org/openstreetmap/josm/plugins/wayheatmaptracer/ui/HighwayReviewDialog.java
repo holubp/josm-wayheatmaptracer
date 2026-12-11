@@ -667,6 +667,8 @@ public final class HighwayReviewDialog extends ToggleDialog {
         private static String partialScanText(View view) {
             if (view.scanFootprint().area().isEmpty())
                 return "No recorded OSM coverage here. Download OSM data for this view.";
+            if (hasCoverage(view, Coverage.CAPACITY))
+                return "Scan reached its result limit. Zoom in and rescan the skipped area.";
             if (hasCoverage(view, Coverage.ASSESSED)) return "Scan complete with partial coverage";
             if (hasCoverage(view, Coverage.BOUNDARY_MARGIN))
                 return "No area assessed. Widen the view or download and verify more OSM coverage.";

@@ -1116,6 +1116,32 @@ class HighwayReviewControllerTest {
         assertFalse(controller.view().actions().canCancelScan());
     }
 
+    @Test void outputCapacityWithAssessedGroundPublishesPartialEvenWithoutFindings() throws Exception {
+        open(ALLOWED);
+        fixedResult = new ReviewScanResult(List.of(), Map.of(
+                ReviewScanResult.Coverage.ASSESSED, LEFT_AREA,
+                ReviewScanResult.Coverage.CAPACITY, RIGHT_AREA));
+        controller.requestScan();
+        runWorker();
+
+        assertEquals(ScanState.PARTIAL, controller.view().scanState());
+        assertEquals(Failure.NONE, controller.view().failure());
+        assertMask(LEFT_AREA, controller.view().coverage().get(ReviewScanResult.Coverage.ASSESSED));
+        assertMask(RIGHT_AREA, controller.view().coverage().get(ReviewScanResult.Coverage.CAPACITY));
+    }
+
+    @Test void outputCapacityWithNoAssessedGroundRemainsARefusal() throws Exception {
+        open(ALLOWED);
+        fixedResult = new ReviewScanResult(List.of(), Map.of(
+                ReviewScanResult.Coverage.ASSESSED, empty(),
+                ReviewScanResult.Coverage.CAPACITY, DOWNLOAD));
+        controller.requestScan();
+        runWorker();
+
+        assertEquals(ScanState.FAILED, controller.view().scanState());
+        assertEquals(Failure.CAPACITY, controller.view().failure());
+    }
+
     @Test void hostScopeFailureRetainsDownloadedFootprintForReset() throws Exception {
         open(ALLOWED);
         store.mark(SOURCE.scope(), RIGHT_AREA, ReviewStatus.DONE).join();

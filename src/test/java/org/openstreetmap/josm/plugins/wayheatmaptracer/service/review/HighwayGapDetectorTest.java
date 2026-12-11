@@ -614,6 +614,49 @@ class HighwayGapDetectorTest {
         assertEquals(0, scene.readCalls);
     }
 
+    @Test void outputLimitKeepsCompleteAreasAndConservesAssessedGround() {
+        Scene scene = new Scene(0, 0);
+        for (int latitudeOffset : List.of(-32, 0, 32)) {
+            scene.ridge(-27, latitudeOffset, 27, latitudeOffset, .95, 1.1);
+        }
+        var fullNotes = new ArrayList<ReviewScanEvidence.RidgeEdge>();
+        var full = scene.scan(STANDARD, new HighwayGapDetector(64, 4), fullNotes::add);
+        assertEquals(3, portions(full).size());
+        assertSameScan(full, scene.scan(STANDARD, new HighwayGapDetector(64, 3)));
+
+        var limitedNotes = new ArrayList<ReviewScanEvidence.RidgeEdge>();
+        var limited = scene.scan(STANDARD, new HighwayGapDetector(64, 2), limitedNotes::add);
+        assertEquals(2, portions(limited).size());
+        assertEquals(fullNotes, limitedNotes, "Overflow must record observations exactly once");
+        for (var retained : portions(limited)) {
+            assertTrue(portions(full).stream().anyMatch(original -> original.reason() == retained.reason()
+                    && original.points().equals(retained.points())
+                    && original.supportedLengthMetres() == retained.supportedLengthMetres()
+                    && original.footprint().area().equals(retained.footprint().area())));
+        }
+        var assessed = limited.coverage().get(Coverage.ASSESSED).area();
+        var capacity = limited.coverage().get(Coverage.CAPACITY).area();
+        var shared = new Area(assessed);
+        shared.intersect(capacity);
+        assertTrue(shared.isEmpty());
+        assessed.add(capacity);
+        assessed.exclusiveOr(full.coverage().get(Coverage.ASSESSED).area());
+        assertTrue(assessed.isEmpty());
+
+        var registration = new ReviewRasterRegistration("EPSG:3857", 18, -24);
+        var registered = registration.toMap(limited);
+        for (var original : portions(full)) {
+            var point = original.points().get(original.points().size() / 2);
+            var mapPoint = registration.toMap(new org.openstreetmap.josm.data.coor.LatLon(point.lat(), point.lon()));
+            String explanation = registered.explain(mapPoint.lon(), mapPoint.lat(), STANDARD);
+            if (capacity.contains(point.lon(), point.lat())) {
+                assertTrue(explanation.startsWith("Unassessed here."), explanation);
+            } else {
+                assertTrue(explanation.startsWith("Missing way."), explanation);
+            }
+        }
+    }
+
     @Test void smallCachesPreserveCoverageGroupingLabelsAndGeometryAcrossSeams() {
         Scene mixed = displaced(64, 9);
         mixed.ridge(-31, -3, 0, -3, .55, 1.1);

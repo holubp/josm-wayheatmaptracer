@@ -555,12 +555,14 @@ public final class HighwayReviewController implements AutoCloseable {
             if (recording != null) recording.phase("detector-completed");
             if (evidence != null) evidence.nativeResult(result);
             if (result.coverage().containsKey(Coverage.CHANGED_IMAGERY)) return Outcome.failed(Failure.CHANGED_IMAGERY);
-            if (result.coverage().containsKey(Coverage.CAPACITY)) return Outcome.failed(Failure.CAPACITY);
+            Footprint assessed = result.coverage().get(Coverage.ASSESSED);
+            boolean hasAssessedGround = assessed != null && !assessed.area().isEmpty();
+            boolean capacityLimited = result.coverage().containsKey(Coverage.CAPACITY);
+            if (capacityLimited && !hasAssessedGround) return Outcome.failed(Failure.CAPACITY);
             if (attempt.live() != null) {
                 var registration = attempt.live().registration();
                 var footprint = new Footprint(registration.toMap(input.downloaded().area()));
-                Footprint assessed = result.coverage().get(Coverage.ASSESSED);
-                boolean partial = assessed == null || assessed.area().isEmpty()
+                boolean partial = capacityLimited || !hasAssessedGround
                         || List.of(Coverage.UNKNOWN_IMAGERY, Coverage.UNKNOWN_OSM, Coverage.UNKNOWN_COMPARISON_SUPPORT)
                             .stream().map(result.coverage()::get).anyMatch(mask -> mask != null && !mask.area().isEmpty());
                 ScanState state = footprint.area().isEmpty() ? ScanState.PARTIAL : input.tileManifest().isEmpty()
@@ -569,7 +571,8 @@ public final class HighwayReviewController implements AutoCloseable {
                 if (evidence != null) evidence.mapResult(mapped, source.scope());
                 return new Outcome(state, Failure.NONE, footprint, mapped);
             }
-            return new Outcome(input.tileManifest().keySet().equals(input.eligibleAddresses()) ? ScanState.COMPLETE : ScanState.PARTIAL,
+            boolean partial = capacityLimited || !input.tileManifest().keySet().equals(input.eligibleAddresses());
+            return new Outcome(partial ? ScanState.PARTIAL : ScanState.COMPLETE,
                     Failure.NONE, input.downloaded(), result);
         } catch (CancellationException exception) {
             return Outcome.cancelled();
