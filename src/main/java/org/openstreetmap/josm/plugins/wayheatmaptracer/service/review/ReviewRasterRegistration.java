@@ -3,6 +3,7 @@ package org.openstreetmap.josm.plugins.wayheatmaptracer.service.review;
 import java.awt.geom.Area;
 import java.awt.geom.Path2D;
 import java.awt.geom.PathIterator;
+import java.awt.geom.Rectangle2D;
 import org.openstreetmap.josm.data.coor.EastNorth;
 import org.openstreetmap.josm.data.coor.ILatLon;
 import org.openstreetmap.josm.data.coor.LatLon;
@@ -28,6 +29,17 @@ public record ReviewRasterRegistration(String projectionCode, double east, doubl
     /** Maps a geographic location on the map back to the original PNG's native coordinates. */
     public LatLon toRaster(ILatLon map) {
         return translate(map, -east, -north);
+    }
+
+    /** Returns the clicked screen centre in the unshifted raster coordinate frame. */
+    public ReviewArea.GeographicPoint rasterViewCentre(Rectangle2D mapBounds) {
+        var projection = Projections.getProjectionByCode(projectionCode);
+        EastNorth southwest = projection.latlon2eastNorth(new LatLon(mapBounds.getMinY(), mapBounds.getMinX()));
+        EastNorth northeast = projection.latlon2eastNorth(new LatLon(mapBounds.getMaxY(), mapBounds.getMaxX()));
+        var nativeCentre = projection.eastNorth2latlon(new EastNorth(
+                (southwest.east() + northeast.east()) / 2 - east, (southwest.north() + northeast.north()) / 2 - north));
+        if (!nativeCentre.isValid()) throw new ReviewScanSnapshot.CoordinateSupportException();
+        return new ReviewArea.GeographicPoint(nativeCentre.lon(), nativeCentre.lat());
     }
 
     /** Maps the vertices of a geographic polygon back to map coordinates. */

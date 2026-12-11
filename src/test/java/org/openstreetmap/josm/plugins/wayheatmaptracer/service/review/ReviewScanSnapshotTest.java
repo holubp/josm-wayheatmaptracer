@@ -238,6 +238,15 @@ class ReviewScanSnapshotTest {
         assertEquals(4, requests.get());
     }
 
+    @Test void scanPriorityUsesProjectedCentreRatherThanAverageLatitude() {
+        var registration = new ReviewRasterRegistration("EPSG:3857", 25, -19);
+        var viewport = new Rectangle2D.Double(10, 50, .2, .1);
+        var nativeCentre = registration.rasterViewCentre(viewport);
+        var mapped = registration.toMap(new org.openstreetmap.josm.data.coor.LatLon(nativeCentre.lat(), nativeCentre.lon()));
+        assertEquals(10.1, mapped.lon(), 1e-10);
+        assertEquals(50.05002604617205, mapped.lat(), 1e-10);
+    }
+
     @Test void refusesHugeFootprintWithoutUnboundedEnumeration() {
         var data = new org.openstreetmap.josm.data.osm.DataSet(); addBounds(data, -40, -100, 40, 100);
         assertThrows(ReviewScanSnapshot.CapacityException.class, () -> capture(data, new BlankReader(), ReviewScanSnapshot.OsmProvenance.COMPLETE_DOWNLOAD));

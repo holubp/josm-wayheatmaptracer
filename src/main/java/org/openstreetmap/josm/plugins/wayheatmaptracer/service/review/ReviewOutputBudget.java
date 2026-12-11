@@ -115,10 +115,13 @@ final class ReviewOutputBudget {
         double distanceToCentre(int cell, Rectangle2D view) {
             int x = cell % GRID_SIZE;
             int y = cell / GRID_SIZE;
-            double dx = (xs[x] + xs[x + 1]) / 2 - view.getCenterX();
-            double dy = (ys[y] + ys[y + 1]) / 2 - view.getCenterY();
-            dx *= Math.cos(Math.toRadians(view.getCenterY()));
+            double dx = Math.toRadians((xs[x] + xs[x + 1]) / 2 - view.getCenterX());
+            double dy = (mercatorY(ys[y]) + mercatorY(ys[y + 1])) / 2 - mercatorY(view.getCenterY());
             return dx * dx + dy * dy;
+        }
+
+        private static double mercatorY(double latitude) {
+            return Math.log(Math.tan(Math.PI / 4 + Math.toRadians(latitude) / 2));
         }
     }
 }
