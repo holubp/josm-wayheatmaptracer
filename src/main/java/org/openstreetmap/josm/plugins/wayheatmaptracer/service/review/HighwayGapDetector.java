@@ -802,9 +802,14 @@ public final class HighwayGapDetector {
             return new RidgeEdge(a, b, x, y, dx, dy, pixels, pitch, direct, hit, inspectionFraction);
         }
 
-        RidgeEdge slice(RidgePoint from, RidgePoint to, double start, double end, Road matchingRoad) {
+        RidgeEdge slice(RidgePoint from, RidgePoint to, double start, double end, Road boundaryRoad,
+                Evidence original, Evidence decision) {
             double midX = (from.x + to.x) / 2, midY = (from.y + to.y) / 2;
-            RoadHit hit = matchingRoad == null ? null : matchingRoad.hit(midX, midY, dx, dy, ROAD_DIRECTION);
+            // Retain the observation used to classify competing traces. For a newly
+            // clipped part, project onto the road already authorized by the boundary check.
+            RoadHit hit = decision != Evidence.EXPLAINED && decision == original ? road
+                    : boundaryRoad.hit(midX, midY, boundaryRoad.dx / boundaryRoad.length,
+                            boundaryRoad.dy / boundaryRoad.length, ROAD_DIRECTION);
             double sample = inspectionFraction >= start && inspectionFraction < end
                     ? (inspectionFraction - start) / (end - start) : Double.NaN;
             return new RidgeEdge(from, to, midX, midY, dx, dy, pixels * (end - start), pitch, direct, hit, sample);
@@ -913,11 +918,25 @@ public final class HighwayGapDetector {
                     if (sustained != null) road = sustained;
                 }
             }
-            edges.set(i, edge.withRoad(road));
+            RidgeEdge measured = edge.withRoad(road);
+            if (i > 0) measured = retainContinuousRoad(edges.get(i - 1), measured, options);
+            edges.set(i, measured);
             if (!edge.direct) left = i + 1;
         }
         matchSharedRoadVertices(edges, options, token);
         return edges;
+    }
+
+    private static RidgeEdge retainContinuousRoad(RidgeEdge previous, RidgeEdge edge, ReviewScanOptions options) {
+        if (!edge.direct || !previous.withinTolerance(options) || !edge.withinTolerance(options)
+                || !finiteRoadMidpoint(previous)) return edge;
+        Road road = previous.road.road, nearer = edge.road.road;
+        if (road == nearer || sharedVertex(road, nearer) != null) return edge;
+        // A closer disconnected road cannot interrupt a valid, advancing match on this road.
+        RoadHit continued = road.hit(edge.x, edge.y, edge.dx, edge.dy, ROAD_DIRECTION);
+        if (continued == null || continued.distance * edge.pitch > options.highwayToleranceMetres()) return edge;
+        RidgeEdge sameRoad = edge.withRoad(continued);
+        return supportedRoadAdvance(previous, sameRoad) > 0 ? sameRoad : edge;
     }
 
     private static void matchSharedRoadVertices(List<RidgeEdge> edges, ReviewScanOptions options, CancellationToken token) {
@@ -1093,72 +1112,85 @@ public final class HighwayGapDetector {
             CancellationToken token) {
         List<RidgeEdge> refined = null;
         List<Evidence> decisions = null;
-        RidgeEdge before = edges.get(0);
-        for (int i = 1; i < labels.length; i++) {
+        RidgeEdge before = null;
+        for (int i = 0; i <= labels.length; i++) {
             if ((i & 255) == 0) check(token);
-            RidgeEdge after = edges.get(i);
-            Evidence left = labels[i - 1], right = labels[i];
-            boolean leaving = left == Evidence.EXPLAINED && right == Evidence.MISSING;
-            boolean entering = left == Evidence.MISSING && right == Evidence.EXPLAINED;
-            if (before.direct && after.direct && (leaving || entering)) {
-                Road road = (leaving ? before : after).road.road;
-                double leftCut = roadEndFraction(before, road, leaving, options);
-                double rightCut = roadEndFraction(after, road, leaving, options);
-                if (Double.isFinite(leftCut) || Double.isFinite(rightCut)) {
-                    if (refined == null) {
-                        refined = new ArrayList<>(edges.subList(0, i - 1));
-                        decisions = new ArrayList<>(Arrays.asList(labels).subList(0, i - 1));
-                    }
-                    boolean clipBefore = Double.isFinite(leftCut);
-                    if (!clipBefore) {
-                        refined.add(before);
+            RidgeEdge after = i == labels.length ? null : edges.get(i);
+            Evidence left = i == 0 ? Evidence.MISSING : labels[i - 1];
+            Evidence right = after == null ? Evidence.MISSING : labels[i];
+            boolean leaving = left == Evidence.EXPLAINED;
+            if (leaving != (right == Evidence.EXPLAINED)) {
+                RidgeEdge explained = leaving ? before : after;
+                RidgeEdge other = leaving ? after : before;
+                Evidence outside = leaving ? right : left;
+                Road road = explained.road.road;
+                // A lateral cut can only extend an already classified outside decision
+                // for this road. At a bare trace end, clip only a finite longitudinal limit.
+                boolean lateral = other != null && other.direct && outside != Evidence.UNKNOWN
+                        && other.road != null && other.road.road == road;
+                if (outside == Evidence.MISSING || lateral) {
+                    double leftCut = roadBoundaryFraction(before, road, leaving, lateral, options);
+                    double rightCut = roadBoundaryFraction(after, road, leaving, lateral, options);
+                    if (Double.isFinite(leftCut) || Double.isFinite(rightCut)) {
+                        if (refined == null) {
+                            int prefix = Math.max(0, i - 1);
+                            refined = new ArrayList<>(edges.subList(0, prefix));
+                            decisions = new ArrayList<>(Arrays.asList(labels).subList(0, prefix));
+                        }
+                        boolean clipBefore = Double.isFinite(leftCut);
+                        if (!clipBefore && before != null) {
+                            refined.add(before);
+                            decisions.add(left);
+                        }
+                        RidgeEdge edge = clipBefore ? before : after;
+                        Evidence original = clipBefore ? left : right;
+                        double cut = clipBefore ? leftCut : rightCut;
+                        RidgePoint split = new RidgePoint(edge.a.pixel, edge.a.x + (edge.b.x - edge.a.x) * cut,
+                                edge.a.y + (edge.b.y - edge.a.y) * cut, edge.dx, edge.dy,
+                                Math.min(edge.a.strength, edge.b.strength));
+                        refined.add(edge.slice(edge.a, split, 0, cut, road, original, left));
                         decisions.add(left);
+                        RidgeEdge tail = edge.slice(split, edge.b, cut, 1, road, original, right);
+                        if (clipBefore) {
+                            refined.add(tail);
+                            decisions.add(right);
+                            before = after;
+                        } else {
+                            before = tail;
+                        }
+                        continue;
                     }
-                    RidgeEdge edge = clipBefore ? before : after;
-                    double cut = clipBefore ? leftCut : rightCut;
-                    RidgePoint split = new RidgePoint(edge.a.pixel, edge.a.x + (edge.b.x - edge.a.x) * cut,
-                            edge.a.y + (edge.b.y - edge.a.y) * cut, edge.dx, edge.dy,
-                            Math.min(edge.a.strength, edge.b.strength));
-                    refined.add(edge.slice(edge.a, split, 0, cut, leaving ? road : null));
-                    decisions.add(left);
-                    RidgeEdge tail = edge.slice(split, edge.b, cut, 1, entering ? road : null);
-                    if (clipBefore) {
-                        refined.add(tail);
-                        decisions.add(right);
-                        before = after;
-                    } else {
-                        before = tail;
-                    }
-                    continue;
                 }
             }
-            if (refined != null) {
+            if (refined != null && before != null) {
                 refined.add(before);
                 decisions.add(left);
             }
             before = after;
         }
-        if (refined == null) return new MeasuredPath(edges, labels);
-        refined.add(before);
-        decisions.add(labels[labels.length - 1]);
-        return new MeasuredPath(refined, decisions.toArray(Evidence[]::new));
+        return refined == null ? new MeasuredPath(edges, labels)
+                : new MeasuredPath(refined, decisions.toArray(Evidence[]::new));
     }
 
-    private static double roadEndFraction(RidgeEdge edge, Road road, boolean leaving, ReviewScanOptions options) {
-        if (Math.abs(edge.dx * road.dx + edge.dy * road.dy) < ROAD_DIRECTION * road.length) return Double.NaN;
-        double start = road.position(edge.a.x, edge.a.y), end = road.position(edge.b.x, edge.b.y);
-        double inside = leaving ? start : end, outside = leaving ? end : start;
-        if (inside < 0 || inside > 1 || (outside >= 0 && outside <= 1)) return Double.NaN;
-        RidgePoint insidePoint = leaving ? edge.a : edge.b;
-        if (Math.abs(road.lateralDistance(insidePoint.x, insidePoint.y)) * edge.pitch
-                > options.highwayToleranceMetres()) return Double.NaN;
-        double cut = ((outside < 0 ? 0 : 1) - start) / (end - start);
+    private static double roadBoundaryFraction(RidgeEdge edge, Road road, boolean leaving, boolean lateral,
+            ReviewScanOptions options) {
+        if (edge == null || !edge.direct) return Double.NaN;
+        if ((edge.road == null || edge.road.road != road)
+                && Math.abs(edge.dx * road.dx + edge.dy * road.dy) < ROAD_DIRECTION * road.length) return Double.NaN;
+        RidgePoint inside = leaving ? edge.a : edge.b, outside = leaving ? edge.b : edge.a;
+        double start = road.position(inside.x, inside.y), end = road.position(outside.x, outside.y);
+        double startDistance = road.lateralDistance(inside.x, inside.y);
+        double endDistance = road.lateralDistance(outside.x, outside.y);
+        double tolerance = options.highwayToleranceMetres() / edge.pitch;
+        if (start < 0 || start > 1 || Math.abs(startDistance) > tolerance) return Double.NaN;
+        double cut = 1;
+        if (end < 0 || end > 1) cut = ((end < 0 ? 0 : 1) - start) / (end - start);
+        if (lateral && Math.abs(endDistance) > tolerance) {
+            cut = Math.min(cut, (Math.copySign(tolerance, endDistance) - startDistance) / (endDistance - startDistance));
+        }
         if (cut <= 1e-7 || cut >= 1 - 1e-7) return Double.NaN;
-        double x = edge.a.x + (edge.b.x - edge.a.x) * cut;
-        double y = edge.a.y + (edge.b.y - edge.a.y) * cut;
-        double boundX = outside < 0 ? road.ax : road.bx, boundY = outside < 0 ? road.ay : road.by;
-        return Math.hypot(x - boundX, y - boundY) * edge.pitch <= options.highwayToleranceMetres()
-                ? cut : Double.NaN;
+        if (Math.abs(startDistance + (endDistance - startDistance) * cut) > tolerance + 1e-7) return Double.NaN;
+        return leaving ? cut : 1 - cut;
     }
 
     private static void classifyAlongRoad(List<RidgeEdge> edges, Evidence[] labels, int start, int end,
