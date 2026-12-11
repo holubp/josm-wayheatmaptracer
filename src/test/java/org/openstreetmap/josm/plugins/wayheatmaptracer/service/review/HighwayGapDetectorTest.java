@@ -217,6 +217,61 @@ class HighwayGapDetectorTest {
         assertPortion(shifted.scan(), Reason.MISSING_WAY, 24, 35);
     }
 
+    @Test void alignedShortTraceHasFiniteRoadSupportInBothDirections() {
+        var options = new ReviewScanOptions(5, 7);
+        for (boolean split : new boolean[] {false, true}) {
+            for (double halfLength : new double[] {3.2, 3.55}) {
+                Scene scene = new Scene(50, .5);
+                paintShortTrace(scene, -halfLength, halfLength);
+                double observed = halfLength < 3.4 ? 5.38 : 6.14;
+                assertPortion(scene.scan(options), Reason.MISSING_WAY, observed - .02, observed + .02);
+                scene.road(1, 0, -0.5, 0, 0.5);
+                assertEquals(Optional.of(RidgeDecision.MISSING), scene.decision(scene.scan(options), 0, 0));
+                scene.roads.clear();
+                if (split) {
+                    scene.road(2, 4, .4, 0, .4);
+                    scene.road(3, 0, .4, -4, .4);
+                } else {
+                    scene.road(2, -4, .4, 4, .4);
+                }
+                var result = scene.scan(options);
+                assertEquals(Optional.of(RidgeDecision.MATCHED), scene.decision(result, 0, 0));
+                assertTrue(portions(result).isEmpty());
+            }
+        }
+    }
+
+    @Test void disconnectedRoadEndsDoNotCombineToExplainAShortTrace() {
+        var options = new ReviewScanOptions(5, 7);
+        Scene scene = new Scene(50, .5);
+        paintShortTrace(scene, -3.2, 3.2);
+        scene.road(1, -4, .4, -.04, .4);
+        scene.road(2, 4, .4, .04, .4);
+        var result = scene.scan(options);
+        assertEquals(Optional.of(RidgeDecision.MISSING), scene.decision(result, 0, 0));
+        assertPortion(result, Reason.MISSING_WAY, 5.36, 5.40);
+    }
+
+    @Test void mappedInteriorAndFiniteRoadEndLeaveAReportableExtensionInBothDirections() {
+        var options = new ReviewScanOptions(5, 7);
+        for (double direction : new double[] {1, -1}) {
+            Scene scene = new Scene(50, .5);
+            paintShortTrace(scene, -16, 16);
+            double observedEnd = 40 * scene.pitch;
+            double roadEnd = observedEnd - 5.05;
+            scene.road(1, direction * -17, .4, direction * roadEnd, .4);
+            var result = scene.scan(options);
+            assertEquals(Optional.of(RidgeDecision.MATCHED), scene.decision(result, 0, 0));
+            assertEquals(Optional.of(RidgeDecision.MISSING), scene.decision(result, direction * 14, 0));
+            assertPortion(result, Reason.MISSING_WAY, 5, 5.2);
+        }
+    }
+
+    private static void paintShortTrace(Scene scene, double west, double east) {
+        scene.paint(west, -1.1, east, 1.1,
+                (x, y) -> x >= west && x <= east ? .95 * Math.max(0, 1 - Math.abs(y) / 1.1) : 0);
+    }
+
     @Test void shortRoadCannotExplainRidgeLengthByRepeatingItsEndpoints() {
         Scene scene = displaced(30, 9);
         scene.roads.clear();
