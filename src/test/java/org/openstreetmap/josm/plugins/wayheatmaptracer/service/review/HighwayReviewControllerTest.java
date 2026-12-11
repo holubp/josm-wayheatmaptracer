@@ -648,6 +648,51 @@ class HighwayReviewControllerTest {
         }
     }
 
+    @Test void changingScanSettingsCancelsOnlyTheOldAttemptAndPreservesItsRecording() throws Exception {
+        var classifier = new TileDecoderClassifier();
+        var cache = new ManagedTileCache(directory.resolve("live-settings"), classifier);
+        try (var coordinator = new TileFetchCoordinator((request, credentials) -> {
+            throw new AssertionError("Unexpected transport");
+        }, cache, classifier, TileReliabilityPolicy.defaults())) {
+            coordinator.updateActiveGeneration(SOURCE.generation());
+            cache.write(cacheRequest(LEFT, TileCachePolicy.USE_CACHE), png(256));
+            startLiveController(new ManagedReviewRasterReader(coordinator));
+            var registration = new ReviewRasterRegistration("EPSG:3857", 0, 0);
+            var original = context(layer, SOURCE, LEFT_AREA, 1);
+            var next = new Context(original.layerKey(), original.source(), original.downloaded(),
+                    original.osmRevision(), new ReviewScanOptions(50, 8, ReviewScanOptions.TraceSensitivity.FAINT_CONTINUOUS),
+                    original.requiredAddresses(), original.provenance());
+            var oldOutcomes = new java.util.ArrayList<ReviewScanEvidence.Outcome>();
+            var newOutcomes = new java.util.ArrayList<ReviewScanEvidence.Outcome>();
+            var oldSpool = directory.resolve("old-settings");
+            var newSpool = directory.resolve("new-settings");
+            var data = new DataSet();
+            requestLive(original, registration, LEFT_AREA, Set.of(LEFT), Set.of(LEFT), () -> true,
+                    data, recording(oldSpool, oldOutcomes));
+            workers.removeFirst().run();  // Completion still awaits the owner.
+            controller.setLiveContext(original);
+            assertEquals(ScanState.SCANNING, controller.view().scanState());
+
+            controller.setLiveContext(next);
+            assertEquals(ScanState.CANCELLED, controller.view().scanState());
+            assertTrue(workers.isEmpty(), "Changing settings cannot start a scan");
+            requestLive(next, registration, LEFT_AREA, Set.of(LEFT), Set.of(LEFT), () -> true,
+                    data, recording(newSpool, newOutcomes));
+            runWorker();
+
+            assertEquals(List.of(new ReviewScanEvidence.Outcome(ScanState.CANCELLED, Failure.CONTEXT_CHANGED,
+                    false, true)), oldOutcomes);
+            assertEquals(List.of(new ReviewScanEvidence.Outcome(ScanState.COMPLETE, Failure.NONE,
+                    true, true)), newOutcomes);
+            String originalInput = Files.readString(oldSpool.resolve("input.json"));
+            String currentInput = Files.readString(newSpool.resolve("input.json"));
+            assertTrue(originalInput.contains("\"traceSensitivity\":\"STANDARD\""));
+            assertTrue(originalInput.contains("\"traceSensitivityPolicy\":\"ridge-standard-018-v1\""));
+            assertTrue(currentInput.contains("\"traceSensitivity\":\"FAINT_CONTINUOUS\""));
+            assertTrue(currentInput.contains("\"traceSensitivityPolicy\":\"ridge-faint-016-v1\""));
+        }
+    }
+
     @Test void recordingReportsQueuedCancellationAndCaptureFailureOnTheOwner() {
         var reader = new PreparedRasterReader() {
             @Override public Optional<TileIdentity> identify(ScanSource source, ManagedTileAddress address,
@@ -1047,9 +1092,9 @@ class HighwayReviewControllerTest {
             }
             var assessed = nativeBounds.area();
             assessed.subtract(missing);
-            return new ReviewScanInput(SOURCE, options(), nativeBounds, new Footprint(assessed),
+            return new ReviewScanInput(SOURCE, context.options(), nativeBounds, new Footprint(assessed),
                     new Footprint(missing), empty(), empty(), empty(),
-                    Optional.of(HighwayGapDetector.comparisonSupport(options())), List.of(),
+                    Optional.of(HighwayGapDetector.comparisonSupport(context.options())), List.of(),
                     eligible, manifest, "detached-live-revision");
         }, current, current, data, recording);
     }

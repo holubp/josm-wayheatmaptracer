@@ -376,12 +376,20 @@ defaults to 7 m sideways. A trace running 3 m alongside a mapped
 track should count as mapped. A different trace that crosses the same track
 can still qualify on either side.
 
+**Trace sensitivity** controls which faint lines the scanner can recognise.
+Start with **Standard**. Try **Faint continuous traces** when a visible line is
+weak, then click **Scan this view** again. The minimum length still applies.
+Broken marks, broad glow and ground without usable imagery may still yield no
+finding. The faint setting can find more areas to review.
+
 To compare two similar places, pan each one to the centre of the map and
 click **Explain map centre**. The last scan reports the local coverage and,
 where available, the nearest measured stretch within 5 m. It distinguishes a
 mapped trace, a short stretch, and a qualifying finding. When the detector
 could not link a line there, the image can still contain visible marks.
 Use **Coverage overlay** to see how far an unassessed region extends.
+If a scan reaches its result limit, review the completed areas first. Zoom in
+and scan the skipped area separately.
 
 Use **Alt+Shift+Right** and **Alt+Shift+Left** to navigate, **Alt+Shift+I**
 to ignore a finding, and **Alt+Shift+E** to mark it done. The shortcuts

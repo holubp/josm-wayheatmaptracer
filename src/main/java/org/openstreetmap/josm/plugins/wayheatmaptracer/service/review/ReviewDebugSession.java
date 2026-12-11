@@ -93,6 +93,7 @@ public final class ReviewDebugSession {
                     .add("minimumTraceLengthMetres", options.minimumOutsideLengthMetres())
                     .add("highwayToleranceMetres", options.highwayToleranceMetres())
                     .add("traceSensitivity", options.traceSensitivity().name())
+                    .add("traceSensitivityPolicy", options.traceSensitivity().policyId())
                     .add("requestedViewportLonLatRings", rings(viewport)).build();
         }
         @Override public Path directory() { return root.resolve("scans/" + id); }

@@ -31,6 +31,169 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileAddress;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileGeneration;
 
 class HighwayGapDetectorTest {
+    private static final ReviewScanOptions CASE_OPTIONS = new ReviewScanOptions(5, 7,
+            ReviewScanOptions.TraceSensitivity.FAINT_CONTINUOUS);
+    private static final double DIM = 45.0 / 255;
+
+    @Test void continuousDimStraightAndBendAreReportableAtTwoNativePitches() {
+        for (int zoom : new int[] {15, 16}) {
+            for (double bend : new double[] {0, 3}) {
+                Scene scene = new Scene(50, .5, zoom);
+                dimTrace(scene, -31, 31, 0, bend);
+                double longest = requireSupportedRidge(scene, Reason.MISSING_WAY,
+                        y -> bend * Math.sin(y / 16), bend == 0 ? 50 : 5, "continuous");
+                assertTrue(longest >= (bend == 0 ? 50 : 5),
+                        () -> "longest direct run " + longest + " at zoom " + zoom);
+            }
+        }
+    }
+
+    @Test void scatteredMarksFlatGlowAndBroadShoulderRemainQuietAtTwoNativePitches() {
+        for (int zoom : new int[] {15, 16}) {
+            Scene flecks = new Scene(50, .5, zoom);
+            for (int i = -20; i < 20; i += 5) {
+                dimTrace(flecks, i, i + 1.25, 4 * (i % 3), 0);
+            }
+            assertTrue(portions(flecks.scan(CASE_OPTIONS)).isEmpty(), "flecks at zoom " + zoom);
+
+            Scene felt = new Scene(50, .5, zoom);
+            felt.paint(-30, -30, 30, 30, (x, y) -> DIM);
+            assertTrue(portions(felt.scan(CASE_OPTIONS)).isEmpty(), "flat glow at zoom " + zoom);
+
+            Scene shoulder = new Scene(50, .5, zoom);
+            shoulder.road(22, -50, 0, 50, 0);
+            shoulder.broadRidge(-39, 39, 5, 22);
+            shoulder.paint(-34, 8, 34, 20, (x, y) -> DIM * Math.max(0, 1 - Math.abs(y - 14) / 5));
+            assertTrue(portions(shoulder.scan(CASE_OPTIONS)).isEmpty(), "shoulder at zoom " + zoom);
+        }
+    }
+
+    @Test void interruptedDimRidgeDoesNotReportOrCountBlankAndUnknownGap() {
+        for (int zoom : new int[] {15, 16}) {
+            for (boolean hole : new boolean[] {false,true}) {
+                Scene scene = new Scene(50, .5, zoom);
+                if (hole) {
+                    scene.hole = scene.box(-5, -12, 5, 12);
+                    dimTrace(scene,-31, 31, 0, 0);
+                } else {
+                    dimTrace(scene,-31,-11,0,0);
+                    dimTrace(scene,11,31,0,0);
+                }
+                var observed = new ArrayList<ReviewScanEvidence.RidgeEdge>();
+                var result = scene.scan(CASE_OPTIONS, new HighwayGapDetector(), observed::add);
+                var reported = portions(result);
+                assertEquals(2, reported.size());
+                assertEquals(!hole, scene.contains(result, Coverage.ASSESSED, 0, 0));
+                for (var portion : reported) {
+                    double first = portion.points().get(0).lon();
+                    assertTrue(portion.points().stream().allMatch(q -> (q.lon() < scene.lon(scene.originX))
+                            == (first < scene.lon(scene.originX))));
+                    assertTrue(portion.supportedLengthMetres() < (hole ? 28 : 23));
+                }
+                assertTrue(observed.stream().filter(ReviewScanEvidence.RidgeEdge::direct).noneMatch(edge ->
+                        Math.abs((edge.from().lon()+edge.to().lon())/2 - scene.lon(scene.originX))
+                                < scene.lon(scene.originX+4/scene.pitch) - scene.lon(scene.originX)));
+            }
+        }
+    }
+
+    @Test void separateWeakLineAndUnaccompaniedDeviationKeepTheirLabels() {
+        for (int zoom : new int[] {15, 16}) {
+            Scene second = new Scene(50, .5, zoom);
+            second.road(17, -45, 0, 45, 0);
+            second.ridge(-46, 0, 46, 0, .85, 2.5);
+            dimTrace(second, -31, 31, second.pitch * Math.rint(12 / second.pitch), 0);
+            double ridgeY = second.pitch * Math.rint(12 / second.pitch);
+            assertTrue(requireSupportedRidge(second, Reason.MISSING_WAY, x -> ridgeY, 20, "separate") >= 20);
+
+            Scene displaced = new Scene(50, .5, zoom);
+            displaced.road(17, -45, 0, 45, 0);
+            final double measuredY = displaced.pitch * Math.rint(12 / displaced.pitch);
+            dimTrace(displaced, -31, 31, measuredY, 0);
+            assertTrue(requireSupportedRidge(displaced, Reason.SUSPICIOUS_DEVIATION, x -> measuredY, 20, "deviation")
+                    >= 20);
+
+            Scene mapped = new Scene(50, .5, zoom);
+            mapped.road(17, -45, 0, 45, 0);
+            dimTrace(mapped, -31, 31, 0, 0);
+            assertTrue(portions(mapped.scan(CASE_OPTIONS)).isEmpty(), "mapped dim line at zoom " + zoom);
+        }
+    }
+
+    @Test void separateWeakLineBesideDimMappedRidgeWithValleyShouldStillBeMissing() {
+        for (int zoom : new int[] {15, 16}) {
+            Scene scene = new Scene(50, .5, zoom);
+            scene.road(17, -45, 0, 45, 0);
+            dimTrace(scene, -38, 38, 0, 0);
+            double ridgeY = scene.pitch * Math.rint(12 / scene.pitch);
+            dimTrace(scene, -31, 31, ridgeY, 0);
+            var outcome = scene.scan(CASE_OPTIONS);
+            var labels = portions(outcome).stream().map(SupportedPortion::reason).toList();
+            assertEquals(List.of(Reason.MISSING_WAY), labels, "Two dim lines with a valley at zoom " + zoom);
+        }
+    }
+
+    @Test void weakBroadOnRoadShoulderDoesNotExplainDimSeparateRidgeWithoutValleyEvidence() {
+        for (int zoom : new int[] {15, 16}) {
+            Scene scene = new Scene(50, .5, zoom);
+            scene.road(17, -45, 0, 45, 0);
+            scene.paint(-37, -8, 37, 8, (x, y) ->
+                    DIM * Math.max(0, Math.min(1, (7 - Math.abs(y)) / 5)));
+            double ridgeY = scene.pitch * Math.rint(12 / scene.pitch);
+            dimTrace(scene, -31, 31, ridgeY, 0);
+            assertTrue(requireSupportedRidge(scene, Reason.SUSPICIOUS_DEVIATION,
+                    x -> ridgeY, 20, "dim shoulder plus distinct ridge") >= 20);
+        }
+    }
+
+    @Test void strongReferenceStillReportsAtTwoPitches() {
+        for (int zoom : new int[] {15, 16}) {
+            Scene scene = new Scene(50, .5, zoom);
+            scene.ridge(-31,0,31,0,.92,2.4);
+            assertTrue(requireSupportedRidge(scene, Reason.MISSING_WAY, x -> 0, 50, "strong") >= 50);
+        }
+    }
+
+    private static double imageY(double size, double latitude) {
+        double sin = Math.sin(Math.toRadians(latitude));
+        return (.5 - Math.log((1 + sin) / (1 - sin)) / (4 * Math.PI)) * size;
+    }
+
+    private static void dimTrace(Scene scene, double start, double end, double yOffset, double bend) {
+        double support = 2 * scene.pitch;
+        scene.paint(start, yOffset - Math.abs(bend) - support, end, yOffset + Math.abs(bend) + support, (x, y) -> {
+            double centre = yOffset + bend * Math.sin(x / 16);
+            return DIM * Math.max(0, Math.min(1, (1.4 - Math.abs(y-centre)/scene.pitch) / .95));
+        });
+    }
+
+    private static double requireSupportedRidge(Scene scene, Reason reason, java.util.function.DoubleUnaryOperator reference,
+            double required, String name) {
+        var observed = new ArrayList<ReviewScanEvidence.RidgeEdge>();
+        var result = scene.scan(CASE_OPTIONS, new HighwayGapDetector(), observed::add);
+        var reported = portions(result);
+        assertFalse(reported.isEmpty(), "expected " + name + " at pitch " + scene.pitch);
+        var wanted = reported.stream().filter(p -> p.reason() == reason).toList();
+        assertEquals(reported.size(), wanted.size(), name + " at pitch " + scene.pitch);
+        assertTrue(wanted.stream().anyMatch(p -> p.supportedLengthMetres() >= required), name);
+        double run = 0, longest = 0;
+        ReviewArea.GeographicPoint previousEnd = null;
+        for (var edge : observed) {
+            double y = (scene.originY - imageY(scene.grid,(edge.from().lat()+edge.to().lat())/2)) * scene.pitch;
+            double x = ((edge.from().lon()+edge.to().lon())/2 - scene.lon(scene.originX))
+                    * scene.grid / 360 * scene.pitch;
+            boolean usable = edge.direct() && Math.abs(y - reference.applyAsDouble(x)) <= 2.0
+                    && edge.decision().equals(reason == Reason.MISSING_WAY ? "MISSING" : "DEVIATION");
+            if (!usable || !edge.from().equals(previousEnd)) run = 0;
+            if (usable) {
+                run += edge.edgeSupportedMetres();
+                longest = Math.max(longest, run);
+            }
+            previousEnd = usable ? edge.to() : null;
+        }
+        return longest;
+    }
+
     private static final ReviewScanOptions STANDARD = new ReviewScanOptions(20, 6);
     private static final ReviewScanOptions SIDE_BAND_OPTIONS = new ReviewScanOptions(20, 7);
 

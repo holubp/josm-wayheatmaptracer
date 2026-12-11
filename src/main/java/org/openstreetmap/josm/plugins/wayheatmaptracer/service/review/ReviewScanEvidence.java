@@ -210,6 +210,7 @@ public final class ReviewScanEvidence implements AutoCloseable {
             json.write("minimumOutsideLengthMetres", input.options().minimumOutsideLengthMetres())
                     .write("highwayToleranceMetres", input.options().highwayToleranceMetres())
                     .write("traceSensitivity", input.options().traceSensitivity().name())
+                    .write("traceSensitivityPolicy", input.options().traceSensitivity().policyId())
                     .write("layerRevision", input.layerRevision());
             if (input.priorityCentre().isPresent()) {
                 var centre = input.priorityCentre().orElseThrow();

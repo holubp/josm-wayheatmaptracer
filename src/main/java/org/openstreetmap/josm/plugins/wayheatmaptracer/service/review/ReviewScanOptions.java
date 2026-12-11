@@ -6,11 +6,19 @@ import java.util.Objects;
 public record ReviewScanOptions(double minimumOutsideLengthMetres, double highwayToleranceMetres,
         TraceSensitivity traceSensitivity) {
     public enum TraceSensitivity {
-        STANDARD("Standard"), FAINT_CONTINUOUS("Faint continuous traces");
+        STANDARD("Standard", "ridge-standard-018-v1"),
+        FAINT_CONTINUOUS("Faint continuous traces", "ridge-faint-016-v1");
 
         private final String label;
+        private final String policyId;
 
-        TraceSensitivity(String label) { this.label = label; }
+        TraceSensitivity(String label, String policyId) {
+            this.label = label;
+            this.policyId = policyId;
+        }
+
+        /** Stable detector policy identifier for recordings. */
+        public String policyId() { return policyId; }
 
         @Override public String toString() { return label; }
     }

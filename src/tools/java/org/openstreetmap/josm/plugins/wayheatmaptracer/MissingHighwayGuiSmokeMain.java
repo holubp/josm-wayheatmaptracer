@@ -131,7 +131,7 @@ public final class MissingHighwayGuiSmokeMain {
         LIVE_STOCK_DOWNLOAD_AND_MANAGED_DISPLAY, LIVE_VERIFY_BEFORE_ASSESSMENT, LIVE_CLASSIFIED_CONTROLS,
         LIVE_COVERAGE_HOLE_AND_MISSING_TILE, LIVE_NAVIGATION_MARKS_AND_RESCAN,
         LIVE_SCAN_WITHOUT_REQUESTS, LIVE_EDIT_LAYER_AND_HISTORY_UNCHANGED, LIVE_VERIFY_PREEXISTING_DOWNLOAD,
-        LIVE_TRACE_SENSITIVITY_MANUAL_RESCAN
+        LIVE_TRACE_SENSITIVITY_MANUAL_RESCAN, LIVE_OSM_EDIT_AND_UNDO_REQUIRE_RESCAN
     }
 
     private MissingHighwayGuiSmokeMain() { }
@@ -525,6 +525,7 @@ public final class MissingHighwayGuiSmokeMain {
                     passed(run, Check.LIVE_VERIFY_PREEXISTING_DOWNLOAD);
                 } else {
                     passed(run, Check.LIVE_EDIT_LAYER_AND_HISTORY_UNCHANGED);
+                    assertLiveEditInvalidation(run, panel, dataset);
                     // This is a new, intentional mapper edit, made after the review-only assertions.
                     edt(() -> {
                         dataset.addPrimitive(new Node(new LatLon(LiveScene.MISSING.lat(), LiveScene.MISSING.lon())));
@@ -547,6 +548,14 @@ public final class MissingHighwayGuiSmokeMain {
                     .filter(item -> "Trace sensitivity".equals(item.getText())).findFirst().orElseThrow();
             var sensitivity = (JComboBox<?>) label.getLabelFor();
             require("Standard".equals(sensitivity.getSelectedItem().toString()), "Unexpected default sensitivity");
+            label.setFont(label.getFont().deriveFont(16f));
+            sensitivity.setFont(sensitivity.getFont().deriveFont(16f));
+            MainApplication.getMainFrame().validate();
+            sensitivity.scrollRectToVisible(new Rectangle(0, 0, sensitivity.getWidth(), sensitivity.getHeight()));
+            require(label.isShowing() && sensitivity.isShowing()
+                            && sensitivity.getVisibleRect().width >= sensitivity.getPreferredSize().width
+                            && sensitivity.getVisibleRect().height >= sensitivity.getPreferredSize().height,
+                    "Trace sensitivity is unavailable at increased font size");
             sensitivity.setSelectedIndex(1);
             require("Faint continuous traces".equals(sensitivity.getSelectedItem().toString()),
                     "Unclear faint sensitivity caption");
@@ -568,10 +577,50 @@ public final class MissingHighwayGuiSmokeMain {
             button(panel, "Settings & details").doClick(0);
             var label = descendants(panel, JLabel.class).stream()
                     .filter(item -> "Trace sensitivity".equals(item.getText())).findFirst().orElseThrow();
-            ((JComboBox<?>) label.getLabelFor()).setSelectedIndex(0);
+            var sensitivity = (JComboBox<?>) label.getLabelFor();
+            sensitivity.setSelectedIndex(0);
+            var dock = descendants(MainApplication.getMap(), javax.swing.JSplitPane.class).stream()
+                    .filter(split -> split.getOrientation() == javax.swing.JSplitPane.HORIZONTAL_SPLIT
+                            && split.getRightComponent() != null
+                            && SwingUtilities.isDescendingFrom(panel, split.getRightComponent()))
+                    .findFirst().orElseThrow();
+            int divider = dock.getDividerLocation();
+            try {
+                dock.setDividerLocation(dock.getWidth() - dock.getDividerSize() - 280);
+                MainApplication.getMainFrame().validate();
+                sensitivity.scrollRectToVisible(new Rectangle(0, 0, sensitivity.getWidth(), sensitivity.getHeight()));
+                require(panel.getWidth() <= 300 && sensitivity.getVisibleRect().width >= sensitivity.getPreferredSize().width
+                                && sensitivity.getVisibleRect().height >= sensitivity.getPreferredSize().height,
+                        "The sensitivity control is clipped in the narrow dock");
+            } finally {
+                dock.setDividerLocation(divider);
+                MainApplication.getMainFrame().validate();
+            }
             button(panel, "Back to findings").doClick(0);
             return null;
         });
+    }
+
+    private static void assertLiveEditInvalidation(Path run, HighwayReviewDialog panel, DataSet data)
+            throws Exception {
+        var node = data.getPrimitiveById(LiveScene.STANDALONE_NODE_ID, OsmPrimitiveType.NODE);
+        edt(() -> {
+            UndoRedoHandler.getInstance().add(new ChangePropertyCommand(node, "note", "Review stale after edit"));
+            return null;
+        });
+        await("OSM edit invalidates the previous result", () -> hasLabel(panel, "OSM data changed")
+                && !button(panel, "Done").isEnabled());
+        click(panel, "Scan this view");
+        await("manual scan completes after the edit",
+                () -> !button(panel, "Cancel scan").isEnabled() && !hasLabel(panel, "OSM data changed")
+                        && (hasLabel(panel, "Scan complete") || hasLabel(panel, "No area assessed")));
+        edt(() -> {
+            UndoRedoHandler.getInstance().undo();
+            return null;
+        });
+        await("Undo invalidates the newer review result", () -> hasLabel(panel, "OSM data changed")
+                && !button(panel, "Done").isEnabled());
+        passed(run, Check.LIVE_OSM_EDIT_AND_UNDO_REQUIRE_RESCAN);
     }
 
     private static void assertBareScanDoesNotRepaint(MapView map, HighwayReviewDialog panel) throws Exception {
@@ -789,6 +838,17 @@ public final class MissingHighwayGuiSmokeMain {
             require(session.getJsonArray("annotations").getJsonObject(0).getString("label")
                     .equals("EXISTING_HIGHWAY_CLOSE_ENOUGH"), "No no-edit annotation");
             require(zip.stream().anyMatch(e -> e.getName().endsWith("/map-result.json")), "No registered findings");
+            boolean standardRecorded = false, faintRecorded = false;
+            for (var entry : zip.stream().filter(e -> e.getName().endsWith("/input.json")).toList()) {
+                try (var reader = jakarta.json.Json.createReader(zip.getInputStream(entry))) {
+                    var input = reader.readObject();
+                    String sensitivity = input.getString("traceSensitivity", "");
+                    String policy = input.getString("traceSensitivityPolicy", "");
+                    standardRecorded |= sensitivity.equals("STANDARD") && policy.equals("ridge-standard-018-v1");
+                    faintRecorded |= sensitivity.equals("FAINT_CONTINUOUS") && policy.equals("ridge-faint-016-v1");
+                }
+            }
+            require(standardRecorded && faintRecorded, "The ZIP did not identify both actual scan policies");
             require(zip.stream().anyMatch(e -> e.getName().endsWith(".png")), "No actual local raster");
             String delta = new String(zip.getInputStream(zip.getEntry("edited/changes.json")).readAllBytes(),
                     java.nio.charset.StandardCharsets.UTF_8);

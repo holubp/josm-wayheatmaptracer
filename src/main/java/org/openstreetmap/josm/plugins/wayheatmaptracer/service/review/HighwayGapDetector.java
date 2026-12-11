@@ -54,6 +54,7 @@ public final class HighwayGapDetector {
     private static final double PROFILE_METRES = 5;
     private static final double MIN_PROFILE_PIXELS = 1.25;
     private static final double MIN_PEAK = .18;
+    private static final double FAINT_MIN_PEAK = .16;
     private static final double MIN_DIP = .15;
     private static final double ROAD_DIRECTION = Math.cos(Math.toRadians(32));
     private static final double CONNECTION_DIRECTION = Math.cos(Math.toRadians(52));
@@ -133,7 +134,10 @@ public final class HighwayGapDetector {
         }
 
         Frame frame = new Frame(input.source().zoom());
-        Raster raster = new Raster(frame, coverage.available, input.source().palette(), reader, token, cachedTiles);
+        double traceMinimumPeak = input.options().traceSensitivity() == ReviewScanOptions.TraceSensitivity.FAINT_CONTINUOUS
+                ? FAINT_MIN_PEAK : MIN_PEAK;
+        Raster raster = new Raster(frame, coverage.available, input.source().palette(), reader, token,
+                cachedTiles, traceMinimumPeak);
         List<ManagedTileAddress> addresses = input.tileManifest().keySet().stream()
                 .sorted(Comparator.comparingInt(ManagedTileAddress::y).thenComparingInt(ManagedTileAddress::x)).toList();
         try {
@@ -338,17 +342,19 @@ public final class HighwayGapDetector {
         private final PreparedRasterReader reader;
         private final CancellationToken token;
         private final int capacity;
+        private final double traceMinimumPeak;
         private final Map<Pixel, TileIdentity> sources = new HashMap<>();
         private final LinkedHashMap<Pixel, byte[]> tiles = new LinkedHashMap<>(16, .75f, true);
 
         Raster(Frame frame, Area available, String palette, PreparedRasterReader reader, CancellationToken token,
-                int capacity) {
+                int capacity, double traceMinimumPeak) {
             this.frame = frame;
             this.available = available;
             this.palette = palette;
             this.reader = reader;
             this.token = token;
             this.capacity = capacity;
+            this.traceMinimumPeak = traceMinimumPeak;
         }
 
         void validate(TileIdentity identity, boolean sampleable) {
@@ -477,7 +483,7 @@ public final class HighwayGapDetector {
                     double pitch = raster.frame.pitch(top + y + .5);
                     for (int x = 0; x < TILE; x++) {
                         double centre = (tile[y * TILE + x] & 255) / 255.0;
-                        if (centre < MIN_PEAK || !assessed.contains(raster.frame.lon(left + x + .5),
+                        if (centre < raster.traceMinimumPeak || !assessed.contains(raster.frame.lon(left + x + .5),
                                 raster.frame.lat(top + y + .5))) continue;
                         RidgePoint point = measure(raster, left + x, top + y, pitch, centre);
                         if (point != null && assessed.contains(raster.frame.lon(point.x), raster.frame.lat(point.y))) {
@@ -926,7 +932,7 @@ public final class HighwayGapDetector {
             double x = (a.x + b.x) / 2, y = (a.y + b.y) / 2;
             double dx = b.x - a.x, dy = b.y - a.y;
             double pixels = Math.hypot(dx, dy), pitch = raster.frame.pitch(y);
-            boolean direct = a.adjacent(b) && raster.sample(x, y) >= MIN_PEAK;
+            boolean direct = a.adjacent(b) && raster.sample(x, y) >= raster.traceMinimumPeak;
             stations[i] = stations[i - 1] + pixels * pitch;
             edges.add(new RidgeEdge(a, b, x, y, dx / pixels, dy / pixels, pixels, pitch, direct, null, .5));
         }
@@ -1364,7 +1370,8 @@ public final class HighwayGapDetector {
             OnRoad onRoad = onRoad(edge, raster, options);
             // A broad core and a narrow peak must each establish their own sustained overlap.
             double advance = previous.peak == null || onRoad.peak == null || previous.broad != onRoad.broad ? 0
-                    : onRoadAdvance(previous.peak, onRoad.peak, edges.get(i - 1), edge, raster);
+                    : onRoadAdvance(previous.peak, onRoad.peak, edges.get(i - 1), edge, raster,
+                            onRoad.broad ? MIN_PEAK : raster.traceMinimumPeak);
             if (advance <= 0 || !Double.isFinite(advance)) {
                 rejectShortOnRoadRun(labels, supportStart, i, overlap);
                 supportStart = i;
@@ -1392,7 +1399,7 @@ public final class HighwayGapDetector {
     }
 
     private static double onRoadAdvance(OnRoadPeak previous, OnRoadPeak next, RidgeEdge before, RidgeEdge after,
-            Raster raster) {
+            Raster raster, double minimumPeak) {
         double dx = next.x - previous.x, dy = next.y - previous.y;
         double length = Math.hypot(dx, dy);
         double along = (dx * (before.dx + after.dx) + dy * (before.dy + after.dy)) / 2;
@@ -1403,7 +1410,7 @@ public final class HighwayGapDetector {
             double fraction = step / 4.0;
             double value = raster.sample(previous.x + dx * fraction, previous.y + dy * fraction);
             if (!Double.isFinite(value)) return Double.NaN;
-            if (value < MIN_PEAK) return 0;
+            if (value < minimumPeak) return 0;
         }
         double groundAdvance = along * (before.pitch + after.pitch) / 2;
         return Math.max(0, Math.min(groundAdvance, supportedRoadAdvance(before, after)));
@@ -1470,7 +1477,7 @@ public final class HighwayGapDetector {
         OnRoadPeak best = null;
         for (int i = 1; i + 1 < profile.length; i++) {
             double peak = profile[i];
-            if (peak < MIN_PEAK || peak < profile[i - 1] || peak <= profile[i + 1]) continue;
+            if (peak < raster.traceMinimumPeak || peak < profile[i - 1] || peak <= profile[i + 1]) continue;
             double offset = (i - steps) * interval;
             double x = road.x + nx * offset, y = road.y + ny * offset;
             double separation = Math.hypot(x - edge.x, y - edge.y);
