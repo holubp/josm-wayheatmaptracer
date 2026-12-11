@@ -6,15 +6,20 @@ import java.util.Objects;
 public record ReviewScanOptions(double minimumOutsideLengthMetres, double highwayToleranceMetres,
         TraceSensitivity traceSensitivity) {
     public enum TraceSensitivity {
-        STANDARD("Standard", "ridge-standard-018-v1"),
-        FAINT_CONTINUOUS("Faint continuous traces", "ridge-faint-016-v1");
+        STANDARD("Standard", "ridge-standard-018-v1", .18, .15),
+        FAINT_CONTINUOUS("Faint continuous traces", "ridge-faint-continuity-v2", .16, .075);
 
         private final String label;
         private final String policyId;
+        final double minimumPeak;
+        // Absolute contrast on the weaker side when the line has longitudinal support.
+        final double corroboratedDip;
 
-        TraceSensitivity(String label, String policyId) {
+        TraceSensitivity(String label, String policyId, double minimumPeak, double corroboratedDip) {
             this.label = label;
             this.policyId = policyId;
+            this.minimumPeak = minimumPeak;
+            this.corroboratedDip = corroboratedDip;
         }
 
         /** Stable detector policy identifier for recordings. */

@@ -48,6 +48,86 @@ class HighwayGapDetectorTest {
         }
     }
 
+    @Test void faintBendWithOneWeakShoulderHasContinuousDirectSupport() {
+        for (int zoom : new int[] {15, 16}) {
+            Scene scene = new Scene(50, .5, zoom);
+            asymmetricFaintRidge(scene, -31, 31);
+            assertTrue(portions(scene.scan(new ReviewScanOptions(25, 7))).isEmpty());
+            assertTrue(requireSupportedRidge(scene, Reason.MISSING_WAY, x -> 3 * Math.sin(x / 16),
+                    25, "continuous dim bend with one low-contrast shoulder") >= 25);
+        }
+    }
+
+    @Test void faintContinuityCannotJoinAcrossBlankOrUnassessedGround() {
+        for (boolean unknown : new boolean[] {false, true}) {
+            Scene scene = new Scene(50, .5, 15);
+            if (unknown) {
+                asymmetricFaintRidge(scene, -31, 31);
+                scene.hole = scene.box(-4, -10, 4, 10);
+            } else {
+                asymmetricFaintRidge(scene, -31, -4);
+                asymmetricFaintRidge(scene, 4, 31);
+            }
+            var result = portions(scene.scan(CASE_OPTIONS));
+            double middle = scene.lon(scene.originX);
+            assertTrue(result.stream().anyMatch(p -> p.points().stream().allMatch(q -> q.lon() < middle)));
+            assertTrue(result.stream().anyMatch(p -> p.points().stream().allMatch(q -> q.lon() > middle)));
+            for (var portion : result) {
+                boolean left = portion.points().get(0).lon() < middle;
+                assertTrue(portion.points().stream().allMatch(point -> (point.lon() < middle) == left));
+            }
+        }
+    }
+
+    private static void asymmetricFaintRidge(Scene scene, double start, double end) {
+        scene.paint(start, -16, end, 16, (x, y) -> {
+            double offset = y - 3 * Math.sin(x / 16);
+            double shoulder = offset < 0 ? 0 : .10;
+            double profile = Math.max(0, Math.min(1, (1.4 - Math.abs(offset) / scene.pitch) / .95));
+            return shoulder + (.22 - shoulder) * profile;
+        });
+    }
+
+    @Test void shortWeakMarksDoNotBecomeAReportedLine() {
+        Scene scene = new Scene(50, .5, 15);
+        for (int x = -26; x <= 20; x += 15) {
+            asymmetricFaintRidge(scene, x, x + 7);
+        }
+        assertTrue(portions(scene.scan(CASE_OPTIONS)).isEmpty());
+    }
+
+    @Test void asymmetricDimMappedRidgeDistinguishesASeparateParallelPath() {
+        Scene scene = new Scene(50, .5, 16);
+        scene.road(17, -45, 0, 45, 0);
+        scene.paint(-38, -12, 38, 6, (x, y) -> {
+            double shoulder = y < 0 ? .10 : 0;
+            double profile = Math.max(0, Math.min(1, (1.4 - Math.abs(y) / scene.pitch) / .95));
+            return shoulder + (.22 - shoulder) * profile;
+        });
+        assertTrue(portions(scene.scan(CASE_OPTIONS)).isEmpty(), "mapped line");
+        double other = scene.pitch * Math.rint(12 / scene.pitch);
+        dimTrace(scene, -31, 31, other, 0);
+        assertTrue(requireSupportedRidge(scene, Reason.MISSING_WAY, x -> other, 25,
+                "separate parallel path with a valley towards the mapped line") >= 25);
+    }
+
+    @Test void unresolvedNotchBesideWeakMappedRidgeCannotProveASecondPath() {
+        Scene scene = new Scene(50, .5, 16);
+        scene.road(17, -45, 0, 45, 0);
+        // The dark row between the two peaks is narrower than one native pixel
+        // at the valley threshold. Repeating it along the road adds no lateral resolution.
+        double[] rows = {.17, .17, .17, .17, .17, .17, .17, .16, .30, .15, .15, .15,
+                .19, .21, .03, .21, .17, .17, .17, .15, .28, .11, .02, .02, .02};
+        scene.paint(-34, -9 * scene.pitch, 34, 17 * scene.pitch, (x, y) -> {
+            int row = 8 + (int) Math.round(y / scene.pitch);
+            return row >= 0 && row < rows.length ? rows[row] : 0;
+        });
+        var reported = portions(scene.scan(new ReviewScanOptions(25, 7,
+                ReviewScanOptions.TraceSensitivity.FAINT_CONTINUOUS)));
+        assertTrue(reported.stream().anyMatch(p -> p.reason() == Reason.SUSPICIOUS_DEVIATION));
+        assertTrue(reported.stream().noneMatch(p -> p.reason() == Reason.MISSING_WAY));
+    }
+
     @Test void scatteredMarksFlatGlowAndBroadShoulderRemainQuietAtTwoNativePitches() {
         for (int zoom : new int[] {15, 16}) {
             Scene flecks = new Scene(50, .5, zoom);

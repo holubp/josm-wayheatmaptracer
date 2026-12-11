@@ -378,7 +378,9 @@ can still qualify on either side.
 
 **Trace sensitivity** controls which faint lines the scanner can recognise.
 Start with **Standard**. Try **Faint continuous traces** when a visible line is
-weak, then click **Scan this view** again. The minimum length still applies.
+weak, then click **Scan this view** again. This setting can follow a dim line
+around a bend even when it barely stands out on one side, if the pixels ahead
+and behind show the same line. The minimum length still applies.
 Broken marks, broad glow and ground without usable imagery may still yield no
 finding. The faint setting can find more areas to review.
 

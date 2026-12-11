@@ -54,7 +54,6 @@ public final class HighwayGapDetector {
     private static final double PROFILE_METRES = 5;
     private static final double MIN_PROFILE_PIXELS = 1.25;
     private static final double MIN_PEAK = .18;
-    private static final double FAINT_MIN_PEAK = .16;
     private static final double MIN_DIP = .15;
     private static final double ROAD_DIRECTION = Math.cos(Math.toRadians(32));
     private static final double CONNECTION_DIRECTION = Math.cos(Math.toRadians(52));
@@ -134,10 +133,8 @@ public final class HighwayGapDetector {
         }
 
         Frame frame = new Frame(input.source().zoom());
-        double traceMinimumPeak = input.options().traceSensitivity() == ReviewScanOptions.TraceSensitivity.FAINT_CONTINUOUS
-                ? FAINT_MIN_PEAK : MIN_PEAK;
         Raster raster = new Raster(frame, coverage.available, input.source().palette(), reader, token,
-                cachedTiles, traceMinimumPeak);
+                cachedTiles, input.options().traceSensitivity());
         List<ManagedTileAddress> addresses = input.tileManifest().keySet().stream()
                 .sorted(Comparator.comparingInt(ManagedTileAddress::y).thenComparingInt(ManagedTileAddress::x)).toList();
         try {
@@ -343,18 +340,20 @@ public final class HighwayGapDetector {
         private final CancellationToken token;
         private final int capacity;
         private final double traceMinimumPeak;
+        private final double corroboratedDip;
         private final Map<Pixel, TileIdentity> sources = new HashMap<>();
         private final LinkedHashMap<Pixel, byte[]> tiles = new LinkedHashMap<>(16, .75f, true);
 
         Raster(Frame frame, Area available, String palette, PreparedRasterReader reader, CancellationToken token,
-                int capacity, double traceMinimumPeak) {
+                int capacity, ReviewScanOptions.TraceSensitivity sensitivity) {
             this.frame = frame;
             this.available = available;
             this.palette = palette;
             this.reader = reader;
             this.token = token;
             this.capacity = capacity;
-            this.traceMinimumPeak = traceMinimumPeak;
+            this.traceMinimumPeak = sensitivity.minimumPeak;
+            this.corroboratedDip = sensitivity.corroboratedDip;
         }
 
         void validate(TileIdentity identity, boolean sampleable) {
@@ -418,38 +417,57 @@ public final class HighwayGapDetector {
             return (a + (b - a) * fx) * (1 - fy) + (c + (d - c) * fx) * fy;
         }
 
-        boolean bothShoulders(double x, double y, double nx, double ny, double pitch, double peak) {
+        boolean directlySupports(RidgePoint a, RidgePoint b) {
+            return a.adjacent(b) && sample((a.x + b.x) / 2, (a.y + b.y) / 2) >= traceMinimumPeak;
+        }
+
+        ShoulderSupport shoulders(double x, double y, double nx, double ny, double pitch, double peak) {
             double outer = PROFILE_METRES / pitch;
             if (outer < MIN_PROFILE_PIXELS || !frame.containsSegment(available,
-                    x - nx * outer, y - ny * outer, x + nx * outer, y + ny * outer)) return false;
+                    x - nx * outer, y - ny * outer, x + nx * outer, y + ny * outer)) return ShoulderSupport.NONE;
+            boolean weakSide = false;
             for (int side = -1; side <= 1; side += 2) {
                 double shoulder = Double.POSITIVE_INFINITY;
                 // Probe progressively further so a nearby distinct line cannot hide the intervening dip.
                 for (int i = 0; i <= 5; i++) {
                     double distance = side * (MIN_PROFILE_PIXELS + (outer - MIN_PROFILE_PIXELS) * i / 5);
                     double value = sample(x + nx * distance, y + ny * distance);
-                    if (!Double.isFinite(value)) return false;
+                    if (!Double.isFinite(value)) return ShoulderSupport.NONE;
                     shoulder = Math.min(shoulder, value);
                 }
-                if (peak - shoulder < Math.max(MIN_DIP, peak * .24)) return false;
+                double dip = peak - shoulder;
+                if (dip < Math.max(MIN_DIP, peak * .24)) {
+                    if (weakSide || dip < Math.max(corroboratedDip, peak * .24)) {
+                        return ShoulderSupport.NONE;
+                    }
+                    weakSide = true;
+                }
             }
-            return true;
+            return weakSide ? ShoulderSupport.ONE_WEAK : ShoulderSupport.FULL;
         }
     }
+
+    private enum ShoulderSupport { NONE, ONE_WEAK, FULL }
 
     private static final class RidgePoint {
         final Pixel pixel;
         final double x, y, tx, ty, strength;
         final RidgePoint[] edges = new RidgePoint[2];
+        final boolean needsContinuity;
         boolean visited;
 
         RidgePoint(Pixel pixel, double x, double y, double tx, double ty, double strength) {
+            this(pixel, x, y, tx, ty, strength, false);
+        }
+
+        RidgePoint(Pixel pixel, double x, double y, double tx, double ty, double strength, boolean needsContinuity) {
             this.pixel = pixel;
             this.x = x;
             this.y = y;
             this.tx = tx;
             this.ty = ty;
             this.strength = strength;
+            this.needsContinuity = needsContinuity;
         }
 
         int side(RidgePoint other) {
@@ -464,6 +482,7 @@ public final class HighwayGapDetector {
     private static final class RidgeGraph {
         private final Map<Pixel, RidgePoint> centres = new HashMap<>();
         private final List<RidgePoint> ordered = new ArrayList<>();
+        private final List<RidgePoint> provisional = new ArrayList<>();
 
         static RidgeGraph extract(Raster raster, List<ManagedTileAddress> addresses, Area assessed,
                 CancellationToken token, ScanProgress progress) {
@@ -487,9 +506,13 @@ public final class HighwayGapDetector {
                                 raster.frame.lat(top + y + .5))) continue;
                         RidgePoint point = measure(raster, left + x, top + y, pitch, centre);
                         if (point != null && assessed.contains(raster.frame.lon(point.x), raster.frame.lat(point.y))) {
-                            if (graph.ordered.size() == MAX_CENTRES) throw new CapacityExceeded();
-                            graph.centres.put(point.pixel, point);
-                            graph.ordered.add(point);
+                            if (graph.ordered.size() + graph.provisional.size() == MAX_CENTRES) throw new CapacityExceeded();
+                            if (point.needsContinuity) {
+                                graph.provisional.add(point);
+                            } else {
+                                graph.centres.put(point.pixel, point);
+                                graph.ordered.add(point);
+                            }
                         }
                     }
                 }
@@ -523,15 +546,17 @@ public final class HighwayGapDetector {
             if (shiftX < -.5 || shiftX >= .5 || shiftY < -.5 || shiftY >= .5) return null;
             double px = x + .5 + shiftX, py = y + .5 + shiftY;
             double peak = Math.max(centre, raster.sample(px, py));
-            if (!raster.bothShoulders(px, py, nx, ny, pitch, peak)) return null;
-            return new RidgePoint(new Pixel(x, y), px, py, -ny, nx, peak);
+            ShoulderSupport support = raster.shoulders(px, py, nx, ny, pitch, peak);
+            if (support == ShoulderSupport.NONE) return null;
+            return new RidgePoint(new Pixel(x, y), px, py, -ny, nx, peak, support == ShoulderSupport.ONE_WEAK);
         }
 
         List<List<RidgePoint>> paths(Raster raster, Area assessed, CancellationToken token, ScanProgress progress) {
             progress.update(65, 65, 0, 1);
-            connect(raster, assessed, false, token);
+            connect(raster, assessed, LinkPass.DIRECT, token);
             progress.update(72, 72, 0, 1);
-            connect(raster, assessed, true, token);
+            connect(raster, assessed, LinkPass.GAP, token);
+            if (!provisional.isEmpty()) connectFaint(raster, assessed, token);
             progress.update(79, 79, 0, 1);
             List<List<RidgePoint>> paths = new ArrayList<>();
             for (RidgePoint point : ordered) {
@@ -545,7 +570,51 @@ public final class HighwayGapDetector {
             return paths;
         }
 
-        private void connect(Raster raster, Area assessed, boolean allowGap, CancellationToken token) {
+        private enum LinkPass { DIRECT, GAP, FAINT }
+
+        private void connectFaint(Raster raster, Area assessed, CancellationToken token) {
+            // Fill unused ends only after the original graph has made its choices.
+            for (RidgePoint point : provisional) {
+                check(token);
+                centres.put(point.pixel, point);
+            }
+            ordered.addAll(provisional);
+            connect(raster, assessed, LinkPass.FAINT, token);
+            List<RidgePoint> unsupported = new ArrayList<>();
+            for (RidgePoint point : provisional) {
+                check(token);
+                RidgePoint before = secondWitness(point, 0, raster);
+                RidgePoint after = secondWitness(point, 1, raster);
+                // A short closed loop cannot reuse one observation on both sides.
+                if (before == null || after == null || before == after
+                        || before == point.edges[1] || after == point.edges[0]) unsupported.add(point);
+            }
+            // Decide against the same graph for all points, then disconnect failures together.
+            for (RidgePoint point : unsupported) {
+                check(token);
+                for (int side = 0; side < 2; side++) {
+                    RidgePoint other = point.edges[side];
+                    if (other != null) {
+                        other.edges[other.side(point)] = null;
+                        point.edges[side] = null;
+                    }
+                }
+            }
+        }
+
+        private static RidgePoint secondWitness(RidgePoint point, int side, Raster raster) {
+            // Two successive native samples on each side must follow the ridge as it bends.
+            for (int i = 0; i < 2; i++) {
+                RidgePoint next = point.edges[side];
+                if (next == null || !raster.directlySupports(point, next)) return null;
+                side = 1 - next.side(point);
+                point = next;
+            }
+            return point;
+        }
+
+        private void connect(Raster raster, Area assessed, LinkPass pass, CancellationToken token) {
+            boolean allowGap = pass == LinkPass.GAP;
             Map<RidgePoint, RidgePoint[]> proposals = new HashMap<>();
             int radius = allowGap ? 2 : 1;
             for (RidgePoint point : ordered) {
@@ -557,12 +626,13 @@ public final class HighwayGapDetector {
                     for (int dx = -radius; dx <= radius; dx++) {
                         RidgePoint candidate = centres.get(new Pixel(point.pixel.x + dx, point.pixel.y + dy));
                         if (candidate == null || candidate == point || allowGap == point.adjacent(candidate)) continue;
+                        if (pass == LinkPass.FAINT && !point.needsContinuity && !candidate.needsContinuity) continue;
                         int side = point.side(candidate);
                         int otherSide = candidate.side(point);
                         if (point.edges[side] != null || candidate.edges[otherSide] != null) continue;
                         if (allowGap && (point.edges[1 - side] == null || candidate.edges[1 - otherSide] == null)) continue;
                         double score = linkScore(point, candidate, raster, assessed, allowGap);
-                        if (score < scores[side]) {
+                        if (score < scores[side] && (pass != LinkPass.FAINT || raster.directlySupports(point, candidate))) {
                             scores[side] = score;
                             best[side] = candidate;
                         }
@@ -932,7 +1002,7 @@ public final class HighwayGapDetector {
             double x = (a.x + b.x) / 2, y = (a.y + b.y) / 2;
             double dx = b.x - a.x, dy = b.y - a.y;
             double pixels = Math.hypot(dx, dy), pitch = raster.frame.pitch(y);
-            boolean direct = a.adjacent(b) && raster.sample(x, y) >= raster.traceMinimumPeak;
+            boolean direct = raster.directlySupports(a, b);
             stations[i] = stations[i - 1] + pixels * pitch;
             edges.add(new RidgeEdge(a, b, x, y, dx / pixels, dy / pixels, pixels, pitch, direct, null, .5));
         }
@@ -1481,7 +1551,11 @@ public final class HighwayGapDetector {
             double offset = (i - steps) * interval;
             double x = road.x + nx * offset, y = road.y + ny * offset;
             double separation = Math.hypot(x - edge.x, y - edge.y);
-            if (separation < 1.5 || !raster.bothShoulders(x, y, nx, ny, edge.pitch, peak)) continue;
+            // classifyAlongRoad independently requires sustained on-road advance. The
+            // separating valley below still needs the full contrast on the facing side.
+            if (separation < 1.5) continue;
+            ShoulderSupport shoulders = raster.shoulders(x, y, nx, ny, edge.pitch, peak);
+            if (shoulders == ShoulderSupport.NONE) continue;
             if (!raster.frame.containsSegment(raster.available, x, y, edge.x, edge.y)) return OnRoad.UNAVAILABLE;
             double dip = Double.POSITIVE_INFINITY;
             for (int step = 1; step < 8; step++) {
@@ -1491,9 +1565,14 @@ public final class HighwayGapDetector {
                 dip = Math.min(dip, value);
             }
             double weakerPeak = Math.min(peak, Math.min(edge.a.strength, edge.b.strength));
-            if (weakerPeak - dip >= Math.max(MIN_DIP, weakerPeak * .24)
-                    && (best == null || peak > best.strength
-                    || (peak == best.strength && (x < best.x || (x == best.x && y < best.y))))) {
+            if (weakerPeak - dip < Math.max(MIN_DIP, weakerPeak * .24)) continue;
+            if (shoulders == ShoulderSupport.ONE_WEAK) {
+                Evidence valley = sidebandSeparation(edge, raster, x, y, weakerPeak, false);
+                if (valley == Evidence.UNKNOWN) return OnRoad.UNAVAILABLE;
+                if (valley != Evidence.MISSING) continue;
+            }
+            if (best == null || peak > best.strength
+                    || (peak == best.strength && (x < best.x || (x == best.x && y < best.y)))) {
                 best = new OnRoadPeak(x, y, peak);
             }
         }
@@ -1522,7 +1601,7 @@ public final class HighwayGapDetector {
             return OnRoad.BLANK;
         }
         double weakPeak = Math.min(core, Math.min(edge.a.strength, edge.b.strength));
-        Evidence evidence = sidebandSeparation(edge, raster, weakPeak,
+        Evidence evidence = sidebandSeparation(edge, raster, road.x, road.y, weakPeak,
                 core >= BROAD_CORE_DOMINANCE * Math.max(edge.a.strength, edge.b.strength));
         return switch (evidence) {
             case MISSING, SHADOWED -> new OnRoad(new OnRoadPeak(road.x, road.y, centre), evidence, true);
@@ -1532,13 +1611,14 @@ public final class HighwayGapDetector {
     }
 
     /** A faint but independent line has a deep valley at least one source pixel wide. */
-    private static Evidence sidebandSeparation(RidgeEdge edge, Raster raster, double weakerPeak, boolean dominantCore) {
-        double dx = edge.road.x - edge.x, dy = edge.road.y - edge.y;
+    private static Evidence sidebandSeparation(RidgeEdge edge, Raster raster, double peakX, double peakY,
+            double weakerPeak, boolean dominantCore) {
+        double dx = peakX - edge.x, dy = peakY - edge.y;
         double separation = Math.hypot(dx, dy);
         int intervals = Math.max(4, Math.min(MAX_SEPARATION_PROBES, (int) Math.ceil(separation * 4)));
         // A capped scan that skips more than half a native pixel cannot rule out a resolvable valley.
         if (separation / intervals > .5) return Evidence.DEVIATION;
-        if (!raster.frame.containsSegment(raster.available, edge.x, edge.y, edge.road.x, edge.road.y)) {
+        if (!raster.frame.containsSegment(raster.available, edge.x, edge.y, peakX, peakY)) {
             return Evidence.UNKNOWN;
         }
         double lowThreshold = weakerPeak * SEPARATE_VALLEY_FRACTION;

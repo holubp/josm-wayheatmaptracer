@@ -845,7 +845,7 @@ public final class MissingHighwayGuiSmokeMain {
                     String sensitivity = input.getString("traceSensitivity", "");
                     String policy = input.getString("traceSensitivityPolicy", "");
                     standardRecorded |= sensitivity.equals("STANDARD") && policy.equals("ridge-standard-018-v1");
-                    faintRecorded |= sensitivity.equals("FAINT_CONTINUOUS") && policy.equals("ridge-faint-016-v1");
+                    faintRecorded |= sensitivity.equals("FAINT_CONTINUOUS") && policy.equals("ridge-faint-continuity-v2");
                 }
             }
             require(standardRecorded && faintRecorded, "The ZIP did not identify both actual scan policies");

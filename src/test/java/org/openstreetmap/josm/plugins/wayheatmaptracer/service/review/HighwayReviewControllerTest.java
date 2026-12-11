@@ -689,7 +689,7 @@ class HighwayReviewControllerTest {
             assertTrue(originalInput.contains("\"traceSensitivity\":\"STANDARD\""));
             assertTrue(originalInput.contains("\"traceSensitivityPolicy\":\"ridge-standard-018-v1\""));
             assertTrue(currentInput.contains("\"traceSensitivity\":\"FAINT_CONTINUOUS\""));
-            assertTrue(currentInput.contains("\"traceSensitivityPolicy\":\"ridge-faint-016-v1\""));
+            assertTrue(currentInput.contains("\"traceSensitivityPolicy\":\"ridge-faint-continuity-v2\""));
         }
     }
 
