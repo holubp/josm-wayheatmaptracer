@@ -271,7 +271,7 @@ class HighwayReviewControllerTest {
         // The missing-way segment crosses the upper edge with both endpoints outside.
         var viewport = new Rectangle2D.Double(bounds.getCenterX() - width / 2,
                 missing.get(0).lat() - height, width, height);
-        controller.setInViewOnly(true, viewport);
+        controller.setInViewOnly(true, ReviewFindingViewport.geographic(viewport));
         controller.setReasonFilter(Optional.of(Reason.MISSING_WAY));
         assertEquals(List.of(mixed), controller.view().rows());
         controller.select(mixed.key());
@@ -300,13 +300,13 @@ class HighwayReviewControllerTest {
         var keys = all.stream().map(HighwayReviewController.Row::key).toList();
         var right = all.stream().filter(row -> row.status() == ReviewStatus.IGNORED).findFirst().orElseThrow();
         controller.selectAreas(keys, right.key());
-        controller.setInViewOnly(true, innerViewport(right.footprint()));
+        controller.setInViewOnly(true, ReviewFindingViewport.geographic(innerViewport(right.footprint())));
         assertEquals(List.of(right), controller.view().selectedRows());
         assertEquals(right, controller.view().selectedArea().orElseThrow());
         controller.navigate(1);
         assertEquals(right, controller.view().selectedArea().orElseThrow());
         var left = all.stream().filter(row -> row.status() == ReviewStatus.DONE).findFirst().orElseThrow();
-        controller.setFindingViewport(innerViewport(left.footprint()));
+        controller.setFindingViewport(ReviewFindingViewport.geographic(innerViewport(left.footprint())));
         assertEquals(List.of(left), controller.view().rows());
         assertTrue(controller.view().selectedArea().isEmpty());
         controller.select(right.key());
@@ -320,7 +320,7 @@ class HighwayReviewControllerTest {
         assertTrue(controller.view().rows().isEmpty());
     }
 
-    @Test void viewportAcrossAntimeridianIncludesWesternTracesAndSavedAreas() throws Exception {
+    @Test void projectedViewportAtAntimeridianDoesNotInventAnotherWorldCopy() throws Exception {
         var traceArea = new Footprint(new Area(new Rectangle2D.Double(-179.9, .1, .2, .2)));
         finding = new ReviewArea(traceArea, List.of(new SupportedPortion(Reason.MISSING_WAY, 250,
                 List.of(new GeographicPoint(-179.8, .15), new GeographicPoint(-179.7, .15)), traceArea)));
@@ -330,13 +330,45 @@ class HighwayReviewControllerTest {
         controller.setFilter(Optional.empty());
         controller.requestScan();
         runWorker();
-        var viewport = new Rectangle2D.Double(179.5, 0, 1, 1);
+        var mercator = mercator();
+        var easternEdge = mercator.latlon2eastNorth(new org.openstreetmap.josm.data.coor.LatLon(0, 180));
+        var oneDegreeEast = mercator.latlon2eastNorth(new org.openstreetmap.josm.data.coor.LatLon(1, 1));
+        var viewport = new Rectangle2D.Double(easternEdge.east() - oneDegreeEast.east() / 2, 0,
+                oneDegreeEast.east(), oneDegreeEast.north());
         assertEquals(2, controller.view().rows().size());
-        controller.setInViewOnly(true, viewport);
+        controller.setInViewOnly(true, ReviewFindingViewport.projected(viewport, mercator));
+        assertTrue(controller.view().rows().isEmpty(), "JOSM draws only raw projected longitude positions");
+        viewport.setRect(-easternEdge.east() - oneDegreeEast.east() / 2, 0,
+                oneDegreeEast.east(), oneDegreeEast.north());
+        controller.setFindingViewport(ReviewFindingViewport.projected(viewport, mercator));
         assertEquals(2, controller.view().rows().size());
         controller.setReasonFilter(Optional.of(Reason.MISSING_WAY));
         assertEquals(1, controller.view().rows().size());
         assertEquals(Set.of(Reason.MISSING_WAY), controller.view().rows().get(0).reasons());
+    }
+
+    @Test void projectedViewportFollowsTheDrawnSegmentAcrossNonlinearLatitude() throws Exception {
+        var traceArea = new Footprint(new Area(new Rectangle2D.Double(-2, 39, 4, 42)));
+        finding = new ReviewArea(traceArea, List.of(new SupportedPortion(Reason.MISSING_WAY, 250,
+                List.of(new GeographicPoint(-1, 40), new GeographicPoint(1, 80)), traceArea)));
+        open(ALLOWED);
+        controller.requestScan();
+        runWorker();
+        var mercator = mercator();
+        var a = mercator.latlon2eastNorth(new org.openstreetmap.josm.data.coor.LatLon(40, -1));
+        var b = mercator.latlon2eastNorth(new org.openstreetmap.josm.data.coor.LatLon(80, 1));
+        var drawnMidpoint = a.getCenter(b);
+        var geographicMidpoint = mercator.latlon2eastNorth(new org.openstreetmap.josm.data.coor.LatLon(60, 0));
+        controller.setInViewOnly(true, ReviewFindingViewport.projected(new Rectangle2D.Double(
+                drawnMidpoint.east() - 10, drawnMidpoint.north() - 10, 20, 20), mercator));
+        assertEquals(1, controller.view().rows().size(), "The displayed segment crosses with both ends outside");
+        controller.setFindingViewport(ReviewFindingViewport.projected(new Rectangle2D.Double(
+                geographicMidpoint.east() - 10, geographicMidpoint.north() - 10, 20, 20), mercator));
+        assertTrue(controller.view().rows().isEmpty(), "The geographic midpoint is off the rendered line");
+    }
+
+    private static org.openstreetmap.josm.data.projection.Projection mercator() {
+        return org.openstreetmap.josm.data.projection.Projections.getProjectionByCode("EPSG:3857");
     }
 
     private static Rectangle2D innerViewport(Footprint footprint) {

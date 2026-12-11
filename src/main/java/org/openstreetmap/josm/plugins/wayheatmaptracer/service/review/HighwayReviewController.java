@@ -2,7 +2,6 @@ package org.openstreetmap.josm.plugins.wayheatmaptracer.service.review;
 
 import java.awt.geom.Area;
 import java.awt.geom.PathIterator;
-import java.awt.geom.Rectangle2D;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -11,6 +10,7 @@ import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.HexFormat;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -229,8 +229,9 @@ public final class HighwayReviewController implements AutoCloseable {
     private Optional<ReviewStatus> filter = Optional.of(ReviewStatus.TO_REVIEW);
     private Optional<Reason> reasonFilter = Optional.empty();
     private boolean inViewOnly;
-    private Rectangle2D findingViewport;
+    private ReviewFindingViewport findingViewport;
     private FilteredRows filteredRows;
+    private final Map<Row, ReviewFindingViewport.RowGeometry> viewportGeometry = new IdentityHashMap<>();
     private AreaKey selection;
     private List<AreaKey> selectionKeys = List.of();
     private ResetConfirmation heldReset;
@@ -686,30 +687,21 @@ public final class HighwayReviewController implements AutoCloseable {
     }
 
     /** Changes presentation only. A null viewport is unavailable and cannot match any row. */
-    public void setInViewOnly(boolean enabled, Rectangle2D viewport) {
+    public void setInViewOnly(boolean enabled, ReviewFindingViewport viewport) {
         if (closed) return;
         inViewOnly = enabled;
-        findingViewport = enabled ? checkedViewport(viewport) : null;
+        findingViewport = enabled ? viewport : null;
         emit();
     }
 
-    public void setFindingViewport(Rectangle2D viewport) {
-        if (closed || !inViewOnly) return;
-        Rectangle2D checked = checkedViewport(viewport);
-        if (Objects.equals(findingViewport, checked)) return;
-        findingViewport = checked;
+    public void setFindingViewport(ReviewFindingViewport viewport) {
+        if (closed || !inViewOnly || Objects.equals(findingViewport, viewport)) return;
+        findingViewport = viewport;
         View updated = composeView();
         if (!updated.equals(view)) {
             view = updated;
             listener.accept(view);
         }
-    }
-
-    private static Rectangle2D checkedViewport(Rectangle2D viewport) {
-        if (viewport == null || viewport.isEmpty() || !Double.isFinite(viewport.getMinX())
-                || !Double.isFinite(viewport.getMaxX()) || !Double.isFinite(viewport.getMinY())
-                || !Double.isFinite(viewport.getMaxY())) return null;
-        return (Rectangle2D) viewport.clone();
     }
 
     public void select(AreaKey key) {
@@ -1163,17 +1155,21 @@ public final class HighwayReviewController implements AutoCloseable {
                 && previous.inViewOnly() == inViewOnly && Objects.equals(previous.viewport(), findingViewport)) {
             return previous;
         }
+        if (previous != null && (previous.open() != open || previous.saved() != saved
+                || previous.viewport() == null || findingViewport == null
+                || !Objects.equals(previous.viewport().projection(), findingViewport.projection()))) {
+            viewportGeometry.clear();
+        }
         List<Row> visible = new ArrayList<>();
         boolean matchingTypeAndStatus = false;
-        Rectangle2D wrapped = wrappedViewport(findingViewport);
         Reason reason = reasonFilter.orElse(null);
         for (List<Row> group : List.of(open, saved)) {
             for (Row row : group) {
                 if (filter.isPresent() && row.status() != filter.get()
                         || reason != null && !row.reasons().contains(reason)) continue;
                 matchingTypeAndStatus = true;
-                if (!inViewOnly || findingViewport != null && inViewport(row, findingViewport, reason)
-                        || wrapped != null && inViewport(row, wrapped, reason)) {
+                if (!inViewOnly || findingViewport != null
+                        && findingViewport.includes(viewportGeometry.computeIfAbsent(row, findingViewport::prepare), reason)) {
                     visible.add(row);
                 }
             }
@@ -1183,32 +1179,8 @@ public final class HighwayReviewController implements AutoCloseable {
         return filteredRows;
     }
 
-    private static Rectangle2D wrappedViewport(Rectangle2D viewport) {
-        if (viewport == null || viewport.getWidth() >= 360) return null;
-        double shift;
-        if (viewport.getMaxX() >= 180) shift = -360;
-        else if (viewport.getMinX() <= -180) shift = 360;
-        else return null;
-        return new Rectangle2D.Double(viewport.getX() + shift, viewport.getY(),
-                viewport.getWidth(), viewport.getHeight());
-    }
-
-    private static boolean inViewport(Row row, Rectangle2D viewport, Reason reason) {
-        if (row.portions().isEmpty()) return reason == null && row.footprint().intersects(viewport);
-        for (DisplayPortion portion : row.portions()) {
-            if (reason != null && portion.reason() != reason) continue;
-            List<GeographicPoint> points = portion.points();
-            for (int i = 1; i < points.size(); i++) {
-                GeographicPoint a = points.get(i - 1);
-                GeographicPoint b = points.get(i);
-                if (viewport.intersectsLine(a.lon(), a.lat(), b.lon(), b.lat())) return true;
-            }
-        }
-        return false;
-    }
-
     private record FilteredRows(List<Row> open, List<Row> saved, Optional<ReviewStatus> status,
-                                Optional<Reason> reason, boolean inViewOnly, Rectangle2D viewport,
+                                Optional<Reason> reason, boolean inViewOnly, ReviewFindingViewport viewport,
                                 List<Row> visible, boolean matchingTypeAndStatus) { }
 
     private boolean scanPermitted() {

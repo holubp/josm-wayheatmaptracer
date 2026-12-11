@@ -1,6 +1,7 @@
 package org.openstreetmap.josm.plugins.wayheatmaptracer.service.review;
 
 import java.awt.geom.Area;
+import java.awt.geom.Rectangle2D;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -73,6 +74,7 @@ public record ReviewScanInput(ScanSource source, ReviewScanOptions options, Foot
         public Footprint(Area geometry) { this.geometry = new Area(Objects.requireNonNull(geometry)); }
         public Area area() { return new Area(geometry); }
         public boolean contains(double lon, double lat) { return geometry.contains(lon, lat); }
-        public boolean intersects(java.awt.geom.Rectangle2D bounds) { return geometry.intersects(bounds); }
+        boolean intersects(Rectangle2D bounds) { return geometry.intersects(bounds); }
+        Rectangle2D bounds() { return geometry.getBounds2D(); }
     }
 }

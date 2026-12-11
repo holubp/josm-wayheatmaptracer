@@ -31,7 +31,7 @@ import jakarta.json.Json;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewDebugSession;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanEvidence;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewArea.Reason;
-import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewRasterRegistration;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewFindingViewport;
 import javax.swing.Action;
 import javax.swing.SwingUtilities;
 import javax.swing.Timer;
@@ -465,23 +465,12 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
         if (controller.view().inViewOnly()) controller.setFindingViewport(findingViewport());
     }
 
-    private Rectangle2D findingViewport() {
+    private ReviewFindingViewport findingViewport() {
         var map = frame.mapView;
         if (map.getWidth() <= 0 || map.getHeight() <= 0) return null;
-        Rectangle2D viewport = map.getRealBounds().asRect();
-        var projection = map.getProjection();
-        if (ReviewRasterRegistration.supports(projection.toCode())) {
-            // Derive the east-west span before JOSM normalises the two corner longitudes.
-            // A view wider than half the world must keep the actual arc between its corners.
-            var world = projection.getWorldBoundsBoxEastNorth();
-            var projected = map.getProjectionBounds();
-            double worldWidth = world.maxEast - world.minEast;
-            double offset = (projected.minEast - world.minEast) / worldWidth;
-            double width = Math.min(360, 360 * (projected.maxEast - projected.minEast) / worldWidth);
-            double west = width == 360 ? -180 : 360 * (offset - Math.floor(offset)) - 180;
-            viewport.setRect(west, viewport.getY(), width, viewport.getHeight());
-        }
-        return viewport.isEmpty() ? null : viewport;
+        var bounds = map.getProjectionBounds();
+        return ReviewFindingViewport.projected(new Rectangle2D.Double(bounds.minEast, bounds.minNorth,
+                bounds.maxEast - bounds.minEast, bounds.maxNorth - bounds.minNorth), map.getProjection());
     }
 
     private void refreshFindingContext() {
