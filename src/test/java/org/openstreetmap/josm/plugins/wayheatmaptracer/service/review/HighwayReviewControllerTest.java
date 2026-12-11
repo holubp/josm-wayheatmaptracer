@@ -980,12 +980,44 @@ class HighwayReviewControllerTest {
         }
     }
 
+    @Test void registeredLiveScanPublishesOnlyRetainedFindingsAndRecordsPartialCoverage() throws Exception {
+        var classifier = new TileDecoderClassifier();
+        var cache = new ManagedTileCache(directory.resolve("live-capacity"), classifier);
+        try (var coordinator = new TileFetchCoordinator((request, credentials) -> {
+            throw new AssertionError("Unexpected transport");
+        }, cache, classifier, TileReliabilityPolicy.defaults())) {
+            coordinator.updateActiveGeneration(SOURCE.generation());
+            cache.write(cacheRequest(LEFT, TileCachePolicy.USE_CACHE), png(256));
+            cache.write(cacheRequest(RIGHT, TileCachePolicy.USE_CACHE), png(256));
+            startLiveController(new ManagedReviewRasterReader(coordinator), new HighwayGapDetector(64, 1));
+            var registration = new ReviewRasterRegistration("EPSG:3857", 18, -24);
+            var clicked = context(layer, SOURCE, new Footprint(registration.toMap(DOWNLOAD.area())), 1);
+            Path spool = directory.resolve("partial-recording");
+            var outcomes = new java.util.ArrayList<ReviewScanEvidence.Outcome>();
+            requestLive(clicked, registration, DOWNLOAD, Set.of(LEFT, RIGHT), Set.of(LEFT, RIGHT), () -> true,
+                    new DataSet(), recording(spool, outcomes));
+            runWorker();
+
+            var view = controller.view();
+            assertEquals(ScanState.PARTIAL, view.scanState());
+            assertEquals(1, view.rows().size());
+            var skipped = view.coverage().get(ReviewScanResult.Coverage.CAPACITY).area().getBounds2D();
+            assertTrue(controller.explainAt(skipped.getCenterX(), skipped.getCenterY()).startsWith("Unassessed here."));
+            assertEquals(List.of(new ReviewScanEvidence.Outcome(ScanState.PARTIAL, Failure.NONE, true, true)), outcomes);
+            assertTrue(Files.readString(spool.resolve("map-result.json")).contains("\"CAPACITY\""));
+        }
+    }
+
     private void startLiveController(PreparedRasterReader reader) {
+        startLiveController(reader, new HighwayGapDetector());
+    }
+
+    private void startLiveController(PreparedRasterReader reader, HighwayGapDetector detector) {
         controller = new HighwayReviewController(preparation, ReviewSourceCapabilities::resolve, reader,
                 (context, lease, token) -> { throw new AssertionError("Prepared capture is unrelated"); },
                 (input, lease, token, progress) -> {
                     detections++;
-                    return new HighwayGapDetector().detect(input, lease, token, progress);
+                    return detector.detect(input, lease, token, progress);
                 }, allowCreation -> {
                     storeOpens++;
                     throw new AssertionError("A session scan must never open the persistent store");

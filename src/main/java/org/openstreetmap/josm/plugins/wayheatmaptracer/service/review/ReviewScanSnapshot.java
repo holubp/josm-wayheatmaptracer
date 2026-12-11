@@ -208,12 +208,15 @@ public final class ReviewScanSnapshot {
                         first.lon(), first.lat(), second.lon(), second.lat()));
             }
         }
+        var viewportBounds = viewport.area().getBounds2D();
+        var centre = registration.toRaster(new LatLon(viewportBounds.getCenterY(), viewportBounds.getCenterX()));
         return new ReviewScanInput(source, options, nativeScope.downloaded(),
                 new ReviewScanInput.Footprint(registration.toRaster(assessable)),
                 new ReviewScanInput.Footprint(registration.toRaster(missingImagery)),
                 new ReviewScanInput.Footprint(registration.toRaster(unknownOsm)),
                 new ReviewScanInput.Footprint(registration.toRaster(margin)), new ReviewScanInput.Footprint(new Area()),
-                java.util.Optional.of(support), context, nativeScope.eligibleAddresses(), manifest, revision);
+                java.util.Optional.of(support), context, nativeScope.eligibleAddresses(), manifest, revision,
+                java.util.Optional.of(new ReviewArea.GeographicPoint(centre.lon(), centre.lat())));
     }
 
     static List<Bounds> recordedBounds(DataSet data, CancellationToken token) {

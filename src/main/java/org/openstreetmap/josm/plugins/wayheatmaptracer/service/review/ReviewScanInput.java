@@ -4,6 +4,7 @@ import java.awt.geom.Area;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileAddress;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileGeneration;
@@ -13,11 +14,26 @@ public record ReviewScanInput(ScanSource source, ReviewScanOptions options, Foot
         Footprint assessable, Footprint unknownImagery, Footprint unknownOsm, Footprint boundaryMargin,
         Footprint unknownSupport, java.util.Optional<ComparisonSupport> comparisonSupport,
         List<HighwaySegment> highways, Set<ManagedTileAddress> eligibleAddresses,
-        Map<ManagedTileAddress, TileIdentity> tileManifest, String layerRevision) {
+        Map<ManagedTileAddress, TileIdentity> tileManifest, String layerRevision,
+        Optional<ReviewArea.GeographicPoint> priorityCentre) {
+    public ReviewScanInput(ScanSource source, ReviewScanOptions options, Footprint downloaded,
+            Footprint assessable, Footprint unknownImagery, Footprint unknownOsm, Footprint boundaryMargin,
+            Footprint unknownSupport, Optional<ComparisonSupport> comparisonSupport,
+            List<HighwaySegment> highways, Set<ManagedTileAddress> eligibleAddresses,
+            Map<ManagedTileAddress, TileIdentity> tileManifest, String layerRevision) {
+        this(source, options, downloaded, assessable, unknownImagery, unknownOsm, boundaryMargin, unknownSupport,
+                comparisonSupport, highways, eligibleAddresses, tileManifest, layerRevision, Optional.empty());
+    }
+
     public ReviewScanInput {
         Objects.requireNonNull(source); Objects.requireNonNull(options); Objects.requireNonNull(downloaded);
         Objects.requireNonNull(assessable); Objects.requireNonNull(unknownImagery); Objects.requireNonNull(unknownOsm);
         Objects.requireNonNull(boundaryMargin); Objects.requireNonNull(unknownSupport); Objects.requireNonNull(comparisonSupport); Objects.requireNonNull(layerRevision);
+        Objects.requireNonNull(priorityCentre);
+        if (priorityCentre.isPresent() && (!Double.isFinite(priorityCentre.get().lon())
+                || !Double.isFinite(priorityCentre.get().lat()))) {
+            throw new IllegalArgumentException("Invalid scan priority centre");
+        }
         highways = List.copyOf(highways); eligibleAddresses = Set.copyOf(eligibleAddresses); tileManifest = Map.copyOf(tileManifest);
     }
     /** Stable geographic decision namespace, excluding secrets and imagery version. */

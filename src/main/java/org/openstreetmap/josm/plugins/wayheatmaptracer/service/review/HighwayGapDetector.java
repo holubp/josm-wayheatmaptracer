@@ -172,8 +172,10 @@ public final class HighwayGapDetector {
             }
             RoadIndex roads = new RoadIndex(segments, work, true);
             coverage.notes = new RidgeNotes(frame, paths.stream().mapToInt(path -> path.size() - 1).sum(), evidence);
+            Rectangle2D view = input.priorityCentre().<Rectangle2D>map(point ->
+                    new Rectangle2D.Double(point.lon(), point.lat(), 0, 0)).orElseGet(coverage.downloaded::getBounds2D);
             List<ReviewArea> results = compare(paths, roads, raster, coverage, input.options(), token, progress,
-                    maximumPortions, work);
+                    maximumPortions, work, view);
             progress.update(95, 95, 0, 1);
             results = groupAreas(results, frame, coverage.assessed, work);
             if (coverage.notes.capacityExcluded != null) {
@@ -1020,8 +1022,9 @@ public final class HighwayGapDetector {
 
     private static List<ReviewArea> compare(List<List<RidgePoint>> paths, RoadIndex roads, Raster raster,
             ScanCoverage coverage, ReviewScanOptions options, CancellationToken token, ScanProgress progress,
-            int maximumPortions, ComparisonWork work) {
+            int maximumPortions, ComparisonWork work, Rectangle2D view) {
         List<MeasuredPath> measuredPaths = new ArrayList<>();
+        List<MeasuredRun> shortRuns = new ArrayList<>();
         for (int pathIndex = 0; pathIndex < paths.size(); pathIndex++) {
             check(token);
             progress.update(80, 95, pathIndex, paths.size());
@@ -1029,7 +1032,7 @@ public final class HighwayGapDetector {
             List<RidgeEdge> edges = measureRoadOverlap(path, roads, raster, options, token);
             double length = edges.stream().mapToDouble(RidgeEdge::supportedLength).sum();
             if (length < options.minimumOutsideLengthMetres()) {
-                coverage.notes.record(edges, 0, edges.size(), RidgeDecision.SHORT, length);
+                shortRuns.add(new MeasuredRun(edges, 0, edges.size(), RidgeDecision.SHORT, length));
                 continue;
             }
             Evidence[] labels = classify(edges, raster, options, token);
@@ -1039,10 +1042,11 @@ public final class HighwayGapDetector {
             measuredPaths.add(measured);
         }
         List<PendingArea> pending = new ArrayList<>();
+        List<MeasuredRun> runs = new ArrayList<>();
         int totalPortions = 0;
         for (MeasuredPath measured : measuredPaths) {
             keepAssessedEvidence(measured, raster.frame, coverage.assessed, token);
-            totalPortions += describeAreas(pending, measured, options, token, coverage.notes);
+            totalPortions += describeAreas(pending, runs, measured, options, token);
         }
         boolean[] retain = null;
         if (totalPortions > maximumPortions) {
@@ -1057,11 +1061,12 @@ public final class HighwayGapDetector {
                 }
                 costs.add(new ReviewOutputBudget.AreaCost(bounds, area.portions.size()));
             }
-            var budget = ReviewOutputBudget.allocate(coverage.assessed, coverage.downloaded.getBounds2D(),
-                    costs, maximumPortions, work::visit);
+            var budget = ReviewOutputBudget.allocate(coverage.assessed, view, costs, maximumPortions, work::visit);
             retain = budget.retained();
             coverage.notes.capacityExcluded = budget.excluded();
         }
+        recordRuns(shortRuns, coverage.notes, token);
+        recordRuns(runs, coverage.notes, token);
         List<ReviewArea> areas = new ArrayList<>();
         for (int i = 0; i < pending.size(); i++) {
             check(token);
@@ -1580,32 +1585,40 @@ public final class HighwayGapDetector {
     }
 
     private record PendingArea(List<PendingPortion> portions) { }
+    private record MeasuredRun(List<RidgeEdge> edges, int start, int end, RidgeDecision decision, double length) { }
+
+    private static void recordRuns(List<MeasuredRun> runs, RidgeNotes notes, CancellationToken token) {
+        for (MeasuredRun run : runs) {
+            check(token);
+            notes.record(run.edges, run.start, run.end, run.decision, run.length);
+        }
+    }
 
     private record PendingPortion(List<RidgeEdge> edges, int start, int end, Reason reason, double length) {
         Rectangle2D bounds(Frame frame, ComparisonWork work) {
             RidgePoint first = edges.get(start).a;
             GeographicPoint point = frame.point(first.x, first.y);
-            var raw = new Rectangle2D.Double(point.lon(), point.lat(), 0, 0);
+            var path = new Path2D.Double();
+            path.moveTo(point.lon(), point.lat());
             for (int i = start; i < end; i++) {
                 work.visit();
                 RidgePoint next = edges.get(i).b;
                 point = frame.point(next.x, next.y);
-                raw.add(point.lon(), point.lat());
+                path.lineTo(point.lon(), point.lat());
             }
-            AffineTransform metric = metricTransform(raw);
-            double radius = (float) Math.max(3, 2 * edges.get(start).pitch) / 2.0;
-            double dx = radius / metric.getScaleX();
-            double dy = radius / metric.getScaleY();
-            double west = Math.nextDown(raw.getMinX() - dx);
-            double east = Math.nextUp(raw.getMaxX() + dx);
-            double south = Math.nextDown(raw.getMinY() - dy);
-            double north = Math.nextUp(raw.getMaxY() + dy);
+            AffineTransform metric = metricTransform(path.getBounds2D());
+            Rectangle2D strokeBounds = stroke(edges.get(start), BasicStroke.CAP_ROUND)
+                    .createStrokedShape(metric.createTransformedShape(path)).getBounds2D();
+            double west = Math.nextDown(strokeBounds.getMinX() / metric.getScaleX());
+            double east = Math.nextUp(strokeBounds.getMaxX() / metric.getScaleX());
+            double south = Math.nextDown(strokeBounds.getMinY() / metric.getScaleY());
+            double north = Math.nextUp(strokeBounds.getMaxY() / metric.getScaleY());
             return new Rectangle2D.Double(west, south, Math.nextUp(east - west), Math.nextUp(north - south));
         }
     }
 
-    private static int describeAreas(List<PendingArea> areas, MeasuredPath path, ReviewScanOptions options,
-            CancellationToken token, RidgeNotes notes) {
+    private static int describeAreas(List<PendingArea> areas, List<MeasuredRun> runs, MeasuredPath path,
+            ReviewScanOptions options, CancellationToken token) {
         List<RidgeEdge> edges = path.edges;
         Evidence[] labels = path.labels;
         List<PendingPortion> portions = new ArrayList<>();
@@ -1630,9 +1643,9 @@ public final class HighwayGapDetector {
                             : RidgeDecision.DEVIATION;
                     case UNKNOWN -> throw new AssertionError();
                 };
-                notes.record(edges, i, end, decision, length);
-            } else if (notes.evidence != null) {
-                notes.record(edges, i, end, null, length);
+                runs.add(new MeasuredRun(edges, i, end, decision, length));
+            } else {
+                runs.add(new MeasuredRun(edges, i, end, null, length));
             }
             if ((label == Evidence.MISSING || label == Evidence.DEVIATION)
                     && length >= options.minimumOutsideLengthMetres()) {
@@ -1746,10 +1759,12 @@ public final class HighwayGapDetector {
         path.moveTo(points.get(0).lon(), points.get(0).lat());
         for (int i = 1; i < points.size(); i++) path.lineTo(points.get(i).lon(), points.get(i).lat());
         AffineTransform metric = metricTransform(path.getBounds2D());
-        float width = (float) Math.max(3, 2 * edges.get(start).pitch);
-        Area footprint = new Area(new BasicStroke(width, cap, BasicStroke.JOIN_ROUND)
-                .createStrokedShape(metric.createTransformedShape(path)));
+        Area footprint = new Area(stroke(edges.get(start), cap).createStrokedShape(metric.createTransformedShape(path)));
         footprint.transform(AffineTransform.getScaleInstance(1 / metric.getScaleX(), 1 / metric.getScaleY()));
         return new GeographicShape(points, footprint);
+    }
+
+    private static BasicStroke stroke(RidgeEdge start, int cap) {
+        return new BasicStroke((float) Math.max(3, 2 * start.pitch), cap, BasicStroke.JOIN_ROUND);
     }
 }

@@ -210,6 +210,10 @@ public final class ReviewScanEvidence implements AutoCloseable {
             json.write("minimumOutsideLengthMetres", input.options().minimumOutsideLengthMetres())
                     .write("highwayToleranceMetres", input.options().highwayToleranceMetres())
                     .write("layerRevision", input.layerRevision());
+            if (input.priorityCentre().isPresent()) {
+                var centre = input.priorityCentre().orElseThrow();
+                json.writeStartArray("nativePriorityCentre").write(centre.lon()).write(centre.lat()).writeEnd();
+            }
             if (input.comparisonSupport().isPresent())
                 json.write("requiredHaloMetres", input.comparisonSupport().get().requiredHaloMetres());
             footprints(json, Map.of("downloaded", input.downloaded(), "assessable", input.assessable(),
@@ -465,7 +469,11 @@ public final class ReviewScanEvidence implements AutoCloseable {
             finishRidges();
             if (detachedInput != null) writeInputDetails(detachedInput);
             write(CATALOG, json -> {
-                json.writeStartObject().write("schema", 1).writeStartObject("artifacts");
+                json.writeStartObject().write("schema", 1)
+                        .write("ridgeEvidenceScope", "observations-including-unpublished")
+                        .write("nativeFindingAuthority", "detector-result.json")
+                        .write("mapFindingAuthority", "map-result.json")
+                        .writeStartObject("artifacts");
                 FILE_LIMITS.keySet().stream().filter(name -> !CATALOG.equals(name)).sorted()
                         .forEach(name -> json.write(name, statuses.getOrDefault(name, "not-produced")));
                 json.writeEnd().writeEnd();

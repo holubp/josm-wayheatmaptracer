@@ -184,6 +184,10 @@ class ReviewScanSnapshotTest {
         var support = HighwayGapDetector.comparisonSupport(options);
         var input = ReviewScanSnapshot.captureLive(layer, source, view, registration, java.util.List.of(tile),
                 options, coverage.coverage(layer, token), reader, token, support);
+        var centre = input.priorityCentre().orElseThrow();
+        var mappedCentre = registration.toMap(new org.openstreetmap.josm.data.coor.LatLon(centre.lat(), centre.lon()));
+        assertEquals(.005, mappedCentre.lon(), 1e-10);
+        assertEquals(.005, mappedCentre.lat(), 1e-10);
         assertTrue(registration.toMap(input.unknownOsm().area()).contains(.007, .005));
         var found = registration.toMap(new HighwayGapDetector().detect(input, reader, token));
         assertEquals(1, found.areas().size());
