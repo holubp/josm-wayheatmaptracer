@@ -5,9 +5,12 @@ import static org.openstreetmap.josm.tools.I18n.tr;
 import java.awt.Component;
 import java.awt.KeyboardFocusManager;
 import java.awt.event.ActionEvent;
+import java.awt.event.ComponentAdapter;
+import java.awt.event.ComponentEvent;
 import java.awt.event.InputEvent;
 import java.awt.event.KeyEvent;
 import java.awt.geom.Area;
+import java.awt.geom.Rectangle2D;
 import java.beans.PropertyChangeListener;
 import java.util.List;
 import java.util.LinkedHashMap;
@@ -27,8 +30,11 @@ import javax.swing.AbstractAction;
 import jakarta.json.Json;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewDebugSession;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanEvidence;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewArea.Reason;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewRasterRegistration;
 import javax.swing.Action;
 import javax.swing.SwingUtilities;
+import javax.swing.Timer;
 import javax.swing.text.JTextComponent;
 
 import org.openstreetmap.josm.data.conflict.ConflictCollection;
@@ -137,7 +143,12 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
             scheduleRefresh();
         } else if (PluginPreferences.isReviewContextPreference(event.getKey())) scheduleRefresh();
     };
-    private final NavigatableComponent.ZoomChangeListener viewportChanges = () -> postOwner(this::updatePriority);
+    private final Timer viewportRefresh = new Timer(50, event -> updateViewport());
+    private final AtomicBoolean viewportUpdateQueued = new AtomicBoolean();
+    private final NavigatableComponent.ZoomChangeListener viewportChanges = this::scheduleViewportUpdate;
+    private final ComponentAdapter mapResizes = new ComponentAdapter() {
+        @Override public void componentResized(ComponentEvent event) { scheduleViewportUpdate(); }
+    };
 
     private boolean closed;
     private boolean initialized;
@@ -188,14 +199,16 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
             layers.getLayersOfType(ManagedHeatmapLayer.class).forEach(this::watchImagery);
         }
         preferences.addPreferenceChangeListener(preferenceChanges);
+        viewportRefresh.setRepeats(false);
         NavigatableComponent.addZoomChangeListener(viewportChanges);
+        frame.mapView.addComponentListener(mapResizes);
         installShortcuts();
         refreshContext();
     }
 
     void open() {
         if (!closed) {
-            refreshContext();
+            refreshFindingContext();
             frame.setDialogsPanelVisible(true);
             dialog.unfurlDialog();
         }
@@ -323,7 +336,9 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
 
     @Override public void startRecording() { if (recorder != null) recorder.start(); }
     @Override public void saveRecording() { if (recorder != null) recorder.chooseSave(); }
-    @Override public void labelFinding() { if (recorder != null) recorder.label(); }
+    @Override public void labelFinding() {
+        if (recorder != null && currentSelectionUnchanged()) recorder.label();
+    }
     @Override public void discardRecording() { if (recorder != null) recorder.confirmEnd(); }
 
     private boolean stillCurrent(LiveBinding binding) {
@@ -430,8 +445,54 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
         pendingScope = null;
     }
 
-    private void updatePriority() {
-        if (source.isPresent()) controller.viewportChanged(viewport());
+    private void scheduleViewportUpdate() {
+        if (viewportUpdateQueued.compareAndSet(false, true)) {
+            SwingUtilities.invokeLater(() -> {
+                viewportUpdateQueued.set(false);
+                if (!closed && !viewportRefresh.isRunning()
+                        && (controller.view().inViewOnly() || !liveMode)) viewportRefresh.start();
+            });
+        }
+    }
+
+    private void updateViewport() {
+        if (closed) return;
+        updateFindingViewport();
+        if (!liveMode && source.isPresent()) controller.viewportChanged(viewport());
+    }
+
+    private void updateFindingViewport() {
+        if (controller.view().inViewOnly()) controller.setFindingViewport(findingViewport());
+    }
+
+    private Rectangle2D findingViewport() {
+        var map = frame.mapView;
+        if (map.getWidth() <= 0 || map.getHeight() <= 0) return null;
+        Rectangle2D viewport = map.getRealBounds().asRect();
+        var projection = map.getProjection();
+        if (ReviewRasterRegistration.supports(projection.toCode())) {
+            // Derive the east-west span before JOSM normalises the two corner longitudes.
+            // A view wider than half the world must keep the actual arc between its corners.
+            var world = projection.getWorldBoundsBoxEastNorth();
+            var projected = map.getProjectionBounds();
+            double worldWidth = world.maxEast - world.minEast;
+            double offset = (projected.minEast - world.minEast) / worldWidth;
+            double width = Math.min(360, 360 * (projected.maxEast - projected.minEast) / worldWidth);
+            double west = width == 360 ? -180 : 360 * (offset - Math.floor(offset)) - 180;
+            viewport.setRect(west, viewport.getY(), width, viewport.getHeight());
+        }
+        return viewport.isEmpty() ? null : viewport;
+    }
+
+    private void refreshFindingContext() {
+        refreshContext();
+        updateFindingViewport();
+    }
+
+    private boolean currentSelectionUnchanged() {
+        var before = controller.view().selectedRows();
+        refreshFindingContext();
+        return !before.isEmpty() && before.equals(controller.view().selectedRows());
     }
 
     private ViewportPriority viewport() {
@@ -622,20 +683,34 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
     }
     @Override public void filter(Optional<ReviewStatus> status) {
         if (recorder != null) recorder.event("finding-filter", Json.createObjectBuilder().add("status", status.map(Enum::name).orElse("ALL")));
+        refreshFindingContext();
         controller.setFilter(status);
     }
-    @Override public void select(AreaKey key) { refreshContext(); controller.select(key); }
+    @Override public void reasonFilter(Optional<Reason> reason) {
+        refreshFindingContext();
+        controller.setReasonFilter(reason);
+    }
+    @Override public void inViewOnly(boolean enabled) {
+        refreshContext();
+        controller.setInViewOnly(enabled, enabled ? findingViewport() : null);
+    }
+    @Override public void select(AreaKey key) {
+        refreshFindingContext();
+        controller.select(key);
+    }
     @Override public void selectAreas(List<AreaKey> keys, AreaKey lead) {
         var before = controller.view();
-        refreshContext();
+        refreshFindingContext();
         if (keys.isEmpty() || controller.view() == before) controller.selectAreas(keys, lead);
     }
     @Override public void navigate(int direction) {
         var before = controller.view();
-        refreshContext();
+        refreshFindingContext();
         if (controller.view() == before) controller.navigate(direction);
     }
-    @Override public void mark(ReviewStatus status) { refreshContext(); controller.markSelected(status); }
+    @Override public void mark(ReviewStatus status) {
+        if (currentSelectionUnchanged()) controller.markSelected(status);
+    }
     @Override public Optional<ResetConfirmation> previewReset(ResetScope resetScope) {
         refreshContext();
         return controller.previewReset(resetScope);
@@ -645,13 +720,9 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
         controller.confirmReset(confirmation);
     }
     @Override public void focusRows(List<Row> rows) {
-        if (liveMode) {
-            var before = controller.view();
-            refreshContext();
-            if (controller.view() != before) return;
-        }
-        List<Row> selected = controller.view().selectedRows();
-        if (selected.equals(rows)) highlight.focusRows(selected);
+        if (liveMode || controller.view().inViewOnly()) refreshFindingContext();
+        var current = controller.view();
+        if (!current.stale() && !rows.isEmpty() && current.selectedRows().equals(rows)) highlight.focusRows(rows);
     }
     @Override public void refreshHighlightRows(List<Row> rows) { highlight.refreshRows(rows); }
     @Override public void clearHighlight() { highlight.clear(); }
@@ -705,7 +776,9 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
             layers.getLayersOfType(ManagedHeatmapLayer.class).forEach(this::unwatchImagery);
         }
         preferences.removePreferenceChangeListener(preferenceChanges);
+        viewportRefresh.stop();
         NavigatableComponent.removeZoomChangeListener(viewportChanges);
+        frame.mapView.removeComponentListener(mapResizes);
         if (watch != null) watch.close();
         shortcuts.forEach((shortcut, action) -> {
             if (MainApplication.getRegisteredActionShortcut(shortcut) == action)

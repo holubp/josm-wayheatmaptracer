@@ -179,7 +179,7 @@ class HighwayReviewDialogTest {
         panel.scanProgress(52);
         panel.setSize(320, 230);
         layoutTree(panel);
-        assertTrue(panel.rows.getParent().getHeight() >= 40, "Keep at least two rows visible during the scan");
+        assertTrue(panel.rows.getParent().getHeight() >= 40, "Keep at least two rows visible during the scan " + findingsLayout(panel.rows));
         var bar = child(panel, javax.swing.JProgressBar.class, b -> b.isVisible());
         assertEquals("Scanning: 52%", bar.getString());
     }
@@ -536,6 +536,100 @@ class HighwayReviewDialogTest {
         list.dispatchEvent(new java.awt.event.MouseEvent(list, java.awt.event.MouseEvent.MOUSE_CLICKED, now + 2, 0, x, y, 1, false, java.awt.event.MouseEvent.BUTTON1));
     }
 
+    @Test void findingFiltersFitNarrowDockAndLocalSelectionRequiresExplicitFit() {
+        var footprint = new Footprint(new Area(new Rectangle2D.Double(14, 49, .01, .01)));
+        var scope = new FeatureScope("test", "test", "ride");
+        var first = new Row(new AreaKey("one"), scope, ReviewStatus.TO_REVIEW, footprint, Set.of(), List.of());
+        var second = new Row(new AreaKey("two"), scope, ReviewStatus.TO_REVIEW, footprint, Set.of(), List.of());
+        var results = List.of(first, second);
+        var fits = new java.util.ArrayList<List<Row>>();
+        var local = new java.util.concurrent.atomic.AtomicBoolean();
+        var type = new java.util.concurrent.atomic.AtomicReference<Optional<Reason>>();
+        var panelRef = new java.util.concurrent.atomic.AtomicReference<HighwayReviewDialog.Panel>();
+        var port = new HighwayReviewDialog.Operations() {
+            @Override public void reasonFilter(Optional<Reason> reason) { type.set(reason); }
+            @Override public void inViewOnly(boolean enabled) {
+                local.set(enabled);
+                panelRef.get().update(filteredView(results, Optional.empty(), List.of(), enabled, 2, false));
+            }
+            @Override public void selectAreas(List<AreaKey> keys, AreaKey lead) {
+                panelRef.get().update(filteredView(results, results.stream().filter(row -> row.key().equals(lead)).findFirst(),
+                        results.stream().filter(row -> keys.contains(row.key())).toList(), local.get(), 2, false));
+            }
+            @Override public void navigate(int direction) { selectAreas(List.of(second.key()), second.key()); }
+            @Override public void focusRows(List<Row> selected) { fits.add(selected); }
+        };
+        var panel = new HighwayReviewDialog.Panel(port, new org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanOptions(25, 7));
+        panelRef.set(panel);
+        panel.liveControls(true, true, false, "");
+        panel.update(view(results, Optional.empty()));
+        var types = child(panel, javax.swing.JComboBox.class, c -> "All types".equals(c.getSelectedItem()));
+        var inView = child(panel, javax.swing.JCheckBox.class, c -> "In view only".equals(c.getText()));
+        var fit = findButton(panel, "Fit selection");
+        assertNotNull(types);
+        assertNotNull(inView);
+        assertFalse(inView.isSelected());
+        assertFalse(fit.isEnabled());
+        types.setSelectedItem("Suspicious deviations");
+        assertEquals(Optional.of(Reason.SUSPICIOUS_DEVIATION), type.get());
+        panel.setSize(195, 265);
+        layoutTree(panel);
+        assertTrue(types.getWidth() >= types.getPreferredSize().width);
+        assertTrue(inView.getWidth() >= inView.getPreferredSize().width);
+        assertTrue(fit.getWidth() >= fit.getPreferredSize().width);
+        var count = child(panel, javax.swing.JLabel.class, l -> "2 of 2 shown".equals(l.getText()));
+        assertSame(fit.getParent(), count.getParent());
+        assertTrue(panel.rows.getParent().getHeight() >= 40, () -> findingsLayout(panel.rows));
+
+        inView.doClick(0);
+        panel.rows.setSelectedIndex(0);
+        assertTrue(fits.isEmpty());
+        findButton(panel, "Next").doClick(0);
+        assertEquals(1, panel.rows.getSelectedIndex());
+        assertTrue(fits.isEmpty());
+        panel.rows.setSelectedIndices(new int[]{0, 1});
+        fit.doClick(0);
+        assertEquals(List.of(results), fits);
+        var key = javax.swing.KeyStroke.getKeyStroke(java.awt.event.KeyEvent.VK_ENTER, 0);
+        invokeListAction(panel.rows, panel.rows.getInputMap().get(key).toString());
+        assertEquals(List.of(results, results), fits);
+        assertArrayEquals(new int[]{0, 1}, panel.rows.getSelectedIndices());
+
+        panel.rows.setFixedCellWidth(190); panel.rows.setFixedCellHeight(20); panel.rows.setSize(190, 80);
+        panel.rows.setSelectedIndex(0);
+        for (var listener : panel.rows.getMouseListeners()) panel.rows.removeMouseListener(listener);
+        click(panel.rows, 10, 10);
+        assertEquals(2, fits.size());
+        panel.rows.dispatchEvent(new java.awt.event.MouseEvent(panel.rows, java.awt.event.MouseEvent.MOUSE_CLICKED,
+                System.currentTimeMillis(), 0, 10, 10, 2, false, java.awt.event.MouseEvent.BUTTON1));
+        assertEquals(List.of(first), fits.get(2));
+
+        panel.update(filteredView(List.of(), Optional.empty(), List.of(), true, 2, true));
+        assertFalse(fit.isEnabled());
+        var showAll = findButton(panel, "Show all locations");
+        assertTrue(showAll.isVisible());
+        showAll.doClick(0);
+        assertFalse(inView.isSelected());
+        assertEquals("Suspicious deviations", types.getSelectedItem());
+    }
+
+    private static String findingsLayout(javax.swing.JList<?> rows) {
+        var findingsPage = rows.getParent().getParent().getParent();
+        return java.util.Arrays.stream(findingsPage.getComponents()).map(component -> component.getBounds()
+                + " " + (component instanceof java.awt.Container container
+                ? java.util.Arrays.stream(container.getComponents()).map(child -> child.getClass().getName()
+                        + child.getBounds()).toList() : "")).toList().toString();
+    }
+
+    private static View filteredView(List<Row> rows, Optional<Row> lead, List<Row> selected,
+                                     boolean local, int total, boolean showAll) {
+        var empty = new Footprint(new Area());
+        return new View(Optional.empty(), ScanState.IDLE, Failure.NONE, ReviewTilePreparation.State.IDLE,
+                ReviewTilePreparation.Reason.NONE, empty, empty, empty, empty, empty, Map.of(), false,
+                rows, List.of(), lead, new Actions(false, false, false, selected.size() == 1, false, false),
+                selected, local, total, showAll);
+    }
+
     @Test void narrowNativeDockKeepsFindingsAndReviewActionsVisible() throws Exception {
         var previousPreferences = org.openstreetmap.josm.spi.preferences.Config.getPref();
         org.openstreetmap.josm.spi.preferences.Config.setPreferencesInstance(
@@ -568,7 +662,7 @@ class HighwayReviewDialogTest {
                         var cell = rows.getCellBounds(index, index);
                         var target = new java.awt.Point(cell.x + Math.min(24, cell.width / 2), cell.y + cell.height / 2);
                         assertTrue(rows.getVisibleRect().contains(target),
-                                "Finding must be clickable in the dock at " + size + ": " + index);
+                                "Finding must be clickable in the dock at " + size + ": " + index + " " + findingsLayout(rows));
                     }
                     for (String action : List.of("Prepare imagery", "Scan for missing paths", "Previous", "Next", "Ignore", "Done",
                             "To review")) {

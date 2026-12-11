@@ -242,7 +242,7 @@ class HighwayReviewControllerTest {
         assertTrue(controller.view().selectedArea().isEmpty());
     }
 
-    @Test void selectedAreaCanBeMarkedAfterAnEditEvenWhenFilterHidesIt() throws Exception {
+    @Test void hiddenStatusSelectionCannotBeMarkedAgain() throws Exception {
         open(ALLOWED);
         controller.requestScan();
         runWorker();
@@ -250,18 +250,99 @@ class HighwayReviewControllerTest {
         controller.select(area.key());
         controller.markSelected(ReviewStatus.IGNORED);
         pumpUntil(() -> controller.view().rows().isEmpty());
-        assertEquals(ReviewStatus.IGNORED, controller.view().selectedArea().orElseThrow().status());
-        controller.setContext(context(layer, SOURCE, DOWNLOAD, 2));
-        assertTrue(controller.view().stale());
-        assertTrue(controller.view().actions().canMarkSelected());
-        controller.markSelected(ReviewStatus.DONE);
-        pumpUntil(() -> controller.view().selectedArea().orElseThrow().status() == ReviewStatus.DONE);
-        assertMask(area.footprint(), store.view().marks().get(0).footprint());
-
-        controller.setContext(context(new Object(), SOURCE, DOWNLOAD, 2));
+        assertTrue(controller.view().selectedArea().isEmpty());
         assertFalse(controller.view().actions().canMarkSelected());
-        controller.markSelected(ReviewStatus.IGNORED);
-        assertEquals(ReviewStatus.DONE, store.view().marks().get(0).status());
+        controller.select(controller.view().savedAreas().get(0).key());
+        controller.markSelected(ReviewStatus.DONE);
+        assertEquals(ReviewStatus.IGNORED, store.view().marks().get(0).status());
+        assertMask(area.footprint(), store.view().marks().get(0).footprint());
+    }
+
+    @Test void mixedFindingInViewMustHaveMatchingLineInView() throws Exception {
+        open(ALLOWED);
+        controller.requestScan();
+        runWorker();
+        var mixed = controller.view().rows().get(0);
+        var bounds = mixed.footprint().area().getBounds2D();
+        var missing = mixed.portions().stream().filter(portion -> portion.reason() == Reason.MISSING_WAY)
+                .findFirst().orElseThrow().points();
+        double width = bounds.getWidth() / 4;
+        double height = bounds.getHeight() / 10;
+        // The missing-way segment crosses the upper edge with both endpoints outside.
+        var viewport = new Rectangle2D.Double(bounds.getCenterX() - width / 2,
+                missing.get(0).lat() - height, width, height);
+        controller.setInViewOnly(true, viewport);
+        controller.setReasonFilter(Optional.of(Reason.MISSING_WAY));
+        assertEquals(List.of(mixed), controller.view().rows());
+        controller.select(mixed.key());
+        controller.setReasonFilter(Optional.of(Reason.SUSPICIOUS_DEVIATION));
+        assertTrue(controller.view().rows().isEmpty(), "Another reason's line in view must not match");
+        assertEquals(1, controller.view().totalFindings());
+        assertTrue(controller.view().canShowAllLocations());
+        assertTrue(controller.view().selectedRows().isEmpty());
+        assertFalse(controller.view().actions().canMarkSelected());
+        controller.setInViewOnly(false, null);
+        assertEquals(List.of(mixed), controller.view().rows());
+        assertTrue(controller.view().selectedRows().isEmpty(), "Filtered-out selections must not resurrect");
+        assertEquals(1, detections);
+        assertTrue(workers.isEmpty());
+        assertTrue(presentation.isEmpty());
+    }
+
+    @Test void savedAreasUseTheirFootprintAndRemainUnclassifiedWithoutTraceEvidence() throws Exception {
+        open(ALLOWED);
+        store.mark(SOURCE.scope(), LEFT_AREA, ReviewStatus.DONE).join();
+        store.mark(SOURCE.scope(), RIGHT_AREA, ReviewStatus.IGNORED).join();
+        controller.setFilter(Optional.empty());
+        settlePresentation();
+        var all = controller.view().rows();
+        assertEquals(2, all.size());
+        var keys = all.stream().map(HighwayReviewController.Row::key).toList();
+        var right = all.stream().filter(row -> row.status() == ReviewStatus.IGNORED).findFirst().orElseThrow();
+        controller.selectAreas(keys, right.key());
+        controller.setInViewOnly(true, innerViewport(right.footprint()));
+        assertEquals(List.of(right), controller.view().selectedRows());
+        assertEquals(right, controller.view().selectedArea().orElseThrow());
+        controller.navigate(1);
+        assertEquals(right, controller.view().selectedArea().orElseThrow());
+        var left = all.stream().filter(row -> row.status() == ReviewStatus.DONE).findFirst().orElseThrow();
+        controller.setFindingViewport(innerViewport(left.footprint()));
+        assertEquals(List.of(left), controller.view().rows());
+        assertTrue(controller.view().selectedArea().isEmpty());
+        controller.select(right.key());
+        assertTrue(controller.view().selectedArea().isEmpty());
+        controller.setFilter(Optional.of(ReviewStatus.IGNORED));
+        assertTrue(controller.view().rows().isEmpty());
+        assertTrue(controller.view().canShowAllLocations());
+        controller.setReasonFilter(Optional.of(Reason.MISSING_WAY));
+        assertFalse(controller.view().canShowAllLocations());
+        controller.setInViewOnly(false, null);
+        assertTrue(controller.view().rows().isEmpty());
+    }
+
+    @Test void viewportAcrossAntimeridianIncludesWesternTracesAndSavedAreas() throws Exception {
+        var traceArea = new Footprint(new Area(new Rectangle2D.Double(-179.9, .1, .2, .2)));
+        finding = new ReviewArea(traceArea, List.of(new SupportedPortion(Reason.MISSING_WAY, 250,
+                List.of(new GeographicPoint(-179.8, .15), new GeographicPoint(-179.7, .15)), traceArea)));
+        open(ALLOWED);
+        store.mark(SOURCE.scope(), new Footprint(new Area(new Rectangle2D.Double(-179.9, .4, .2, .2))),
+                ReviewStatus.DONE).join();
+        controller.setFilter(Optional.empty());
+        controller.requestScan();
+        runWorker();
+        var viewport = new Rectangle2D.Double(179.5, 0, 1, 1);
+        assertEquals(2, controller.view().rows().size());
+        controller.setInViewOnly(true, viewport);
+        assertEquals(2, controller.view().rows().size());
+        controller.setReasonFilter(Optional.of(Reason.MISSING_WAY));
+        assertEquals(1, controller.view().rows().size());
+        assertEquals(Set.of(Reason.MISSING_WAY), controller.view().rows().get(0).reasons());
+    }
+
+    private static Rectangle2D innerViewport(Footprint footprint) {
+        var bounds = footprint.area().getBounds2D();
+        return new Rectangle2D.Double(bounds.getX() + bounds.getWidth() / 4,
+                bounds.getY() + bounds.getHeight() / 4, bounds.getWidth() / 2, bounds.getHeight() / 2);
     }
 
     @Test void resetConfirmsScopeAndCountAndRejectsChangedFootprintOrStoreView() throws Exception {

@@ -38,6 +38,8 @@ public final class HighwayReviewDialog extends ToggleDialog {
         default void hidden() { }
         default void options(ReviewScanOptions options) { }
         default void filter(Optional<ReviewStatus> status) { }
+        default void reasonFilter(Optional<Reason> reason) { }
+        default void inViewOnly(boolean enabled) { }
         default void select(AreaKey key) { }
         default void selectAreas(List<AreaKey> keys, AreaKey lead) { select(lead); }
         default void navigate(int direction) { }
@@ -152,11 +154,14 @@ public final class HighwayReviewDialog extends ToggleDialog {
                 if (event.getID() == java.awt.event.MouseEvent.MOUSE_CLICKED) {
                     AreaKey prior = selectedAtPress;
                     selectedAtPress = null;
-                    if (prior != null && SwingUtilities.isLeftMouseButton(event) && inside && index < displayed.size()
-                            && prior.equals(displayed.get(index).key()) && currentView != null
-                            && !currentView.stale() && currentView.selectedRows().size() == 1
-                            && currentView.selectedRows().get(0).key().equals(prior)) {
-                        operations.focusRows(currentView.selectedRows());
+                    boolean plainCell = SwingUtilities.isLeftMouseButton(event) && inside && index < displayed.size()
+                            && !event.isControlDown() && !event.isMetaDown() && !event.isShiftDown();
+                    if (plainCell && currentView != null && currentView.inViewOnly()) {
+                        if (event.getClickCount() == 2 && isSelectedIndex(index)) fitSelection();
+                    } else if (plainCell && prior != null && prior.equals(displayed.get(index).key())
+                            && currentView != null && !currentView.stale()
+                            && currentView.selectedRows().size() == 1 && currentView.selectedRows().get(0).key().equals(prior)) {
+                        fitSelection();
                     }
                 }
             }
@@ -165,13 +170,25 @@ public final class HighwayReviewDialog extends ToggleDialog {
         private final JLabel preparation = new WrappingLabel();
         private final JLabel scanState = new WrappingLabel();
         private final JLabel compactStatus = new JLabel();
+        private final JComboBox<String> reasonFilter = new JComboBox<>(
+                new String[]{"All types", "Missing ways", "Suspicious deviations"});
+        private final JCheckBox inViewOnly = new JCheckBox("In view only");
+        private final JLabel findingsCount = new JLabel();
+        private final JButton fitSelection = new JButton("Fit selection");
+        private final JButton showAllLocations = new JButton("Show all locations");
         private final CardLayout cards = new CardLayout();
         private final JPanel cardPanel = new JPanel(cards);
         private final JLabel coverage = new WrappingLabel();
         private final JLabel scope = new WrappingLabel();
         private final JLabel permission = new WrappingLabel();
         private final JLabel liveNotice = new WrappingLabel();
-        private final JProgressBar progress = new JProgressBar(0, 100);
+        private final JProgressBar progress = new JProgressBar(0, 100) {
+            @Override public Dimension getPreferredSize() {
+                Dimension preferred = super.getPreferredSize();
+                preferred.width = Math.min(preferred.width, getFontMetrics(getFont()).stringWidth("Scanning: 100%") + 16);
+                return preferred;
+            }
+        };
         private final JLabel inspection = new WrappingLabel();
         private final JButton inspect = new JButton("Explain map centre");
         private final JLabel recordingNotice = new WrappingLabel();
@@ -291,11 +308,8 @@ public final class HighwayReviewDialog extends ToggleDialog {
             details.addActionListener(e -> cards.show(cardPanel, "details"));
             back.addActionListener(e -> cards.show(cardPanel, "findings"));
 
-            JPanel header = new JPanel();
-            header.setLayout(new BoxLayout(header, BoxLayout.Y_AXIS));
-            header.add(buttonRow(prepare, scan, cancelScan));
-            header.add(buttonRow(verify, details));
-            header.add(compactStatus);
+            JPanel header = reflowStack();
+            header.add(compactRow(prepare, scan, cancelScan, verify, details, compactStatus, progress));
             verify.setToolTipText("Verify downloaded OSM coverage for the current map view.");
             verify.setVisible(false);
 
@@ -303,10 +317,30 @@ public final class HighwayReviewDialog extends ToggleDialog {
             cancelScan.setVisible(false);
             progress.setStringPainted(true);
             progress.setVisible(false);
-            header.add(progress);
             for (Component child : header.getComponents())
                 if (child instanceof JComponent component) component.setAlignmentX(LEFT_ALIGNMENT);
 
+            reasonFilter.getAccessibleContext().setAccessibleName("Finding type");
+            inViewOnly.setToolTipText("Show findings whose traces intersect the current map view.");
+            fitSelection.setToolTipText("Zoom to all selected findings (Enter in the list).");
+            fitSelection.setEnabled(false);
+            fitSelection.setVisible(false);
+            findingsCount.setVisible(false);
+            showAllLocations.setVisible(false);
+            showAllLocations.addActionListener(e -> operations.inViewOnly(false));
+            reasonFilter.addActionListener(e -> operations.reasonFilter(switch (reasonFilter.getSelectedIndex()) {
+                case 1 -> Optional.of(Reason.MISSING_WAY);
+                case 2 -> Optional.of(Reason.SUSPICIOUS_DEVIATION);
+                default -> Optional.empty();
+            }));
+            inViewOnly.addActionListener(e -> operations.inViewOnly(inViewOnly.isSelected()));
+            fitSelection.addActionListener(e -> fitSelection());
+            rows.getInputMap(WHEN_FOCUSED).put(KeyStroke.getKeyStroke(java.awt.event.KeyEvent.VK_ENTER, 0), "fitFindings");
+            rows.getActionMap().put("fitFindings", new AbstractAction() {
+                @Override public void actionPerformed(java.awt.event.ActionEvent event) { fitSelection(); }
+            });
+            header.add(compactRow(reasonFilter, inViewOnly));
+            header.add(compactRow(findingsCount, fitSelection, showAllLocations));
             var findings = new JScrollPane(rows);
             findings.setMinimumSize(new Dimension(0, 38));
             JPanel findingsPage = new JPanel(new BorderLayout());
@@ -315,11 +349,9 @@ public final class HighwayReviewDialog extends ToggleDialog {
             cardPanel.add(findingsPage, "findings");
             cardPanel.add(detailPage, "details");
             add(cardPanel, BorderLayout.CENTER);
-            JPanel actions = new JPanel();
-            actions.setLayout(new BoxLayout(actions, BoxLayout.Y_AXIS));
+            JPanel actions = reflowStack();
             JButton previous = new JButton("Previous"), next = new JButton("Next");
-            actions.add(buttonRow(previous, next));
-            actions.add(buttonRow(ignored, done, reopen));
+            actions.add(compactRow(previous, next, ignored, done, reopen));
             findingsPage.add(actions, BorderLayout.SOUTH);
             prepare.addActionListener(e -> operations.prepare()); cancelPreparation.addActionListener(e -> operations.cancelPreparation());
             scan.addActionListener(e -> operations.scan());
@@ -340,7 +372,7 @@ public final class HighwayReviewDialog extends ToggleDialog {
                         && selected.equals(currentView.selectedRows().stream().map(Row::key).toList())
                         && (lead == null || !selected.contains(lead)
                         || currentView.selectedArea().map(Row::key).filter(lead::equals).isPresent())) return;
-                pendingFocus = selected;
+                pendingFocus = currentView != null && currentView.inViewOnly() ? List.of() : selected;
                 operations.selectAreas(selected, lead != null && selected.contains(lead) ? lead
                         : selected.isEmpty() ? null : selected.get(0));
             });
@@ -367,6 +399,12 @@ public final class HighwayReviewDialog extends ToggleDialog {
             if (currentView == null || rows.getModel().getSize() == 0 || live && currentView.stale()) return;
             pendingNavigation = true;
             operations.navigate(direction);
+        }
+
+        private void fitSelection() {
+            if (currentView != null && !currentView.stale() && !currentView.selectedRows().isEmpty()) {
+                operations.focusRows(currentView.selectedRows());
+            }
         }
 
         private void mark(ReviewStatus status) {
@@ -495,6 +533,67 @@ public final class HighwayReviewDialog extends ToggleDialog {
             }
             return row;
         }
+        private static JPanel reflowStack() {
+            JPanel panel = new JPanel();
+            panel.setLayout(new BoxLayout(panel, BoxLayout.Y_AXIS) {
+                @Override public Dimension preferredLayoutSize(java.awt.Container target) {
+                    // Child row heights depend on the dock width, which can change without a child update.
+                    invalidateLayout(target);
+                    return super.preferredLayoutSize(target);
+                }
+
+                @Override public void layoutContainer(java.awt.Container target) {
+                    invalidateLayout(target);
+                    super.layoutContainer(target);
+                }
+            });
+            return panel;
+        }
+
+        private static JPanel compactRow(JComponent... controls) {
+            JPanel row = new JPanel(null) {
+                @Override public Dimension getPreferredSize() {
+                    var dock = SwingUtilities.getAncestorOfClass(Panel.class, this);
+                    int width = dock != null && dock.getWidth() > 0 ? dock.getWidth() : 260;
+                    return new Dimension(width, arrange(width, false));
+                }
+
+                @Override public Dimension getMaximumSize() {
+                    return new Dimension(Integer.MAX_VALUE, getPreferredSize().height);
+                }
+
+                @Override public Dimension getMinimumSize() { return new Dimension(0, getPreferredSize().height); }
+                @Override public void doLayout() { arrange(getWidth(), true); }
+
+                private int arrange(int width, boolean place) {
+                    int x = 0, y = 0, height = 0;
+                    for (JComponent control : controls) {
+                        if (!control.isVisible()) continue;
+                        Dimension preferred = control.getPreferredSize();
+                        int controlWidth = Math.min(width, preferred.width);
+                        if (x != 0 && x + controlWidth > width) {
+                            y += height + 2;
+                            x = 0;
+                            height = 0;
+                        }
+                        if (place) control.setBounds(x, y, controlWidth, preferred.height);
+                        height = Math.max(height, preferred.height);
+                        x += controlWidth + 4;
+                    }
+                    return y + height;
+                }
+            };
+            row.setAlignmentX(LEFT_ALIGNMENT);
+            for (JComponent control : controls) {
+                if (control instanceof JButton button && button.getMargin() != null) {
+                    var margin = button.getMargin();
+                    button.setMargin(new java.awt.Insets(margin.top, 5, margin.bottom, 5));
+                }
+                row.add(control);
+            }
+            return row;
+        }
+
         private static JPanel distanceField(String caption, JSpinner spinner, String meaning) {
             JPanel value = new JPanel(new FlowLayout(FlowLayout.LEADING, 0, 0));
             value.add(spinner);
@@ -698,13 +797,24 @@ public final class HighwayReviewDialog extends ToggleDialog {
                 updateCoverage();
                 updateRows(view);
                 List<Row> selected = view.selectedRows();
-                boolean fit = !view.stale() && (pendingNavigation
+                boolean fit = !view.stale() && !view.inViewOnly() && (pendingNavigation
                         || !pendingFocus.isEmpty() && pendingFocus.equals(selected.stream().map(Row::key).toList()));
                 pendingNavigation = false;
                 pendingFocus = List.of();
                 boolean previouslyHighlighted = highlighted;
                 highlighted = !selected.isEmpty();
                 updateStatus(view);
+                inViewOnly.setSelected(view.inViewOnly());
+                fitSelection.setEnabled(!view.stale() && !selected.isEmpty());
+                int shown = view.rows().size(), total = view.totalFindings();
+                boolean showCount = total > 0 || view.scanState() == ScanState.COMPLETE || view.scanState() == ScanState.PARTIAL;
+                findingsCount.setVisible(showCount);
+                fitSelection.setVisible(showCount && !view.canShowAllLocations());
+                showAllLocations.setVisible(view.canShowAllLocations());
+                findingsCount.setText(view.canShowAllLocations() ? "None in view"
+                        : selected.isEmpty() ? shown + " of " + total + " shown" : selected.size() + " selected");
+                findingsCount.setToolTipText(shown == 0 && total > 0 ? "No findings match the selected filters."
+                        : shown + " of " + total + " findings shown");
                 if (selected.isEmpty()) {
                     if (previouslyHighlighted) operations.clearHighlight();
                 } else if (fit) {
@@ -718,7 +828,6 @@ public final class HighwayReviewDialog extends ToggleDialog {
         private void updateRows(View view) {
             List<AreaKey> before = selectedKeys();
             AreaKey anchor = keyAt(rows.getAnchorSelectionIndex());
-            AreaKey lead = keyAt(rows.getLeadSelectionIndex());
             List<Row> next = view.rows();
             DefaultListModel<String> model = (DefaultListModel<String>) rows.getModel();
             if (!next.equals(displayed)) {
@@ -747,11 +856,10 @@ public final class HighwayReviewDialog extends ToggleDialog {
             boolean retainedSelection = !view.stale() && !pendingNavigation
                     && (selected.isEmpty() ? before.isEmpty() : before.containsAll(selected));
             int nextAnchor = retainedSelection ? indexOf(anchor) : -1;
-            int nextLead = retainedSelection ? indexOf(lead) : -1;
             int fallback = indexOf(ownerLead);
             if (pendingNavigation && fallback >= 0) rows.ensureIndexIsVisible(fallback);
             int anchored = nextAnchor >= 0 ? nextAnchor : fallback;
-            int led = nextLead >= 0 ? nextLead : fallback;
+            int led = fallback;
             selectionModel.setAnchorSelectionIndex(anchored);
             if (led >= 0 || anchored < 0) selectionModel.moveLeadSelectionIndex(led);
         }

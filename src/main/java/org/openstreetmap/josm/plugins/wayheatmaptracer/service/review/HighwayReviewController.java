@@ -2,6 +2,7 @@ package org.openstreetmap.josm.plugins.wayheatmaptracer.service.review;
 
 import java.awt.geom.Area;
 import java.awt.geom.PathIterator;
+import java.awt.geom.Rectangle2D;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -98,7 +99,8 @@ public final class HighwayReviewController implements AutoCloseable {
                        Footprint downloaded, Footprint preparationCovered, Footprint preparationUncovered,
                        Footprint scanFootprint, Footprint scanUncovered, Map<Coverage, Footprint> coverage,
                        boolean stale, List<Row> rows, List<Row> savedAreas, Optional<Row> selectedArea,
-                       Actions actions, List<Row> selectedRows) {
+                       Actions actions, List<Row> selectedRows, boolean inViewOnly, int totalFindings,
+                       boolean canShowAllLocations) {
         public View(Optional<ReviewSourceCapabilities> capabilities, ScanState scanState, Failure failure,
                     State preparationState, ReviewTilePreparation.Reason preparationReason,
                     Footprint downloaded, Footprint preparationCovered, Footprint preparationUncovered,
@@ -107,6 +109,16 @@ public final class HighwayReviewController implements AutoCloseable {
             this(capabilities, scanState, failure, preparationState, preparationReason, downloaded,
                     preparationCovered, preparationUncovered, scanFootprint, scanUncovered, coverage,
                     stale, rows, savedAreas, selectedArea, actions, selectedArea.stream().toList());
+        }
+        public View(Optional<ReviewSourceCapabilities> capabilities, ScanState scanState, Failure failure,
+                    State preparationState, ReviewTilePreparation.Reason preparationReason,
+                    Footprint downloaded, Footprint preparationCovered, Footprint preparationUncovered,
+                    Footprint scanFootprint, Footprint scanUncovered, Map<Coverage, Footprint> coverage,
+                    boolean stale, List<Row> rows, List<Row> savedAreas, Optional<Row> selectedArea,
+                    Actions actions, List<Row> selectedRows) {
+            this(capabilities, scanState, failure, preparationState, preparationReason, downloaded,
+                    preparationCovered, preparationUncovered, scanFootprint, scanUncovered, coverage,
+                    stale, rows, savedAreas, selectedArea, actions, selectedRows, false, rows.size(), false);
         }
         public View {
             coverage = Map.copyOf(coverage);
@@ -215,6 +227,10 @@ public final class HighwayReviewController implements AutoCloseable {
     private Failure failure = Failure.NONE;
     private Failure scopeFailure = Failure.NONE;
     private Optional<ReviewStatus> filter = Optional.of(ReviewStatus.TO_REVIEW);
+    private Optional<Reason> reasonFilter = Optional.empty();
+    private boolean inViewOnly;
+    private Rectangle2D findingViewport;
+    private FilteredRows filteredRows;
     private AreaKey selection;
     private List<AreaKey> selectionKeys = List.of();
     private ResetConfirmation heldReset;
@@ -660,14 +676,45 @@ public final class HighwayReviewController implements AutoCloseable {
     public void setFilter(Optional<ReviewStatus> value) {
         if (closed) return;
         filter = Objects.requireNonNull(value);
-        setSelection(selectionKeys.stream().filter(key -> row(key).filter(this::matchesFilter).isPresent()).toList(), selection);
         emit();
+    }
+
+    public void setReasonFilter(Optional<Reason> value) {
+        if (closed) return;
+        reasonFilter = Objects.requireNonNull(value);
+        emit();
+    }
+
+    /** Changes presentation only. A null viewport is unavailable and cannot match any row. */
+    public void setInViewOnly(boolean enabled, Rectangle2D viewport) {
+        if (closed) return;
+        inViewOnly = enabled;
+        findingViewport = enabled ? checkedViewport(viewport) : null;
+        emit();
+    }
+
+    public void setFindingViewport(Rectangle2D viewport) {
+        if (closed || !inViewOnly) return;
+        Rectangle2D checked = checkedViewport(viewport);
+        if (Objects.equals(findingViewport, checked)) return;
+        findingViewport = checked;
+        View updated = composeView();
+        if (!updated.equals(view)) {
+            view = updated;
+            listener.accept(view);
+        }
+    }
+
+    private static Rectangle2D checkedViewport(Rectangle2D viewport) {
+        if (viewport == null || viewport.isEmpty() || !Double.isFinite(viewport.getMinX())
+                || !Double.isFinite(viewport.getMaxX()) || !Double.isFinite(viewport.getMinY())
+                || !Double.isFinite(viewport.getMaxY())) return null;
+        return (Rectangle2D) viewport.clone();
     }
 
     public void select(AreaKey key) {
         if (closed) return;
-        if (key == null || java.util.stream.Stream.concat(view.rows().stream(), view.savedAreas().stream())
-                .anyMatch(row -> row.key().equals(key))) {
+        if (key == null || (!live || !stale) && view.rows().stream().anyMatch(row -> row.key().equals(key))) {
             setSelection(key == null ? List.of() : List.of(key), key);
             emit();
         }
@@ -830,10 +877,14 @@ public final class HighwayReviewController implements AutoCloseable {
         List<Row> saved = renderedRows == null || !renderedRows.activeSource().equals(source) ? List.of() : rows.saved();
         List<Row> open = live && (renderedRows == null || renderedRows.evidence() != published
                 || !renderedRows.activeSource().equals(source)) ? List.of() : rows.open();
-        Optional<Row> selected = row(selection).filter(row -> open.contains(row) || saved.contains(row));
+        FilteredRows filtered = visibleRows(open, saved);
+        List<Row> visible = filtered.visible();
         Set<AreaKey> selectedKeys = Set.copyOf(selectionKeys);
-        List<Row> selectedRows = java.util.stream.Stream.concat(open.stream(), saved.stream())
-                .filter(row -> selectedKeys.contains(row.key())).toList();
+        List<Row> selectedRows = visible.stream().filter(row -> selectedKeys.contains(row.key())).toList();
+        if (selectedRows.size() != selectedKeys.size()) {
+            setSelection(selectedRows.stream().map(Row::key).toList(), selection);
+        }
+        Optional<Row> selected = selectedRows.stream().filter(row -> row.key().equals(selection)).findFirst();
         var decisions = statusView();
         boolean hasSavedMarks = decisions != null && !decisions.marks().isEmpty();
         boolean canKeepMark = live ? !stale && current == null : capabilities != null && capabilities.retention().allowed();
@@ -846,9 +897,6 @@ public final class HighwayReviewController implements AutoCloseable {
         Actions actions = new Actions(canAnalyze && capabilities.backgroundAcquisition().allowed(),
                 live || canAnalyze,
                 current != null, mark, hasSavedMarks && hasFootprint(), hasSavedMarks);
-        List<Row> visible = new ArrayList<>();
-        open.stream().filter(this::matchesFilter).forEach(visible::add);
-        saved.stream().filter(this::matchesFilter).forEach(visible::add);
         Map<Coverage, Footprint> coverage = published == null ? Map.of() : published.result().coverage();
         Footprint downloaded = context == null ? EMPTY : context.downloaded();
         State visiblePreparation = State.IDLE;
@@ -874,7 +922,9 @@ public final class HighwayReviewController implements AutoCloseable {
         return new View(Optional.ofNullable(capabilities), scanState, visibleFailure, visiblePreparation,
                 visiblePreparationReason, downloaded, covered, uncovered,
                 published == null ? EMPTY : published.footprint(),
-                scanState == ScanState.NO_LOCAL_IMAGERY && !live ? downloaded : coverage.getOrDefault(Coverage.UNKNOWN_IMAGERY, EMPTY), coverage, stale, visible, saved, selected, actions, selectedRows);
+                scanState == ScanState.NO_LOCAL_IMAGERY && !live ? downloaded : coverage.getOrDefault(Coverage.UNKNOWN_IMAGERY, EMPTY), coverage,
+                stale, visible, saved, selected, actions, selectedRows, inViewOnly, open.size() + saved.size(),
+                inViewOnly && visible.isEmpty() && filtered.matchingTypeAndStatus());
     }
 
     private Optional<ScanSource> activeSource() {
@@ -1003,11 +1053,7 @@ public final class HighwayReviewController implements AutoCloseable {
         rows = composed;
         renderedRows = input;
         failedRows = null;
-        if (selectionKeys.size() > 1) {
-            Set<AreaKey> survivingKeys = java.util.stream.Stream.concat(composed.open().stream(), composed.saved().stream())
-                    .filter(this::matchesFilter).map(Row::key).collect(java.util.stream.Collectors.toSet());
-            setSelection(selectionKeys.stream().filter(survivingKeys::contains).toList(), selection);
-        } else if (Objects.equals(selection, previous)) {
+        if (selectionKeys.size() <= 1 && Objects.equals(selection, previous)) {
             setSelection(suggested == null ? List.of() : List.of(suggested), suggested);
         }
     }
@@ -1110,7 +1156,60 @@ public final class HighwayReviewController implements AutoCloseable {
                 .filter(row -> row.key().equals(key)).findFirst();
     }
 
-    private boolean matchesFilter(Row row) { return filter.isEmpty() || filter.get() == row.status(); }
+    private FilteredRows visibleRows(List<Row> open, List<Row> saved) {
+        FilteredRows previous = filteredRows;
+        if (previous != null && previous.open() == open && previous.saved() == saved
+                && previous.status().equals(filter) && previous.reason().equals(reasonFilter)
+                && previous.inViewOnly() == inViewOnly && Objects.equals(previous.viewport(), findingViewport)) {
+            return previous;
+        }
+        List<Row> visible = new ArrayList<>();
+        boolean matchingTypeAndStatus = false;
+        Rectangle2D wrapped = wrappedViewport(findingViewport);
+        Reason reason = reasonFilter.orElse(null);
+        for (List<Row> group : List.of(open, saved)) {
+            for (Row row : group) {
+                if (filter.isPresent() && row.status() != filter.get()
+                        || reason != null && !row.reasons().contains(reason)) continue;
+                matchingTypeAndStatus = true;
+                if (!inViewOnly || findingViewport != null && inViewport(row, findingViewport, reason)
+                        || wrapped != null && inViewport(row, wrapped, reason)) {
+                    visible.add(row);
+                }
+            }
+        }
+        filteredRows = new FilteredRows(open, saved, filter, reasonFilter, inViewOnly, findingViewport,
+                List.copyOf(visible), matchingTypeAndStatus);
+        return filteredRows;
+    }
+
+    private static Rectangle2D wrappedViewport(Rectangle2D viewport) {
+        if (viewport == null || viewport.getWidth() >= 360) return null;
+        double shift;
+        if (viewport.getMaxX() >= 180) shift = -360;
+        else if (viewport.getMinX() <= -180) shift = 360;
+        else return null;
+        return new Rectangle2D.Double(viewport.getX() + shift, viewport.getY(),
+                viewport.getWidth(), viewport.getHeight());
+    }
+
+    private static boolean inViewport(Row row, Rectangle2D viewport, Reason reason) {
+        if (row.portions().isEmpty()) return reason == null && row.footprint().intersects(viewport);
+        for (DisplayPortion portion : row.portions()) {
+            if (reason != null && portion.reason() != reason) continue;
+            List<GeographicPoint> points = portion.points();
+            for (int i = 1; i < points.size(); i++) {
+                GeographicPoint a = points.get(i - 1);
+                GeographicPoint b = points.get(i);
+                if (viewport.intersectsLine(a.lon(), a.lat(), b.lon(), b.lat())) return true;
+            }
+        }
+        return false;
+    }
+
+    private record FilteredRows(List<Row> open, List<Row> saved, Optional<ReviewStatus> status,
+                                Optional<Reason> reason, boolean inViewOnly, Rectangle2D viewport,
+                                List<Row> visible, boolean matchingTypeAndStatus) { }
 
     private boolean scanPermitted() {
         return !live && hasFootprint() && !context.requiredAddresses().isEmpty() && capabilities != null

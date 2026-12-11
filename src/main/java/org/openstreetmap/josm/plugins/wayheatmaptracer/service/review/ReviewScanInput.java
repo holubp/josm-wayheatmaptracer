@@ -73,5 +73,6 @@ public record ReviewScanInput(ScanSource source, ReviewScanOptions options, Foot
         public Footprint(Area geometry) { this.geometry = new Area(Objects.requireNonNull(geometry)); }
         public Area area() { return new Area(geometry); }
         public boolean contains(double lon, double lat) { return geometry.contains(lon, lat); }
+        public boolean intersects(java.awt.geom.Rectangle2D bounds) { return geometry.intersects(bounds); }
     }
 }
