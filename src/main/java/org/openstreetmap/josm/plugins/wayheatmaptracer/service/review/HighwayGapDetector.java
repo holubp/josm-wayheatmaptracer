@@ -749,6 +749,29 @@ public final class HighwayGapDetector {
             return best;
         }
 
+        List<RoadHit> finiteMatches(RidgeEdge edge, ReviewScanOptions options) {
+            List<RoadHit> matches = new ArrayList<>();
+            finiteMatches(root, edge, options.highwayToleranceMetres() / edge.pitch, matches);
+            return matches;
+        }
+
+        private void finiteMatches(RoadNode node, RidgeEdge edge, double radius, List<RoadHit> matches) {
+            if (node == null) return;
+            work.visit();
+            if (edge.x + radius < node.left || edge.x - radius > node.right
+                    || edge.y + radius < node.top || edge.y - radius > node.bottom) return;
+            if (node.first != null) {
+                finiteMatches(node.first, edge, radius, matches);
+                finiteMatches(node.second, edge, radius, matches);
+                return;
+            }
+            for (int i = node.start; i < node.end; i++) {
+                work.visit();
+                RoadHit hit = finiteMatch(edge, roads[i], radius);
+                if (hit != null) matches.add(hit);
+            }
+        }
+
         private RoadHit vertexHit(Road road, double x, double y, double tx, double ty, double direction, double limit) {
             double alignment = (tx * road.dx + ty * road.dy) / road.length;
             if (Math.abs(alignment) < direction) return null;
@@ -918,25 +941,11 @@ public final class HighwayGapDetector {
                     if (sustained != null) road = sustained;
                 }
             }
-            RidgeEdge measured = edge.withRoad(road);
-            if (i > 0) measured = retainContinuousRoad(edges.get(i - 1), measured, options);
-            edges.set(i, measured);
+            edges.set(i, edge.withRoad(road));
             if (!edge.direct) left = i + 1;
         }
         matchSharedRoadVertices(edges, options, token);
         return edges;
-    }
-
-    private static RidgeEdge retainContinuousRoad(RidgeEdge previous, RidgeEdge edge, ReviewScanOptions options) {
-        if (!edge.direct || !previous.withinTolerance(options) || !edge.withinTolerance(options)
-                || !finiteRoadMidpoint(previous)) return edge;
-        Road road = previous.road.road, nearer = edge.road.road;
-        if (road == nearer || sharedVertex(road, nearer) != null) return edge;
-        // A closer disconnected road cannot interrupt a valid, advancing match on this road.
-        RoadHit continued = road.hit(edge.x, edge.y, edge.dx, edge.dy, ROAD_DIRECTION);
-        if (continued == null || continued.distance * edge.pitch > options.highwayToleranceMetres()) return edge;
-        RidgeEdge sameRoad = edge.withRoad(continued);
-        return supportedRoadAdvance(previous, sameRoad) > 0 ? sameRoad : edge;
     }
 
     private static void matchSharedRoadVertices(List<RidgeEdge> edges, ReviewScanOptions options, CancellationToken token) {
@@ -1007,6 +1016,7 @@ public final class HighwayGapDetector {
                 continue;
             }
             Evidence[] labels = classify(edges, raster, options, token);
+            recoverContinuousRoads(edges, labels, roads, options);
             MeasuredPath measured = refineRoadEnds(edges, labels, options, token);
             markUnknownComparison(measured, raster.frame, coverage, token);
             measuredPaths.add(measured);
@@ -1081,6 +1091,103 @@ public final class HighwayGapDetector {
         if (overlap >= MIN_COMPARISON_OVERLAP_METRES || fullyCovered) {
             Arrays.fill(labels, first, afterLast, Evidence.EXPLAINED);
         }
+    }
+
+    private record RoadExtent(int end, double advance, double length, double missing) { }
+
+    private record ContinuousRoad(RoadHit seed, int start, int end, double missing, double advance) {
+        boolean preferredTo(ContinuousRoad best) {
+            if (best == null || missing != best.missing) return best == null || missing > best.missing;
+            if (advance != best.advance) return advance > best.advance;
+            if (seed.distance != best.seed.distance) return seed.distance < best.seed.distance;
+            HighwaySegment a = seed.road.source, b = best.seed.road.source;
+            return a.wayId() == b.wayId() ? a.index() < b.index() : a.wayId() < b.wayId();
+        }
+    }
+
+    private static void recoverContinuousRoads(List<RidgeEdge> edges, Evidence[] labels, RoadIndex roads,
+            ReviewScanOptions options) {
+        for (int i = 0; i < edges.size();) {
+            if ((i & 255) == 0) check(roads.work.token);
+            RidgeEdge edge = edges.get(i);
+            if (labels[i] != Evidence.MISSING || !canRecoverRoad(edge, labels[i], options)) {
+                i++;
+                continue;
+            }
+            int end = i + 1;
+            while (end < edges.size() && labels[end] == Evidence.MISSING
+                    && canRecoverRoad(edges.get(end), labels[end], options) && edges.get(end).road.road == edge.road.road) {
+                if ((++end & 255) == 0) check(roads.work.token);
+            }
+            // Look up finite alternatives once per unresolved same-road stretch. Its usual
+            // nearest witness may mask a road that independently covers it in both directions.
+            int centre = i + (end - i) / 2;
+            ContinuousRoad best = null;
+            for (RoadHit seed : roads.finiteMatches(edges.get(centre), options)) {
+                ContinuousRoad candidate = continuousRoad(edges, labels, centre, seed, options, roads.work);
+                if (candidate != null && candidate.preferredTo(best)) best = candidate;
+            }
+            if (best != null) {
+                for (int j = best.start; j < best.end; j++) {
+                    roads.work.visit();
+                    if (labels[j] != Evidence.MISSING) continue;
+                    RidgeEdge confirmed = edges.get(j);
+                    RoadHit hit = finiteMatch(confirmed, best.seed.road, options.highwayToleranceMetres() / confirmed.pitch);
+                    edges.set(j, confirmed.withRoad(hit));
+                    labels[j] = Evidence.EXPLAINED;
+                }
+            }
+            i = end;
+        }
+    }
+
+    private static ContinuousRoad continuousRoad(List<RidgeEdge> edges, Evidence[] labels, int centre, RoadHit seed,
+            ReviewScanOptions options, ComparisonWork work) {
+        RoadExtent left = extendRoad(edges, labels, centre, -1, seed, options, work);
+        RoadExtent right = extendRoad(edges, labels, centre, 1, seed, options, work);
+        double advance = left.advance + right.advance;
+        double length = left.length + right.length + edges.get(centre).length();
+        if (advance < MIN_COMPARISON_OVERLAP_METRES) {
+            if (left.end != 0 || right.end != edges.size() - 1 || advance < length * ROAD_DIRECTION * ROAD_DIRECTION) return null;
+            RidgeEdge first = edges.get(left.end).withRoad(seed), last = edges.get(right.end).withRoad(seed);
+            if (!finiteRoadAt(first, first.a, options) || !finiteRoadAt(last, last.b, options)) return null;
+        }
+        double missing = left.missing + right.missing + edges.get(centre).length();
+        return new ContinuousRoad(seed, left.end, right.end + 1, missing, advance);
+    }
+
+    private static RoadExtent extendRoad(List<RidgeEdge> edges, Evidence[] labels, int centre, int direction,
+            RoadHit seed, ReviewScanOptions options, ComparisonWork work) {
+        int end = centre;
+        double advance = 0, length = 0, missing = 0;
+        RidgeEdge previous = edges.get(centre).withRoad(seed);
+        for (int i = centre + direction; i >= 0 && i < edges.size(); i += direction) {
+            work.visit();
+            RidgeEdge edge = edges.get(i);
+            if (!canRecoverRoad(edge, labels[i], options)) break;
+            RoadHit hit = finiteMatch(edge, seed.road, options.highwayToleranceMetres() / edge.pitch);
+            if (hit == null) break;
+            RidgeEdge next = edge.withRoad(hit);
+            double step = direction < 0 ? supportedRoadAdvance(next, previous) : supportedRoadAdvance(previous, next);
+            if (step <= 0) break;
+            advance += step;
+            length += edge.length();
+            if (labels[i] == Evidence.MISSING) missing += edge.length();
+            end = i;
+            previous = next;
+        }
+        advance += terminalRoadAdvance(previous, direction < 0 ? previous.a : previous.b, options);
+        return new RoadExtent(end, advance, length, missing);
+    }
+
+    private static boolean canRecoverRoad(RidgeEdge edge, Evidence label, ReviewScanOptions options) {
+        return (label == Evidence.MISSING || label == Evidence.EXPLAINED)
+                && edge.withinTolerance(options) && finiteRoadMidpoint(edge);
+    }
+
+    private static RoadHit finiteMatch(RidgeEdge edge, Road road, double radius) {
+        RoadHit hit = road.hit(edge.x, edge.y, edge.dx, edge.dy, ROAD_DIRECTION);
+        return hit != null && hit.distance <= radius ? hit : null;
     }
 
     private static boolean finiteRoadMidpoint(RidgeEdge edge) {

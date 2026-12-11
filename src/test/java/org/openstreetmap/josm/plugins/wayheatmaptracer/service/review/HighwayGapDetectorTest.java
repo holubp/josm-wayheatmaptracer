@@ -310,6 +310,24 @@ class HighwayGapDetectorTest {
         assertTrue(portions(result).isEmpty());
     }
 
+    @Test void fullRoadWitnessBehindNearerFragmentsWorksFromEitherEnd() {
+        var options = new ReviewScanOptions(5, 7);
+        double[][][] distractors = {{{-6, .08}}, {{-.08, 6}}, {{-6, -.04}, {.04, 6}}};
+        for (double[][] fragments : distractors) {
+            Scene scene = new Scene(50, .5);
+            paintShortTrace(scene, -4.4, 4.4);
+            for (double[] range : fragments) scene.road(1 + scene.roads.size(), range[0], .1, range[1], .1);
+            assertPortion(scene.scan(options), Reason.MISSING_WAY, 7.65, 7.70);
+            scene.road(10, -8, .4, 8, .4);
+            var edges = new ArrayList<ReviewScanEvidence.RidgeEdge>();
+            var result = scene.scan(options, new HighwayGapDetector(), edges::add);
+            assertEquals(Optional.of(RidgeDecision.MATCHED), scene.decision(result, 0, 0));
+            assertTrue(portions(result).isEmpty());
+            assertTrue(edges.stream().anyMatch(edge -> "MATCHED".equals(edge.decision()) && edge.road() != null
+                    && edge.road().wayId() == 10));
+        }
+    }
+
     @Test void lateralToleranceBoundaryRetainsTheSustainedDeviationAndRoadWitness() {
         var options = new ReviewScanOptions(5, 7);
         Scene scene = new Scene(50, .5);
