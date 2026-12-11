@@ -130,7 +130,8 @@ public final class MissingHighwayGuiSmokeMain {
         OSM_UNCHANGED_AFTER_RESTART, MANAGED_OPACITY, ORDINARY_TRACING_PREVIEW,
         LIVE_STOCK_DOWNLOAD_AND_MANAGED_DISPLAY, LIVE_VERIFY_BEFORE_ASSESSMENT, LIVE_CLASSIFIED_CONTROLS,
         LIVE_COVERAGE_HOLE_AND_MISSING_TILE, LIVE_NAVIGATION_MARKS_AND_RESCAN,
-        LIVE_SCAN_WITHOUT_REQUESTS, LIVE_EDIT_LAYER_AND_HISTORY_UNCHANGED, LIVE_VERIFY_PREEXISTING_DOWNLOAD
+        LIVE_SCAN_WITHOUT_REQUESTS, LIVE_EDIT_LAYER_AND_HISTORY_UNCHANGED, LIVE_VERIFY_PREEXISTING_DOWNLOAD,
+        LIVE_TRACE_SENSITIVITY_MANUAL_RESCAN
     }
 
     private MissingHighwayGuiSmokeMain() { }
@@ -506,6 +507,7 @@ public final class MissingHighwayGuiSmokeMain {
                             Optional.of(beforeRescan), Optional.of(afterRescan));
                     passed(run, Check.LIVE_NAVIGATION_MARKS_AND_RESCAN);
                     passed(run, Check.LIVE_SCAN_WITHOUT_REQUESTS);
+                    assertLiveSensitivity(run, api, panel);
                     assertNarrowLiveCoverage(imagery, map, panel);
                     assertRevokedLiveCoverage(api, imagery, map, panel);
                 }
@@ -535,6 +537,41 @@ public final class MissingHighwayGuiSmokeMain {
                 if (loaded != null) edt(() -> { loaded.destroy(); return null; });
             }
         }
+    }
+
+    private static void assertLiveSensitivity(Path run, LiveMapApi api, HighwayReviewDialog panel) throws Exception {
+        var before = liveQueries(api);
+        edt(() -> {
+            button(panel, "Settings & details").doClick(0);
+            var label = descendants(panel, JLabel.class).stream()
+                    .filter(item -> "Trace sensitivity".equals(item.getText())).findFirst().orElseThrow();
+            var sensitivity = (JComboBox<?>) label.getLabelFor();
+            require("Standard".equals(sensitivity.getSelectedItem().toString()), "Unexpected default sensitivity");
+            sensitivity.setSelectedIndex(1);
+            require("Faint continuous traces".equals(sensitivity.getSelectedItem().toString()),
+                    "Unclear faint sensitivity caption");
+            return null;
+        });
+        await("sensitivity update requests a new manual scan",
+                () -> hasLabel(panel, "Scan settings changed") && !button(panel, "Cancel scan").isEnabled());
+        edt(() -> {
+            button(panel, "Back to findings").doClick(0);
+            button(panel, "Scan this view").doClick(0);
+            require(button(panel, "Cancel scan").isEnabled(), "Faint sensitivity manual scan did not start");
+            return null;
+        });
+        await("sensitivity rescan completed", () -> !button(panel, "Cancel scan").isEnabled()
+                && hasLabel(panel, "Scan complete") && !rowTexts(panel).isEmpty());
+        require(before.equals(liveQueries(api)), "A sensitivity change or rescan made an extra request");
+        passed(run, Check.LIVE_TRACE_SENSITIVITY_MANUAL_RESCAN);
+        edt(() -> {
+            button(panel, "Settings & details").doClick(0);
+            var label = descendants(panel, JLabel.class).stream()
+                    .filter(item -> "Trace sensitivity".equals(item.getText())).findFirst().orElseThrow();
+            ((JComboBox<?>) label.getLabelFor()).setSelectedIndex(0);
+            button(panel, "Back to findings").doClick(0);
+            return null;
+        });
     }
 
     private static void assertBareScanDoesNotRepaint(MapView map, HighwayReviewDialog panel) throws Exception {

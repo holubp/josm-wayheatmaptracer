@@ -291,10 +291,18 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
         boolean invalidScan = scanBinding != null && (!stillCurrent(scanBinding) || optionsChanged);
         boolean invalidVerification = verification != null && !stillCurrent(verification.binding());
         if (layerChanged || !stamp.equals(observed) || invalidScan) {
+            boolean osmChanged = !layerChanged && stamp.osm() != observed.osm();
+            String change = layerChanged ? "edit-layer" : osmChanged ? "osm-data"
+                    : optionsChanged ? "scan-settings" : "review-context";
             if (recorder != null && recorder.recording()) recorder.event("review-context-changed", Json.createObjectBuilder()
                     .add("osmRevision", stamp.osm()).add("downloadBoundsRevision", stamp.footprint())
-                    .add("scanInvalidated", invalidScan).add("editLayerChanged", layerChanged));
-            if (scanBinding != null) liveNotice = tr("The review context changed. Click Scan this view again.");
+                    .add("scanInvalidated", invalidScan).add("editLayerChanged", layerChanged).add("change", change));
+            if (scanBinding != null) {
+                if (osmChanged) liveNotice = tr("OSM data changed. Click Scan this view again.");
+                else if (optionsChanged && !layerChanged)
+                    liveNotice = tr("Scan settings changed. Click Scan this view again.");
+                else liveNotice = tr("The review context changed. Click Scan this view again.");
+            }
             revision++;
             observed = stamp;
             scanBinding = null;
@@ -303,7 +311,7 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
         }
         if (invalidVerification) {
             cancelVerification();
-            liveNotice = tr("The verification context changed. Verify OSM coverage for this view again.");
+            if (!invalidScan) liveNotice = tr("The verification context changed. Verify OSM coverage for this view again.");
         }
         updateLiveControls();
     }

@@ -92,6 +92,7 @@ public final class ReviewDebugSession {
             clicked = Json.createObjectBuilder().add("requestedAt", changed.toString())
                     .add("minimumTraceLengthMetres", options.minimumOutsideLengthMetres())
                     .add("highwayToleranceMetres", options.highwayToleranceMetres())
+                    .add("traceSensitivity", options.traceSensitivity().name())
                     .add("requestedViewportLonLatRings", rings(viewport)).build();
         }
         @Override public Path directory() { return root.resolve("scans/" + id); }

@@ -39,6 +39,17 @@ class PluginPreferencesTest {
     }
 
     @Test
+    void reviewSensitivityRoundTripsAndInvalidValuesFallBackIndependently() {
+        var faint = new ReviewScanOptions(15, 8, ReviewScanOptions.TraceSensitivity.FAINT_CONTINUOUS);
+        PluginPreferences.saveReviewOptions(faint);
+        assertEquals(faint, PluginPreferences.loadReviewOptions());
+        assertTrue(PluginPreferences.isReviewContextPreference(PREFIX + "review.traceSensitivity"));
+
+        Config.getPref().put(PREFIX + "review.traceSensitivity", "UNKNOWN");
+        assertEquals(new ReviewScanOptions(15, 8), PluginPreferences.loadReviewOptions());
+    }
+
+    @Test
     void reviewDistancesRoundTripWithoutChangingTracingPreferences() {
         var before = PluginPreferences.loadTracingSettings();
         var options = new ReviewScanOptions(42.5, 9.25);

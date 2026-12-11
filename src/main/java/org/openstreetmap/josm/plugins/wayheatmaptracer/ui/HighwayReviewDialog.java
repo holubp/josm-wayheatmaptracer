@@ -14,6 +14,7 @@ import org.openstreetmap.josm.gui.dialogs.ToggleDialog;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.HighwayReviewController.*;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewArea.Reason;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanOptions;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanOptions.TraceSensitivity;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanInput.Footprint;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanResult.Coverage;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewStatus;
@@ -191,6 +192,7 @@ public final class HighwayReviewDialog extends ToggleDialog {
         private final JButton clearAll = new JButton("Clear all marks");
         private final JSpinner minimum;
         private final JSpinner tolerance;
+        private final JComboBox<TraceSensitivity> sensitivity = new JComboBox<>(TraceSensitivity.values());
         private java.util.List<Row> displayed = java.util.List.of();
         private boolean updating;
         private boolean highlighted;
@@ -209,6 +211,8 @@ public final class HighwayReviewDialog extends ToggleDialog {
             this.operations = operations;
             minimum = distanceSpinner(options.minimumOutsideLengthMetres());
             tolerance = distanceSpinner(options.highwayToleranceMetres());
+            sensitivity.setSelectedItem(options.traceSensitivity());
+            sensitivity.setToolTipText("Choose how faint a continuous trace the scan can recognise.");
             JPanel controls = new WidthTrackingPanel();
             controls.setLayout(new BoxLayout(controls, BoxLayout.Y_AXIS));
             minimum.setToolTipText("Minimum supported length along one linked trace outside the highway tolerance, in ground metres. Small bridged gaps add no length.");
@@ -234,6 +238,10 @@ public final class HighwayReviewDialog extends ToggleDialog {
             thresholds.setBorder(BorderFactory.createTitledBorder("Scan thresholds"));
             thresholds.add(distanceField("Minimum trace length", minimum, "Along the trace"));
             thresholds.add(distanceField("Highway tolerance", tolerance, "Sideways from road"));
+            thresholds.add(labelledField("Trace sensitivity", sensitivity, sensitivity));
+            var scanHint = new WrappingLabel();
+            scanHint.setText("Scan this view again to use updated settings.");
+            thresholds.add(scanHint);
             controls.add(thresholds);
             controls.add(buttonRow(cancelPreparation));
             JComboBox<String> filter = new JComboBox<>(new String[]{"To review", "All", "Ignored", "Done"});
@@ -318,6 +326,7 @@ public final class HighwayReviewDialog extends ToggleDialog {
             verify.addActionListener(e -> operations.verifyOsmCoverage());
             cancelScan.addActionListener(e -> operations.cancelScan());
             minimum.addChangeListener(e -> updateOptions()); tolerance.addChangeListener(e -> updateOptions());
+            sensitivity.addActionListener(e -> updateOptions());
             filter.addActionListener(e -> operations.filter(switch (filter.getSelectedIndex()) {
                 case 0 -> Optional.of(ReviewStatus.TO_REVIEW); case 2 -> Optional.of(ReviewStatus.IGNORED);
                 case 3 -> Optional.of(ReviewStatus.DONE); default -> Optional.empty(); }));
@@ -514,7 +523,8 @@ public final class HighwayReviewDialog extends ToggleDialog {
             return result;
         }
         private void updateOptions() {
-            operations.options(new ReviewScanOptions(((Number) minimum.getValue()).doubleValue(), ((Number) tolerance.getValue()).doubleValue()));
+            operations.options(new ReviewScanOptions(((Number) minimum.getValue()).doubleValue(),
+                    ((Number) tolerance.getValue()).doubleValue(), (TraceSensitivity) sensitivity.getSelectedItem()));
         }
         private void reset(ResetScope scope) {
             operations.previewReset(scope).ifPresent(value -> {

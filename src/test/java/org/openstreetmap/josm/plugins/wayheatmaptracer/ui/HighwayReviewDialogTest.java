@@ -93,6 +93,22 @@ class HighwayReviewDialogTest {
         }
     }
 
+    @Test void traceSensitivityControlHasItsOwnLabelAndKeepsBothDistances() {
+        var operations = new Recording();
+        var options = new org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanOptions(15, 8);
+        var panel = new HighwayReviewDialog.Panel(operations, options);
+        findButton(panel, "Settings & details").doClick(0);
+        var caption = child(panel, javax.swing.JLabel.class, l -> "Trace sensitivity".equals(l.getText()));
+        assertNotNull(caption);
+        var selector = assertInstanceOf(javax.swing.JComboBox.class, caption.getLabelFor());
+        assertEquals("Standard", selector.getSelectedItem().toString());
+        selector.setSelectedIndex(1);
+        assertEquals("Faint continuous traces", selector.getSelectedItem().toString());
+        assertEquals(15, operations.updatedOptions.minimumOutsideLengthMetres());
+        assertEquals(8, operations.updatedOptions.highwayToleranceMetres());
+        assertEquals("FAINT_CONTINUOUS", operations.updatedOptions.traceSensitivity().name());
+    }
+
     @Test void distancesKeepTheirOwnCaptionAndUnitAndFiltersNameTheirControl() {
         var panel = new HighwayReviewDialog.Panel(new Recording(),
                 new org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanOptions(25, 7));
@@ -621,6 +637,11 @@ class HighwayReviewDialogTest {
     }
 
     private static final class Recording implements HighwayReviewDialog.Operations {
+        org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanOptions updatedOptions;
+
+        @Override public void options(org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanOptions options) {
+            updatedOptions = options;
+        }
         AreaKey selected; Row focused; Row refreshed; Footprint mask; int focusCount;
         public void coverage(Footprint value) { mask = value; }
         public void refreshHighlight(Row value) { refreshed = value; }
