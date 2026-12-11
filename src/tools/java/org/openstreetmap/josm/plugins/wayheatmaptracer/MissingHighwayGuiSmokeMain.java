@@ -46,6 +46,7 @@ import javax.imageio.ImageIO;
 import javax.swing.AbstractAction;
 import javax.swing.JButton;
 import javax.swing.JComboBox;
+import javax.swing.JCheckBox;
 import javax.swing.JDialog;
 import javax.swing.JLabel;
 import javax.swing.JList;
@@ -131,7 +132,8 @@ public final class MissingHighwayGuiSmokeMain {
         LIVE_STOCK_DOWNLOAD_AND_MANAGED_DISPLAY, LIVE_VERIFY_BEFORE_ASSESSMENT, LIVE_CLASSIFIED_CONTROLS,
         LIVE_COVERAGE_HOLE_AND_MISSING_TILE, LIVE_NAVIGATION_MARKS_AND_RESCAN,
         LIVE_SCAN_WITHOUT_REQUESTS, LIVE_EDIT_LAYER_AND_HISTORY_UNCHANGED, LIVE_VERIFY_PREEXISTING_DOWNLOAD,
-        LIVE_TRACE_SENSITIVITY_MANUAL_RESCAN, LIVE_OSM_EDIT_AND_UNDO_REQUIRE_RESCAN
+        LIVE_TRACE_SENSITIVITY_MANUAL_RESCAN, LIVE_OSM_EDIT_AND_UNDO_REQUIRE_RESCAN,
+        LIVE_FILTER_VISIBLE_FINDINGS_AND_FIT
     }
 
     private MissingHighwayGuiSmokeMain() { }
@@ -476,6 +478,9 @@ public final class MissingHighwayGuiSmokeMain {
                 require(afterVerifiedScan.equals(beforeVerifiedScan), "Verified Scan made a request");
 
                 if (!preexisting) {
+                    verifyFindingFilters(panel, map);
+                    require(afterVerifiedScan.equals(liveQueries(api)), "Filtering or fitting made a request");
+                    passed(run, Check.LIVE_FILTER_VISIBLE_FINDINGS_AND_FIT);
                     verifyLiveFindings(run, panel, map);
                     settleLiveDisplay(imagery, map);
                     var beforeRescan = liveQueries(api);
@@ -755,6 +760,45 @@ public final class MissingHighwayGuiSmokeMain {
             var stats = ManagedTileRuntime.initializedCoordinator().stats();
             return stats.queued() == 0 && stats.inFlight() == 0;
         });
+    }
+
+    private static void verifyFindingFilters(HighwayReviewDialog panel, MapView map) throws Exception {
+        var type = edt(() -> descendants(panel, JComboBox.class).stream()
+                .filter(c -> c.isShowing() && c.getItemCount() > 0 && "All types".equals(c.getItemAt(0))).findFirst()
+                .orElseThrow(() -> new AssertionError("Finding type selector must be visible above the list")));
+        var local = edt(() -> descendants(panel, JCheckBox.class).stream()
+                .filter(c -> "In view only".equals(c.getText()) && c.isShowing()).findFirst().orElseThrow());
+        var originalView = edt(map::getRealBounds);
+        edt(() -> {
+            require(!local.isSelected(), "Results should initially include all locations");
+            local.doClick(0);
+            type.setSelectedItem("Missing ways");
+            return null;
+        });
+        await("only the missing way is listed", () -> matches(rowTexts(panel), "To review", "Missing way"));
+        edt(() -> { type.setSelectedItem("Suspicious deviations"); return null; });
+        await("only the deviation is listed", () -> matches(rowTexts(panel), "To review", SUSPICIOUS_DEVIATIONS));
+        edt(() -> { type.setSelectedItem("All types"); return null; });
+        await("both findings in view", () -> rowTexts(panel).size() == 2);
+        clickRow(new Robot(), panel, row -> normalize(row).contains("missing way"));
+        click(panel, "Next");
+        await("next changes selection without moving the map", () -> selected(panel, SUSPICIOUS_DEVIATIONS)
+                && originalView.equals(map.getRealBounds()));
+        edt(() -> { rows(panel).setSelectionInterval(0, 1); return null; });
+        await("multi-selection leaves this view in place", () -> rows(panel).getSelectedIndices().length == 2
+                && button(panel, "Fit selection").isEnabled() && originalView.equals(map.getRealBounds()));
+        click(panel, "Fit selection");
+        await("explicit fit brings both selected findings into a closer view", () -> !originalView.equals(map.getRealBounds())
+                && rows(panel).getSelectedIndices().length == 2
+                && visible(map, LiveScene.MISSING) && visible(map, LiveScene.DEVIATION));
+        edt(() -> { map.zoomTo(LiveScene.bounds(130, 148, 252, 263)); return null; });
+        await("pan limits rows to the missing way", () -> matches(rowTexts(panel), "To review", "Missing way"));
+        edt(() -> { map.zoomTo(LiveScene.bounds(530, 550, 252, 263)); return null; });
+        await("empty local view offers recovery", () -> rowTexts(panel).isEmpty()
+                && !button(panel, "Fit selection").isEnabled() && button(panel, "Show all locations").isShowing());
+        click(panel, "Show all locations");
+        await("all locations restores findings", () -> !local.isSelected() && rowTexts(panel).size() == 2);
+        edt(() -> { map.zoomTo(LiveScene.viewport()); return null; });
     }
 
     private static void verifyLiveFindings(Path run, HighwayReviewDialog panel, MapView map) throws Exception {

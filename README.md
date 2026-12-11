@@ -331,9 +331,20 @@ Beside a strong trace centred on a mapped highway, a faint side band needs
 a sustained dark gap to count as a separate path. **Explain map centre**
 can identify a weak band that the scanner set aside.
 **Suspicious deviations** identify a sustained displaced ridge that may
-correspond to the mapped highway. Click a finding to centre the map. Ctrl-click
-to add or remove individual areas, or Shift-click to select a range. The map
-fits the selected areas together. Select one area to mark it. **Ignore**,
+correspond to the mapped highway. Use **All types** above the list to show
+just missing ways or suspicious deviations. The list also respects the review
+status chosen in **Settings & details**.
+
+Tick **In view only** to work through findings where you are looking. Pan or
+zoom to update the list immediately. A finding stays in the list if a stretch
+of the chosen type crosses the view, even when both ends are off-screen.
+Click a row or use **Previous** and **Next** to highlight a finding at the
+current scale. Ctrl-click to add or remove individual findings, or Shift-click
+to select a range. **Fit selection** or Enter with the list focused brings
+the whole selection into view. Untick **In view only** to browse the full
+list again and automatically centre the map as you select findings.
+
+Select one area to mark it. **Ignore**,
 **Done**, and **To review** update geographic marks for the current session.
 The review leaves OSM data and Undo/Redo history intact.
 
