@@ -800,9 +800,9 @@ class HighwayReviewControllerTest {
             String originalInput = Files.readString(oldSpool.resolve("input.json"));
             String currentInput = Files.readString(newSpool.resolve("input.json"));
             assertTrue(originalInput.contains("\"traceSensitivity\":\"STANDARD\""));
-            assertTrue(originalInput.contains("\"traceSensitivityPolicy\":\"ridge-standard-018-v3\""));
+            assertTrue(originalInput.contains("\"traceSensitivityPolicy\":\"ridge-standard-018-v4\""));
             assertTrue(currentInput.contains("\"traceSensitivity\":\"FAINT_CONTINUOUS\""));
-            assertTrue(currentInput.contains("\"traceSensitivityPolicy\":\"ridge-faint-continuity-v4\""));
+            assertTrue(currentInput.contains("\"traceSensitivityPolicy\":\"ridge-faint-continuity-v5\""));
         }
     }
 

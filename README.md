@@ -52,10 +52,10 @@ Select only the way to align a closed ring such as a roundabout. The closing nod
 
 For longer ways, `Select Longest Junctionless Segment` uses endpoints and shared-way nodes to divide the way into maximal candidate ranges, then removes branching or uncertain junction nodes from each candidate's ends. It chooses the longest remaining range with at least two occurrences. A junction can remain an endpoint only when exactly two complete, non-degenerate ways in the active data layer meet there at their respective endpoints. With one node selected alone, the containing way is inferred only when exactly one live way in the active data layer refers to that node and the way has complete geometry. If the node belongs to multiple live ways, select the intended way too. With a way and one node selected, the selector considers the original adjacent ranges containing the hint, trims their junction endpoints, and chooses the longer eligible result. An unsafe junction hint is excluded from the returned range; a safe end-to-end continuation can remain an endpoint. The hint is replaced by the chosen range's two safe endpoints, ready for immediate alignment. Repeated-node ambiguity is rejected and may require splitting the way or choosing a simpler section.
 
-WayHeatmapTracer 0.23.0-rc.8 requires JOSM revision 19555 or newer. Install
+WayHeatmapTracer 0.23.0-rc.9 requires JOSM revision 19555 or newer. Install
 `wayheatmaptracer.jar` into the JOSM profile's plugin directory, restart JOSM,
-and confirm that the Plugins dialog reports `0.23.0-rc.8`. See the
-[release candidate notes](release-notes/0.23.0-rc.8.md) for test scope and limitations.
+and confirm that the Plugins dialog reports `0.23.0-rc.9`. See the
+[release candidate notes](release-notes/0.23.0-rc.9.md) for test scope and limitations.
 
 ## Current Capabilities
 
@@ -380,7 +380,7 @@ Open **Settings & details** for the scan thresholds, coverage, map-centre
 inspector and status resets. **Back to findings** returns to the list.
 Both scan thresholds show ground metres beside the value.
 **Minimum trace length** defaults to
-25 m of supported length along one linked trace outside a plausible mapped
+10 m of supported length along one linked trace outside a plausible mapped
 highway. The scanner can bridge a small interruption, but the gap contributes
 zero metres. The distance follows bends. On a loop, one continuous missing
 stretch can count across the point where the scanner started. A crossing,
@@ -391,12 +391,11 @@ track should count as mapped. A different trace that crosses the same track
 can still qualify on either side.
 
 **Trace sensitivity** controls which faint lines the scanner can recognise.
-Start with **Standard**. Try **Faint continuous traces** when a visible line is
-weak, then click **Scan this view** again. This setting can follow a dim line
-around a bend even when it barely stands out on one side, if the pixels ahead
-and behind show the same line. The minimum length still applies.
-Broken marks, broad glow and ground without usable imagery may still yield no
-finding. The faint setting can find more areas to review.
+**Faint continuous traces** is the default. It follows dim bends and thin
+diagonal steps when the same line continues on both sides. A short cluster
+of dots can still be skipped. Choose **Standard** or increase the minimum
+length to see fewer findings. Click **Scan this view** after changing these
+settings. Upgrading keeps previously saved values.
 
 On recognised Strava tiles, the scanner reads the order of the colours in
 the original PNG. With the same imagery, coverage and settings, a trace
