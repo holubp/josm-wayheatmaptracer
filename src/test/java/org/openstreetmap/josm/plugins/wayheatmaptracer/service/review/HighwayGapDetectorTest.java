@@ -693,6 +693,25 @@ class HighwayGapDetectorTest {
         assertPortion(scene.scan(), Reason.SUSPICIOUS_DEVIATION, 24, 35);
     }
 
+    @Test void aNativePixelStaircaseCanFollowADisplacedRoad() {
+        var options = new ReviewScanOptions(10, 7, ReviewScanOptions.TraceSensitivity.FAINT_CONTINUOUS);
+        Scene scene = new Scene(50, .5, 15);
+        scene.road(1, -32, 0, 32, 0);
+        double low = 6 * scene.pitch, high = 7 * scene.pitch;
+        scene.ridge(-22, low, -2, low, .95, 1.5);
+        scene.ridge(-2, low, 0, high, .95, 1.5);
+        scene.ridge(0, high, 22, high, .95, 1.5);
+        var result = scene.scan(options);
+        assertEquals(Optional.of(RidgeDecision.DEVIATION), scene.decision(result, -1, (low + high) / 2));
+        assertPortion(result, Reason.SUSPICIOUS_DEVIATION, 42, 48);
+
+        scene.ridge(-26, 0, 26, 0, .95, 2.5);
+        assertPortion(scene.scan(options), Reason.MISSING_WAY, 42, 48);
+
+        scene.road(2, -26, (low + high) / 2, 26, (low + high) / 2);
+        assertTrue(portions(scene.scan(options)).isEmpty());
+    }
+
     @Test void dominantBroadMappedTraceDoesNotFlagAnAttachedWeakSideband() {
         for (double phase : new double[] {0, .35, .65}) {
             Scene scene = nativeSideband(phase, .39);

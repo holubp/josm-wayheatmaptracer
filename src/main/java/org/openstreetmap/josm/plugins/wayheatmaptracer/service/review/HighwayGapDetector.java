@@ -1232,7 +1232,13 @@ public final class HighwayGapDetector {
                 double chord = Math.hypot(dx, dy);
                 // A pronounced bend or reversal cannot establish a second matching direction.
                 if (chord * edge.pitch >= ROAD_DIRECTION * (stations[right] - stations[left])) {
-                    RoadHit sustained = roads.match(edge.x, edge.y, dx / chord, dy / chord, tolerance, ROAD_DIRECTION, tolerance);
+                    // A pixel stair can interrupt comparison with a nearby displaced road.
+                    // Recover a finite hit only on a directly supported, advancing chord.
+                    // Keep the vertex allowance and any replacement of an existing hit
+                    // within the original matching tolerance.
+                    boolean followsChord = edge.dx * dx + edge.dy * dy >= CONNECTION_DIRECTION * chord;
+                    double radius = road == null && followsChord ? neighbourhood / edge.pitch : tolerance;
+                    RoadHit sustained = roads.match(edge.x, edge.y, dx / chord, dy / chord, radius, ROAD_DIRECTION, tolerance);
                     if (sustained != null) road = sustained;
                 }
             }
