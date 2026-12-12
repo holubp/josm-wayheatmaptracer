@@ -1,14 +1,49 @@
 # WayHeatmapTracer
 
-`WayHeatmapTracer` is a JOSM plugin for tracing or realigning selected OSM paths, tracks, and roads against heatmap imagery when the visible activity pattern is clearer than the existing mapped geometry.
+![A way following a heatmap trace](src/main/resources/images/wayheatmaptracer.svg)
+**0.23.2** is the first release intended for general distribution.
+Use this JOSM plugin to [align a way](#how-it-works) with a heatmap or
+[review possible missing paths](#missing-highway-review) in the current view.
+You decide what to change. The plugin never uploads edits.
 
-Use [Missing Highway Review](#missing-highway-review) to find trails that may be missing from OpenStreetMap or mapped in the wrong place. The scanner checks the displayed heatmap against your open OSM layer and leaves all edits to you.
+## Install or update
 
-See [How WayHeatmapTracer follows a heatmap](METHODS.md) for an illustrated comparison of Legacy, Corridor A, Probabilistic B and Smoothen.
+Use **JOSM 19555 or newer** with **Java 17 or newer**.
 
-The plugin is meant for mappers who already inspect imagery manually, but want help turning a clear heatmap corridor into editable OSM geometry. With managed Strava access configured, it samples fixed-resolution source tiles. Without managed access, it asks JOSM to render the heatmap layer over the selected segment at the required working resolution. **Legacy v0.2-compatible** tracing is the default starting algorithm; a saved Corridor-aware A or Probabilistic B choice is preserved. The modeless review offers explicit refinement and smoothing; nothing is applied until the mapper confirms.
+1. Open **Preferences → Plugins** in JOSM and click **Download list**.
+2. Search for `wayheatmaptracer`. Tick the plugin to install it, or use
+   **Update plugins** if you have an earlier version.
+3. Confirm the changes, restart JOSM and check the version in **Plugins**.
 
-Geometry cleanup is a separate, opt-in stage for future slide candidates. It is configured independently from heatmap sampling and never changes existing OSM geometry merely because its settings dialog was opened or accepted.
+If WayHeatmapTracer is absent from the list, close JOSM and put
+[wayheatmaptracer.jar](https://github.com/holubp/josm-wayheatmaptracer/releases/download/v0.23.2/wayheatmaptracer.jar)
+in the `plugins` folder of your [JOSM user data directory](https://josm.openstreetmap.de/wiki/Help/Preferences#JOSMpreferencedatacachedirectories).
+Keep the file name unchanged. Start JOSM, enable the plugin in **Preferences → Plugins**
+and restart if prompted. See the [0.23.2 release notes](release-notes/0.23.2.md).
+
+## Try it
+
+- **Without an account** — With no layers open, choose **More tools → Open
+  missing-highway sample** and click **Scan for missing paths**. The sample
+  uses generated data. Close the sample layer to return to editing.
+- **With your map** — Download the OSM area you plan to edit. For alignment,
+  you can use a visible heatmap layer or [configure managed Strava access](#1-configure-heatmap-access).
+  Scanning your map for missing paths requires the managed layer.
+
+**Before entering cookies**, read [where they are stored](#credential-storage-and-removal).
+Anyone who can read your JOSM preferences can read the saved values.
+
+New installations start with Legacy in Move Existing Nodes mode. You can
+[refine a preview or smooth it](#stepwise-review) before applying it.
+See the [illustrated guide](METHODS.md) to compare Legacy, Corridor A,
+Probabilistic B and Smoothen.
+
+## Licence
+
+Copyright © 2026 Petr Holub. WayHeatmapTracer is free software under the
+[GNU General Public License, version 2](LICENSE) or, at your option, any later
+version (`GPL-2.0-or-later`). It comes without warranty. This licence covers
+the plugin. Third-party imagery and OpenStreetMap data have their own terms.
 
 ## Why This Exists
 
@@ -43,7 +78,7 @@ Prefer ordinary manual editing when:
 
 The normal workflow is:
 
-1. Configure the plugin-managed heatmap source once in `More tools -> Heatmap Layer Settings`.
+1. Display a heatmap in JOSM or [configure the managed layer](#1-configure-heatmap-access).
 2. Select one OSM way, or select one way plus two nodes to limit the operation to a segment.
 3. For long ways, optionally run `More tools -> Select Longest Junctionless Segment` (`Ctrl+Shift+J`). This only changes the selection. Select only the way for its globally longest non-branching section. You can also select one node alone when exactly one live way contains it, or select the way plus one node to target the section containing that node.
 4. Run `More tools -> Align Way to Heatmap` or press `Ctrl+Shift+Y`.
@@ -53,12 +88,6 @@ The normal workflow is:
 Select only the way to align a closed ring such as a roundabout. The closing node stays fixed, even with junction adjustment enabled. To align part of a ring, choose two nodes that each occur once in the way. This selects the arc between those nodes in stored way order.
 
 For longer ways, `Select Longest Junctionless Segment` uses endpoints and shared-way nodes to divide the way into maximal candidate ranges, then removes branching or uncertain junction nodes from each candidate's ends. It chooses the longest remaining range with at least two occurrences. A junction can remain an endpoint only when exactly two complete, non-degenerate ways in the active data layer meet there at their respective endpoints. With one node selected alone, the containing way is inferred only when exactly one live way in the active data layer refers to that node and the way has complete geometry. If the node belongs to multiple live ways, select the intended way too. With a way and one node selected, the selector considers the original adjacent ranges containing the hint, trims their junction endpoints, and chooses the longer eligible result. An unsafe junction hint is excluded from the returned range; a safe end-to-end continuation can remain an endpoint. The hint is replaced by the chosen range's two safe endpoints, ready for immediate alignment. Repeated-node ambiguity is rejected and may require splitting the way or choosing a simpler section.
-
-WayHeatmapTracer 0.23.1 requires JOSM revision 19555 or newer.
-[Download wayheatmaptracer.jar](https://github.com/holubp/josm-wayheatmaptracer/releases/download/v0.23.1/wayheatmaptracer.jar)
-and install it in your JOSM profile's plugin directory. Restart JOSM and
-confirm that the Plugins dialog reports `0.23.1`. See the
-[release notes](release-notes/0.23.1.md) for changes and known limitations.
 
 ## Current Capabilities
 
@@ -103,7 +132,8 @@ confirm that the Plugins dialog reports `0.23.1`. See the
 - Survey mode is not implemented yet.
 - Access values are kept out of docs and diagnostics, but the current plugin stores them in JOSM preferences rather than OS-backed secure storage.
 - Heatmap interpretation is strongest for `hot`, `bluered`, and `purple`. `gray` and `blue` are supported but may still need additional tuning in difficult cases. `gray` is treated as a dual-color scheme because high-activity traces can become pink/magenta rather than merely brighter gray; `purple` uses the real purple/lavender palette path rather than strict old magenta-only hue matching.
-- Strava's current public access appears to expose signed rendered PNG tiles, not the old raw numeric heat-density tile feed used by Strava Slide. Direct intensity modes therefore operate on rendered pixel channels and are intended for scalar imagery, diagnostics, and future compatible sources.
+- Managed Strava imagery consists of rendered PNG tiles. The plugin estimates intensity from pixel colours. It has no access to individual activities or raw activity counts.
+
 - New installations default to Legacy; saved Legacy/A/B starts remain selected. Sparse-corridor parents remain hypotheses, not declarations that several traces are one OSM way.
 - Parallel-way awareness is opt-in and applies only to the corridor-aware tracker. It uses downloaded nearby `highway=*` ways as read-only ranking context; it never edits those ways and cannot prove lane or carriageway semantics on its own.
 - With complete managed Strava access values, `Stable fixed scale` and `Raw high-resolution` align from fetched source tiles rather than the current screen capture. This makes sliding independent of the current JOSM zoom and allows the selected way to extend outside the current viewport.
@@ -235,18 +265,51 @@ assumption when no explicit archive property is supplied.
 
 ### 1. Configure Heatmap Access
 
-1. Install and use the JOSM Strava Heatmap workflow in Firefox so the Strava heatmap is available there.
-2. Copy the cookie header from the Firefox/JOSM heatmap helper. The copied text should contain the cookie names `CloudFront-Key-Pair-Id`, `CloudFront-Policy`, `CloudFront-Signature`, and `_strava_idcf`.
-3. In JOSM, open `More tools -> Heatmap Layer Settings` or press `Ctrl+Shift+U`.
-4. Click `Paste cookie header...`. The text field receives focus automatically; press `Ctrl+V` to paste the copied header, then `Enter` (or `OK`) to parse it. `Escape` cancels without changing the fields.
-5. Check that the four cookie fields were split into the visible fields in the settings dialog.
-6. Choose the Strava activity (`all`, `ride`, `run`, `water`, or `winter`) and the visible Strava color (`hot`, `blue`, `bluered`, `purple`, or `gray`).
-7. With `Color mapping`, enable `Run alternative detector mappings on current source` for Legacy on either source or for A and B on managed tiles. On managed tiles, enable `Aggregate all managed color schemes into one intensity map` to fuse all base colors into an `all-colors-combined` candidate. Leave both options off for visible-layer A and B.
-8. Leave `Intensity source` at `Color mapping` for normal Strava heatmap work. Visible-layer A and B require it. On supported routes, use `Direct luminance`, `Direct max channel`, or `Direct alpha` for imagery where pixel brightness or opacity already gives the intended intensity.
-9. For managed tiles, start with inference zoom `15`, validation zoom `13`, search half-width `25`, and sample step `1.56`. For Legacy, select `Stable fixed scale`. The half-width is the search distance on each side of the original way. Existing installations retain their saved width. Set `Search half-width (m)` to `25` to use the wider search.
-10. Press `OK`. If access values are complete, the plugin refreshes the managed heatmap layer and asynchronously performs a fresh-network check on a deterministic stencil of up to five selected-color z15 tiles in the visible area. A validated response proves fresh network access; cache-only diagnostics prove only that a validated tile is cached. Successful checks do not open any UI message and are recorded only in verbose diagnostics, while authentication, rate-limit, network, unusable-image, and inconclusive no-tile outcomes remain warning dialogs. If every probe coordinate has no tile, the message is spatially inconclusive and does not claim the source is unavailable everywhere. Layer recreation itself is not proof of access.
+For **alignment with an existing visible heatmap**, leave the four access
+fields empty. For the **managed layer** and Missing Highway Review, use your
+own signed-in Strava session for OpenStreetMap editing. The plugin does
+not need your Strava password.
 
-Do not paste cookie examples into files, issues, commits, or screenshots. The debug export redacts credentials, but manually copied cookies are still secrets.
+1. Open the Global Heatmap in your browser and sign in to Strava. In the
+   browser’s developer tools, open **Network**, reload the heatmap and
+   select a successful heatmap tile request. Look in its request cookies.
+2. In JOSM open **More tools → Heatmap Layer Settings** (`Ctrl+Shift+U`).
+   Copy just these four values into their matching fields.
+
+   | Cookie name | Field contents |
+   | --- | --- |
+   | `CloudFront-Key-Pair-Id` | Key pair ID |
+   | `CloudFront-Policy` | Policy |
+   | `CloudFront-Signature` | Signature |
+   | `_strava_idcf` | Session value |
+
+   If your browser helper supplies these four cookies together, click
+   **Paste cookie header…**, paste the semicolon-separated `name=value`
+   pairs and press **Enter**. Omit the `Cookie:` label. Never copy a
+   request URL, all browser headers or unrelated session cookies.
+3. Check all four fields. Choose the activity and colour, leave **Intensity
+   source** at **Color mapping** and press **OK** to save. On first use,
+   **Continue** records your acknowledgement of the [OSM editing purpose](docs/strava-imagery-use.md).
+   **Cancel** stops activation and its network check. The values were
+   already saved when you pressed **OK**.
+4. With a map open, the plugin checks up to five visible tile locations.
+   Success is silent. If it reports an authentication error, replace all
+   four values from a fresh session. An area with no tiles cannot establish
+   whether your session works. Try a view with known activity.
+
+#### Credential storage and removal
+
+JOSM stores the four values **in plain text** in your local preferences.
+They are visible when you reopen settings. The plugin sends them in an
+HTTPS cookie header for managed tile requests. Use a private computer
+profile, protect preference backups and clear any clipboard history.
+Never put cookies, preference files or screenshots of these fields in a
+bug report.
+
+To stop using managed imagery, clear all four fields, click **OK** and
+remove **WayHeatmapTracer Heatmap** from the Layers panel. Changing the
+cache generation does not clear credentials. Clearing the fields does not
+revoke your browser session or erase backups, cached tiles or exported ZIPs.
 
 ### 2. Recommended Settings
 
@@ -456,11 +519,18 @@ to leave.
 When a slide is wrong:
 
 1. Open `More tools -> Heatmap Layer Settings`.
-2. Enable `Verbose logging` and `Debug overlay`.
+2. Enable `Verbose logging`. For Legacy you can also enable `Debug overlay`.
 3. Re-run the slide and choose/apply/cancel the preview in the same way that produced the problem.
-4. Run `More tools -> Export Last Alignment Diagnostics`.
+4. Run `More tools -> Diagnostics -> Export Last Alignment Diagnostics`.
 5. Use `Copy file path` or `Copy folder path` from the export dialog.
-6. Share the generated zip, not raw cookies or tokenized URLs.
+6. Inspect the ZIP locally before deciding whether to share it privately.
+   Authentication fields are redacted. Images, coordinates, OSM identifiers
+   and logs can still identify people or places. Keep recordings out of
+   public issues. Report the plugin version and steps to reproduce first.
+
+Alignment and calibration ZIPs are saved under `wayheatmaptracer` in the
+Java temporary directory. Missing Highway Review lets you choose its ZIP
+destination separately.
 
 In RC11, modern capture failures and rejected/no-route previews leave the UI usable,
 so you can run `Export Last Alignment Diagnostics` while the failure window remains
@@ -598,7 +668,7 @@ or implied contact/confirmation evidence. These checks do not claim general
 
 ## Palette Calibration Workflow
 
-For color-scheme tuning, use `More tools -> Export Heatmap Calibration Tiles` after selecting the relevant way or way segment. The plugin downloads and exports redacted tile images for the same selected segment across the base Strava color schemes: `hot`, `blue`, `bluered`, `purple`, and `gray`. The bundle contains mosaics, source tiles, and tile metadata, but not cookies or signed URLs.
+For color-scheme tuning, use `More tools -> Diagnostics -> Export Heatmap Calibration Tiles` after selecting the relevant way or way segment. The plugin downloads and exports original tile images for the same selected segment across the base Strava color schemes: `hot`, `blue`, `bluered`, `purple`, and `gray`. The bundle contains mosaics, source tiles, and tile metadata, but not cookies or signed URLs.
 
 Analyze a calibration bundle or an existing last-slide debug bundle offline:
 
@@ -608,19 +678,11 @@ python3 scripts/heatmap-palette-lab.py /path/to/heatmap-calibration.zip --output
 
 The script also accepts image directories and extracted JOSM cache tiles. It writes `images.csv`, `palette-clusters.csv`, and `scheme-summary.csv`; add `--write-pixels` when you need per-color samples for deeper fitting. Add `--analyze-filters` to write `filter-summary.csv`, which compares the planned B3 and B5 profile filters against raw cross-section centers for each exported image. This is intended to let palette parameters and convolution filters be tuned numerically from real rendered tiles instead of by visual guessing.
 
-## Private Install Workflow
+## Developer tools
 
-1. Build the jar on the development machine.
-2. Copy the jar to the JOSM machine.
-3. Install it into the local JOSM plugins directory.
-4. Start JOSM, then open `More tools` and configure the heatmap layer access values.
-5. In the settings dialog, enter the exact cookie values named `CloudFront-Key-Pair-Id`, `CloudFront-Policy`, `CloudFront-Signature`, and `_strava_idcf`, or use `Paste cookie header...` to split a copied cookie header into those fields.
-6. Select the desired Strava activity and color for the managed layer.
-7. Choose either `Move Existing Nodes` or `Precise Shape`. Configure future cleanup through `Geometry cleanup...`; leave the effective cleanup choice at `Off` when only the raw slide candidate is required.
-8. Use `Select Longest Junctionless Segment` after selecting only a way for the globally longest eligible range after junction trimming, after selecting one node that belongs to exactly one live way, or after selecting the way plus one node to disambiguate a shared node.
-9. Test `Align Way to Heatmap`.
-10. If the result is wrong, enable `Verbose logging` and `Debug overlay` before rerunning.
-11. Export the last alignment diagnostics bundle from the plugin menu after each reference attempt.
+To test a local build, follow the [manual installation steps](#install-or-update)
+using the JAR from [your build](#plugin-jar). Keep test profiles separate
+from profiles containing saved access values.
 
 Helper scripts:
 - `scripts/install-private-plugin.sh`
@@ -645,27 +707,11 @@ sh gradlew extractJosmTmsCache --args="--cache-dir /path/to/JOSM/cache/tiles --l
 sh gradlew extractJosmTmsCache --args="--cache-dir /path/to/JOSM/cache/tiles --prefix 'Your Heatmap Layer Title' --out-dir build/extracted-tiles --limit 200"
 ```
 
-4. Share a small subset of the extracted image tiles, not the raw cache database files.
+4. Keep cache databases private. Review extracted tiles locally before sharing anything.
 
 The extractor reads JOSM's current `TMS_BLOCK_v2.key` and `TMS_BLOCK_v2.data` cache format directly.
 
-## Security and Documentation Rules
-
-- Raw tokenized URLs are not shown in docs or example commands.
-- Short-lived access values must be treated as secrets.
-- Diagnostics exports are redacted by default.
-- The plugin name is neutral and does not use third-party product branding.
-
-## Strava Heatmap Support
-
-The plugin explicitly supports a Strava heatmap imagery workflow for OSM improvement, but the plugin itself is branded as `WayHeatmapTracer`.
-
-The documentation avoids publishing a raw tokenized imagery URL, but the settings dialog uses the real cookie field names so users can copy the values accurately.
-
-### Stepwise review
-
-The development branch is still completing integration and release qualification
-for this workflow.
+## Stepwise review
 
 The ordinary action runs the saved starting algorithm once. **Refine using A**,
 **Refine using B** and **Smoothen** operate on the exact selected result, including

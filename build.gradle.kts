@@ -270,9 +270,17 @@ tasks.register<JavaExec>("missingHighwayGuiSmoke") {
 tasks.jar {
     archiveBaseName.set("wayheatmaptracer")
     archiveVersion.set("")
+    from("LICENSE") { into("META-INF") }
     manifest {
         attributes(
             "Manifest-Version" to "1.0",
+            "Author" to "Petr Holub",
+            "License" to "GPL-2.0-or-later",
+            "Plugin-Link" to "https://github.com/holubp/josm-wayheatmaptracer/tree/v${project.version}#readme",
+            "Plugin-Icon" to "images/wayheatmaptracer.svg",
+            "Plugin-Date" to providers.gradleProperty("pluginDate").get(),
+            "Plugin-Minimum-Java-Version" to java.targetCompatibility.majorVersion,
+            "Plugin-Canloadatruntime" to "false",
             "Plugin-Class" to providers.gradleProperty("pluginClass").get(),
             "Plugin-Description" to providers.gradleProperty("pluginDescription").get(),
             "Plugin-Version" to providers.gradleProperty("version").get(),

@@ -415,7 +415,7 @@ pane focus selection, Enter parsing and Escape cancellation using synthetic valu
 
 For changes involving Strava imagery, apply the [standing imagery-use decision](docs/strava-imagery-use.md). Reuse it for routine releases. Review only changes to the documented operation or its provider basis.
 
-Keep releases on `0.x.x` until the maintainer explicitly says the plugin is suitable for broader use by others. Do not use a patch release for changes that add user-visible features, settings, workflow changes, or architecture changes.
+The maintainer designated **0.23.2** as the first version for general distribution. Keep patch releases for bug fixes. Update `version` and the ISO release date `pluginDate` together in `gradle.properties`. Keep the plugin link, icon and licence in the JAR. Verify clean installation and upgrade through JOSM’s plugin manager.
 
 Use the same release naming convention as the JOSM AudioWptMarker plugin:
 
