@@ -17,6 +17,7 @@ import java.awt.geom.Rectangle2D;
 import java.awt.image.BufferedImage;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.EnumMap;
 import java.util.HashMap;
@@ -1292,6 +1293,7 @@ public final class HighwayGapDetector {
                 shortRuns.add(new MeasuredRun(edges, 0, edges.size(), RidgeDecision.SHORT, length));
                 continue;
             }
+            keepRoadOverlapTogether(edges, options, token);
             Evidence[] labels = classify(edges, raster, options, token);
             recoverContinuousRoads(edges, labels, roads, options);
             MeasuredPath measured = refineRoadEnds(edges, labels, options, token);
@@ -1339,6 +1341,23 @@ public final class HighwayGapDetector {
             areas.add(area(portions));
         }
         return areas;
+    }
+
+    // The overlap test runs before reporting. A short mapped arc straddling
+    // the start of a loop must qualify as one road, not two partial matches.
+    private static void keepRoadOverlapTogether(List<RidgeEdge> edges, ReviewScanOptions options,
+            CancellationToken token) {
+        RidgeEdge first = edges.get(0), last = edges.get(edges.size() - 1);
+        if (first.a != last.b || first.road == null || last.road == null) return;
+        boolean explained = first.withinTolerance(options);
+        if (last.withinTolerance(options) != explained || !coherentRoad(last, first, options, explained)) return;
+        for (int i = 1; i < edges.size(); i++) {
+            if ((i & 255) == 0) check(token);
+            if (!coherentRoad(edges.get(i - 1), edges.get(i), options, explained)) {
+                Collections.rotate(edges, -i);
+                return;
+            }
+        }
     }
 
     private static Evidence[] classify(List<RidgeEdge> edges, Raster raster,

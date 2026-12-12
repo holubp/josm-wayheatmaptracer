@@ -177,12 +177,37 @@ class HighwayGapDetectorTest {
             return Math.exp(-.5 * distance * distance);
         });
         var parts = portions(scene.scan(new ReviewScanOptions(25, 7)));
-        assertTrue(parts.size() >= 2);
+        boolean inner = false, outer = false;
         for (var part : parts) {
             var radii = part.points().stream().mapToDouble(p -> Math.hypot(
                     (p.lon() - scene.lon(scene.originX)) * scene.grid / 360,
                     imageY(scene.grid, p.lat()) - scene.originY) * scene.pitch).summaryStatistics();
             assertTrue(radii.getMax() - radii.getMin() < 2, radii::toString);
+            if (radii.getAverage() < 37) inner = true;
+            else outer = true;
+        }
+        assertTrue(inner && outer);
+    }
+
+    @Test void aShortMappedArcIsRecognisedEvenWhenTheWalkStartsInItsMiddle() {
+        var scene = circuit(2, 0, false);
+        var options = new ReviewScanOptions(25, 7);
+        var ring = portions(scene.scan(options)).get(0);
+        var loop = ring.points();
+        int n = loop.size() - 1;
+        // Each half of this 9 m road is below the 6 m comparison threshold.
+        for (int centre : new int[]{n / 2, 0}) {
+            scene.roads.clear();
+            for (int j = 0; j < 6; j++) {
+                int i = Math.floorMod(centre - 3 + j, n);
+                var a = loop.get(i);
+                var b = loop.get(i + 1);
+                scene.roads.add(new HighwaySegment(1, j, a.lon(), a.lat(), b.lon(), b.lat()));
+            }
+            var parts = portions(scene.scan(options));
+            assertEquals(1, parts.size());
+            assertEquals(ring.supportedLengthMetres() - 9, parts.get(0).supportedLengthMetres(),
+                    2, "mapped arc centred on occurrence " + centre);
         }
     }
 
