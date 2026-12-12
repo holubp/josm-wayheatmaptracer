@@ -102,6 +102,15 @@ record ReviewHostServices(TileFetchCoordinator coordinator, ReviewSourceCapabili
             && captured.imageryLayer().isReviewDisplayCurrent(captured.display(), view.getProjection());
     }
 
+    static boolean ownsCompletedReview(MapView view, LiveView captured) {
+        var layers = view.getLayerManager();
+        var managed = layers.getLayersOfType(ManagedHeatmapLayer.class);
+        return layers.getEditLayer() == captured.editLayer() && managed.contains(captured.imageryLayer())
+                && managed.stream().noneMatch(other -> other != captured.imageryLayer()
+                        && other.isVisible() && other.getOpacity() > 0)
+                && captured.imageryLayer().ownsReviewSource(captured.display(), view.getProjection());
+    }
+
     ReviewScanSnapshot.Scope liveScope(LiveView captured, CancellationToken token) {
         var display = captured.display();
         return ReviewScanSnapshot.captureLiveScope(captured.editLayer(), display.source(),

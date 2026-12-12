@@ -1359,9 +1359,9 @@ public final class HighwayGapDetector {
                 continue;
             }
             keepRoadOverlapTogether(edges, options, token);
-            Evidence[] labels = classify(edges, raster, options, token);
+            Evidence[] labels = classify(edges, raster, options, roads, token);
             recoverContinuousRoads(edges, labels, roads, options);
-            MeasuredPath measured = refineRoadEnds(edges, labels, options, token);
+            MeasuredPath measured = refineRoadEnds(edges, labels, options, roads, token);
             markUnknownComparison(measured, raster.frame, coverage, token);
             measuredPaths.add(measured);
         }
@@ -1426,7 +1426,7 @@ public final class HighwayGapDetector {
     }
 
     private static Evidence[] classify(List<RidgeEdge> edges, Raster raster,
-            ReviewScanOptions options, CancellationToken token) {
+            ReviewScanOptions options, RoadIndex roads, CancellationToken token) {
         Evidence[] labels = new Evidence[edges.size()];
         for (int i = 0; i < edges.size();) {
             check(token);
@@ -1443,7 +1443,7 @@ public final class HighwayGapDetector {
                 if ((++end & 255) == 0) check(token);
             }
             if (explained) {
-                classifyInTolerance(edges, labels, i, end, options, token);
+                classifyInTolerance(edges, labels, i, end, options, roads, token);
             } else if (overlap < MIN_COMPARISON_OVERLAP_METRES) {
                 Arrays.fill(labels, i, end, Evidence.MISSING);
             } else {
@@ -1455,21 +1455,25 @@ public final class HighwayGapDetector {
     }
 
     private static void classifyInTolerance(List<RidgeEdge> edges, Evidence[] labels, int start, int end,
-            ReviewScanOptions options, CancellationToken token) {
+            ReviewScanOptions options, RoadIndex roads, CancellationToken token) {
         // A vertex match can connect real positions around a join. An endpoint projection
-        // repeated before the first or after the last finite midpoint has no advancing support.
+        // at a trace end needs a finite continuation beyond that vertex.
+        RoadHit leading = start == 0 ? terminalContinuation(edges.get(start), false, options, roads) : null;
+        RoadHit trailing = end == edges.size()
+                ? terminalContinuation(edges.get(end - 1), true, options, roads) : null;
         int first = start, afterLast = end;
-        while (first < afterLast && !finiteRoadMidpoint(edges.get(first))) {
+        while (first < afterLast && leading == null && !finiteRoadMidpoint(edges.get(first))) {
             if ((++first & 255) == 0) check(token);
         }
-        while (first < afterLast && !finiteRoadMidpoint(edges.get(afterLast - 1))) {
+        while (first < afterLast && trailing == null && !finiteRoadMidpoint(edges.get(afterLast - 1))) {
             if ((--afterLast & 255) == 0) check(token);
         }
         Arrays.fill(labels, start, end, Evidence.MISSING);
         if (first == afterLast) return;
 
         RidgeEdge a = edges.get(first), b = edges.get(afterLast - 1);
-        double overlap = terminalRoadAdvance(a, a.a, options) + terminalRoadAdvance(b, b.b, options);
+        double overlap = joinedTerminalRoadAdvance(a, false, leading, options)
+                + joinedTerminalRoadAdvance(b, true, trailing, options);
         // supportedRoadAdvance excludes skipped cells. Use the same distance
         // for the denominator or a short ridge on a road can look unmapped.
         double length = a.supportedLength();
@@ -1483,7 +1487,8 @@ public final class HighwayGapDetector {
         // projection onto the road and back onto the ridge tangent.
         boolean fullyCovered = first == 0 && afterLast == edges.size()
                 && overlap >= length * ROAD_DIRECTION * ROAD_DIRECTION
-                && finiteRoadAt(a, a.a, options) && finiteRoadAt(b, b.b, options);
+                && (leading != null || finiteRoadAt(a, a.a, options))
+                && (trailing != null || finiteRoadAt(b, b.b, options));
         if (overlap >= MIN_COMPARISON_OVERLAP_METRES || fullyCovered) {
             Arrays.fill(labels, first, afterLast, Evidence.EXPLAINED);
         }
@@ -1596,6 +1601,41 @@ public final class HighwayGapDetector {
         return match != null && match.distance * edge.pitch <= options.highwayToleranceMetres();
     }
 
+    private static RoadHit terminalContinuation(RidgeEdge edge, boolean atEnd, ReviewScanOptions options,
+            RoadIndex roads) {
+        Road road = edge.road.road;
+        // The observed terminal edge must cross the finite road boundary inside tolerance.
+        // Only the exact shared vertex can lead to the neighbouring segment.
+        if (!Double.isFinite(roadBoundaryFraction(edge, road, atEnd, false, options))) return null;
+        RidgePoint endpoint = atEnd ? edge.b : edge.a;
+        boolean atRoadStart = road.position(endpoint.x, endpoint.y) < 0;
+        RoadVertex vertex = atRoadStart ? new RoadVertex(road.ax, road.ay) : new RoadVertex(road.bx, road.by);
+        List<Road> incident = roads.joins.get(vertex);
+        if (incident == null) return null;
+        double tx = atRoadStart ? -edge.road.tx : edge.road.tx;
+        double ty = atRoadStart ? -edge.road.ty : edge.road.ty;
+        double direction = atEnd ? 1 : -1;
+        double tolerance = options.highwayToleranceMetres() / edge.pitch;
+        RoadHit best = null;
+        for (Road continuation : incident) {
+            roads.work.visit();
+            if (continuation == road || continuation.directionFrom(vertex, tx, ty) < ROAD_DIRECTION
+                    || continuation.directionFrom(vertex, direction * edge.dx, direction * edge.dy) < ROAD_DIRECTION) {
+                continue;
+            }
+            RoadHit hit = continuation.hit(endpoint.x, endpoint.y, edge.dx, edge.dy, ROAD_DIRECTION);
+            if (hit != null && hit.distance <= tolerance && RoadIndex.preferred(hit, best, edge.dx, edge.dy)) best = hit;
+        }
+        return best;
+    }
+
+    private static double joinedTerminalRoadAdvance(RidgeEdge edge, boolean atEnd, RoadHit continuation,
+            ReviewScanOptions options) {
+        if (continuation == null) return terminalRoadAdvance(edge, atEnd ? edge.b : edge.a, options);
+        double advance = (continuation.x - edge.road.x) * edge.dx + (continuation.y - edge.road.y) * edge.dy;
+        return Math.max(0, Math.min(edge.supportedLength() / 2, (atEnd ? advance : -advance) * edge.pitch));
+    }
+
     private static double terminalRoadAdvance(RidgeEdge edge, RidgePoint endpoint, ReviewScanOptions options) {
         Road road = edge.road.road;
         double end = road.position(endpoint.x, endpoint.y);
@@ -1612,7 +1652,7 @@ public final class HighwayGapDetector {
     }
 
     private static MeasuredPath refineRoadEnds(List<RidgeEdge> edges, Evidence[] labels, ReviewScanOptions options,
-            CancellationToken token) {
+            RoadIndex roads, CancellationToken token) {
         List<RidgeEdge> refined = null;
         List<Evidence> decisions = null;
         RidgeEdge before = null;
@@ -1631,7 +1671,8 @@ public final class HighwayGapDetector {
                 // for this road. At a bare trace end, clip only a finite longitudinal limit.
                 boolean lateral = other != null && other.direct && outside != Evidence.UNKNOWN
                         && other.road != null && other.road.road == road;
-                if (outside == Evidence.MISSING || lateral) {
+                if ((outside == Evidence.MISSING || lateral)
+                        && (other != null || terminalContinuation(explained, leaving, options, roads) == null)) {
                     double leftCut = roadBoundaryFraction(before, road, leaving, lateral, options);
                     double rightCut = roadBoundaryFraction(after, road, leaving, lateral, options);
                     if (Double.isFinite(leftCut) || Double.isFinite(rightCut)) {

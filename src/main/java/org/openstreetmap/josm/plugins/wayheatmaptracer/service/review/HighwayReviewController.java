@@ -225,7 +225,7 @@ public final class HighwayReviewController implements AutoCloseable {
     private boolean preparationError;
     private Attempt current;
     private Published published;
-    private PendingPublication pendingPublication;
+    private Published pendingPublication;
     private ScanState scanState = ScanState.IDLE;
     private Failure failure = Failure.NONE;
     private Failure scopeFailure = Failure.NONE;
@@ -295,16 +295,25 @@ public final class HighwayReviewController implements AutoCloseable {
 
     public View view() { return view; }
 
+    /** Frozen owner of the displayed findings, independent of any replacement attempt. */
+    public Optional<Context> retainedLiveReview() {
+        return live && !closed && !stale && published != null ? Optional.of(published.context()) : Optional.empty();
+    }
+
+    private boolean hasReviewableScan() {
+        return !closed && current == null && !stale && published != null
+                && (live || scanState == ScanState.COMPLETE || scanState == ScanState.PARTIAL);
+    }
+
     public Optional<String> findingReport(AreaKey key) {
-        if (closed || current != null || stale || published == null || view.selectedRows().size() != 1
-                || scanState != ScanState.COMPLETE && scanState != ScanState.PARTIAL) return Optional.empty();
+        if (!hasReviewableScan() || view.selectedRows().size() != 1) return Optional.empty();
         Row selected = view.selectedRows().get(0);
         if (!selected.key().equals(key) || selected.portions().isEmpty()) return Optional.empty();
-        return Optional.of(ReviewFindingReport.format(selected, published.context(), scanState));
+        return Optional.of(ReviewFindingReport.format(selected, published.context(), published.state()));
     }
 
     public String explainAt(double lon, double lat) {
-        if (closed || current != null || stale || published == null || scanState != ScanState.COMPLETE && scanState != ScanState.PARTIAL)
+        if (!hasReviewableScan())
             return "Scan this view first to inspect the result.";
         return published.result().explain(lon, lat, published.context().options());
     }
@@ -317,15 +326,15 @@ public final class HighwayReviewController implements AutoCloseable {
 
     /** A null context represents no active editable layer. */
     public void setContext(Context next) {
-        setContext(next, false);
+        setContext(next, false, false);
     }
 
     /** Updates native layer ownership without authorizing analysis from a preferred source. */
     public void setLiveContext(Context next) {
-        setContext(next, true);
+        setContext(next, true, false);
     }
 
-    private void setContext(Context next, boolean liveMode) {
+    private void setContext(Context next, boolean liveMode, boolean startingScan) {
         if (closed) return;
         if (live != liveMode || liveMode && (context != null && (next == null
                 || !sameLayerSource(context, next)))) {
@@ -353,7 +362,12 @@ public final class HighwayReviewController implements AutoCloseable {
         capabilities = nextCapabilities;
         if (!sameContext) {
             if (current != null) stopScan(ScanState.CANCELLED, Failure.CONTEXT_CHANGED);
-            if (published != null) stale = true;
+            // A replacement may cover a different viewport or newer edits. Keep the last
+            // publication available until replacement succeeds. Source changes and
+            // revoked coverage have already dropped the old publication.
+            if (published != null && (!startingScan || !published.context().options().equals(next.options()))) {
+                stale = true;
+            }
         }
         if (!samePreparedArea) {
             scopeFailure = Failure.NONE;
@@ -433,7 +447,7 @@ public final class HighwayReviewController implements AutoCloseable {
         }
         var liveInput = new LiveInput(registration, capture, stillCurrent, publicationCurrent, dataset, recordingAttempt);
         try {
-            setLiveContext(clicked);
+            setContext(clicked, true, true);
             stopScan(ScanState.IDLE, Failure.NONE);
             if (recordingAttempt != null) recordingAttempt.phase("opening-local-raster-lease");
             current = new Attempt(clicked, new CancellationToken(), reader.openScan(clicked.source().orElseThrow()), liveInput);
@@ -644,7 +658,7 @@ public final class HighwayReviewController implements AutoCloseable {
         }
         if (failure == Failure.CHANGED_IMAGERY) forgetChangedImagery();
         if (outcome.result() != null)
-            pendingPublication = new PendingPublication(new Published(attempt, outcome.footprint(), outcome.result()), outcome.state());
+            pendingPublication = new Published(attempt, outcome.footprint(), outcome.result(), outcome.state());
         emit();
     }
 
@@ -657,8 +671,9 @@ public final class HighwayReviewController implements AutoCloseable {
             stopScan(ScanState.FAILED, Failure.SNAPSHOT_FAILED);
             return false;
         }
+        // Only the replacement lost its revision. Source and coverage changes invalidate
+        // the prior publication separately through setLiveContext and invalidateLiveCoverage.
         stopScan(ScanState.CANCELLED, Failure.CONTEXT_CHANGED);
-        forgetChangedImagery();
         return false;
     }
 
@@ -935,7 +950,7 @@ public final class HighwayReviewController implements AutoCloseable {
     }
 
     private RowsInput desiredRows() {
-        return rowsFor(pendingPublication == null ? published : pendingPublication.evidence());
+        return rowsFor(pendingPublication == null ? published : pendingPublication);
     }
 
     private ReviewAreaStore.View statusView() {
@@ -956,7 +971,7 @@ public final class HighwayReviewController implements AutoCloseable {
             return;
         }
         computingRows = input;
-        var recording = pendingPublication != null && pendingPublication.evidence() == input.evidence()
+        var recording = pendingPublication != null && pendingPublication == input.evidence()
                 ? input.evidence().attempt().recording() : null;
         if (recording != null) recording.phase("composing-result-rows");
         Optional<Row> previous = row(selection);
@@ -1001,17 +1016,17 @@ public final class HighwayReviewController implements AutoCloseable {
 
     private void installRows(RowsInput input, Rows composed, AreaKey previous, AreaKey suggested) {
         var pending = pendingPublication;
-        if (pending == null || pending.evidence() != input.evidence()) {
+        if (pending == null || pending != input.evidence()) {
             setRows(input, composed, previous, suggested);
             return;
         }
-        var attempt = pending.evidence().attempt();
+        var attempt = pending.attempt();
         if (attempt.recording() != null) attempt.recording().phase("checking-publication");
         if (!validateLiveAttempt(attempt)) return;
         var lease = attempt.lease();
         Runnable publish = () -> {
             setRows(input, composed, previous, suggested);
-            published = pending.evidence();
+            published = pending;
             scanState = pending.state();
             current = null;
             pendingPublication = null;
@@ -1025,8 +1040,8 @@ public final class HighwayReviewController implements AutoCloseable {
             stopScan(ScanState.FAILED, Failure.CHANGED_IMAGERY);
             forgetChangedImagery();
         } else if (current == attempt) {
+            // The imagery lease was valid, but the dataset lock or revision check failed.
             stopScan(ScanState.CANCELLED, Failure.CONTEXT_CHANGED);
-            forgetChangedImagery();
         } else {
             lease.close();
             finishRecording(attempt, scanState, Failure.NONE, true);
@@ -1423,10 +1438,9 @@ public final class HighwayReviewController implements AutoCloseable {
             }
         }
     }
-    private record Published(Attempt attempt, Footprint footprint, ReviewScanResult result) {
+    private record Published(Attempt attempt, Footprint footprint, ReviewScanResult result, ScanState state) {
         Context context() { return attempt.context(); }
     }
-    private record PendingPublication(Published evidence, ScanState state) { }
     private record RowsInput(Published evidence, ReviewAreaStore.View status, Optional<ScanSource> activeSource,
                              boolean attachSavedEvidence) { }
     private record Rows(List<Row> open, List<Row> saved) { }

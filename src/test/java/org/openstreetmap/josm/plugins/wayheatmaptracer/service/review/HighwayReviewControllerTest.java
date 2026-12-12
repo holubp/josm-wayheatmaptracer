@@ -1010,6 +1010,43 @@ class HighwayReviewControllerTest {
         }
     }
 
+    @Test void rejectedReplacementLeavesThePreviousLiveReviewInspectable() throws Exception {
+        var classifier = new TileDecoderClassifier();
+        var cache = new ManagedTileCache(directory.resolve("live-replacement"), classifier);
+        try (var coordinator = new TileFetchCoordinator((request, credentials) -> {
+            throw new AssertionError("Unexpected transport");
+        }, cache, classifier, TileReliabilityPolicy.defaults())) {
+            coordinator.updateActiveGeneration(SOURCE.generation());
+            cache.write(cacheRequest(LEFT, TileCachePolicy.USE_CACHE), png(256));
+            cache.write(cacheRequest(RIGHT, TileCachePolicy.USE_CACHE), blankPng());
+            startLiveController(new ManagedReviewRasterReader(coordinator));
+            var registration = new ReviewRasterRegistration("EPSG:3857", 0, 0);
+            var first = context(layer, SOURCE, DOWNLOAD, 1);
+            requestLive(first, registration, DOWNLOAD, Set.of(LEFT, RIGHT), Set.of(LEFT), () -> true);
+            runWorker();
+            var key = controller.view().rows().get(0).key();
+            controller.select(key);
+            var original = controller.findingReport(key).orElseThrow();
+            assertTrue(original.contains("scan=PARTIAL"));
+            // Reject once at the final dataset lock and once at the earlier owner check.
+            for (boolean validOnOwner : List.of(true, false)) {
+                requestLive(context(layer, SOURCE, RIGHT_AREA, 2), registration, RIGHT_AREA,
+                        Set.of(RIGHT), Set.of(RIGHT), () -> validOnOwner, new DataSet(), null, () -> false);
+                assertTrue(controller.findingReport(key).isEmpty());
+                runWorker();
+                assertEquals(ScanState.CANCELLED, controller.view().scanState());
+                assertEquals(Failure.CONTEXT_CHANGED, controller.view().failure());
+                assertFalse(controller.view().stale());
+                assertEquals(first, controller.retainedLiveReview().orElseThrow());
+                assertTrue(controller.view().actions().canMarkSelected());
+                assertEquals(original, controller.findingReport(key).orElseThrow());
+            }
+            controller.invalidateLiveCoverage(LEFT_AREA);
+            assertTrue(controller.retainedLiveReview().isEmpty());
+            assertTrue(controller.findingReport(key).isEmpty());
+        }
+    }
+
     @Test void livePublicationRechecksTheOsmRevisionInsideTheRasterLease() {
         var current = new java.util.concurrent.atomic.AtomicBoolean(true);
         var released = new java.util.concurrent.atomic.AtomicBoolean();
@@ -1217,6 +1254,12 @@ class HighwayReviewControllerTest {
     private void requestLive(Context clicked, ReviewRasterRegistration registration, Footprint nativeBounds,
             Set<ManagedTileAddress> eligible, Set<ManagedTileAddress> displayed, java.util.function.BooleanSupplier current,
             DataSet data, ReviewScanEvidence.Recording recording) {
+        requestLive(clicked, registration, nativeBounds, eligible, displayed, current, data, recording, current);
+    }
+
+    private void requestLive(Context clicked, ReviewRasterRegistration registration, Footprint nativeBounds,
+            Set<ManagedTileAddress> eligible, Set<ManagedTileAddress> displayed, java.util.function.BooleanSupplier current,
+            DataSet data, ReviewScanEvidence.Recording recording, java.util.function.BooleanSupplier publicationCurrent) {
         controller.requestLiveScan(clicked, registration, (context, lease, token) -> {
             var manifest = new java.util.HashMap<ManagedTileAddress, TileIdentity>();
             Area missing = nativeBounds.area();
@@ -1230,7 +1273,7 @@ class HighwayReviewControllerTest {
                     new Footprint(missing), empty(), empty(), empty(),
                     Optional.of(HighwayGapDetector.comparisonSupport(context.options())), List.of(),
                     eligible, manifest, "detached-live-revision");
-        }, current, current, data, recording);
+        }, current, publicationCurrent, data, recording);
     }
 
     private static byte[] blankPng() throws Exception {

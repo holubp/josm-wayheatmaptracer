@@ -133,7 +133,7 @@ public final class MissingHighwayGuiSmokeMain {
         LIVE_COVERAGE_HOLE_AND_MISSING_TILE, LIVE_NAVIGATION_MARKS_AND_RESCAN,
         LIVE_SCAN_WITHOUT_REQUESTS, LIVE_EDIT_LAYER_AND_HISTORY_UNCHANGED, LIVE_VERIFY_PREEXISTING_DOWNLOAD,
         LIVE_TRACE_SENSITIVITY_MANUAL_RESCAN, LIVE_OSM_EDIT_AND_UNDO_REQUIRE_RESCAN,
-        LIVE_FILTER_VISIBLE_FINDINGS_AND_FIT
+        LIVE_FILTER_VISIBLE_FINDINGS_AND_FIT, LIVE_REVIEW_SURVIVES_EDITS_AND_HIDING
     }
 
     private MissingHighwayGuiSmokeMain() { }
@@ -523,13 +523,14 @@ public final class MissingHighwayGuiSmokeMain {
                 require(!Files.exists(status), "Live review created a persistent status file");
                 require(api.unexpectedCalls.get() == 0, "Loopback API received an unexpected endpoint");
                 if (preexisting) {
+                    verifyRetainedReview(run, api, panel, imagery, map, dataset);
                     verifyUnassessedAndCancelledScan(api, imagery, map, panel);
                     writeLiveRequests(run, "live-preexisting", beforeFirstScan, afterFirstScan, beforeVerifiedScan, afterVerifiedScan,
                             Optional.empty(), Optional.empty());
                     passed(run, Check.LIVE_VERIFY_PREEXISTING_DOWNLOAD);
                 } else {
                     passed(run, Check.LIVE_EDIT_LAYER_AND_HISTORY_UNCHANGED);
-                    assertLiveEditInvalidation(run, panel, dataset);
+                    assertEditKeepsRevokedCoverageHidden(run, panel, dataset);
                     // This is a new, intentional mapper edit, made after the review-only assertions.
                     edt(() -> {
                         dataset.addPrimitive(new Node(new LatLon(LiveScene.MISSING.lat(), LiveScene.MISSING.lon())));
@@ -605,14 +606,89 @@ public final class MissingHighwayGuiSmokeMain {
         });
     }
 
-    private static void assertLiveEditInvalidation(Path run, HighwayReviewDialog panel, DataSet data)
+    private static void verifyRetainedReview(Path run, LiveMapApi api, HighwayReviewDialog panel,
+            ManagedHeatmapLayer imagery, MapView map, DataSet data) throws Exception {
+        var initial = edt(() -> rowTexts(panel));
+        var node = data.getPrimitiveById(LiveScene.STANDALONE_NODE_ID, OsmPrimitiveType.NODE);
+        var undo = UndoRedoHandler.getInstance();
+        var before = liveQueries(api);
+        edt(() -> {
+            rows(panel).setSelectionInterval(0, 1);
+            return null;
+        });
+        await("both findings selected", () -> rows(panel).getSelectedIndices().length == 2
+                && overlayColor(map, LiveScene.MISSING, Color.MAGENTA, 6)
+                && overlayColor(map, LiveScene.DEVIATION, Color.CYAN, 6));
+        edt(() -> { imagery.setVisible(false); return null; });
+        require(edt(() -> rowTexts(panel).equals(initial) && rows(panel).getSelectedIndices().length == 2
+                && overlayColor(map, LiveScene.MISSING, Color.MAGENTA, 6)
+                && overlayColor(map, LiveScene.DEVIATION, Color.CYAN, 6)),
+                "Hiding the heatmap must keep the selection and both highlighted findings");
+        click(panel, "Scan this view");
+        await("hidden layer cannot supply a new scan", () -> hasLabel(panel, "Show a managed Strava heatmap")
+                && rowTexts(panel).equals(initial) && !button(panel, "Cancel scan").isEnabled());
+        edt(() -> { imagery.setVisible(true); imagery.setOpacity(0); return null; });
+        require(edt(() -> rowTexts(panel).equals(initial)), "Zero opacity erased the previous scan");
+        edt(() -> { imagery.setOpacity(1); imagery.setVisible(true); return null; });
+        await("showing the heatmap keeps findings and clears the hidden-layer warning",
+                () -> rowTexts(panel).equals(initial) && !hasLabel(panel, "Show a managed Strava heatmap"));
+        clickRow(new Robot(), panel, row -> normalize(row).contains("missing way"));
+        await("single selected finding", () -> selected(panel, "Missing way") && button(panel, "Done").isEnabled());
+        edt(() -> { undo.add(new ChangePropertyCommand(node, "note", "Intentional mapper edit")); return null; });
+        await("edit flags the retained scan", () -> hasLabel(panel, "OSM data changed")
+                && rowTexts(panel).equals(initial) && selected(panel, "Missing way")
+                && overlayColor(map, LiveScene.MISSING, Color.MAGENTA, 6) && button(panel, "Done").isEnabled());
+        click(panel, "Next");
+        await("navigation after edit", () -> selected(panel, SUSPICIOUS_DEVIATIONS));
+        click(panel, "Previous");
+        await("return after edit", () -> selected(panel, "Missing way"));
+        click(panel, "Done");
+        selectAll(panel);
+        await("mark after edit", () -> rowTexts(panel).stream().anyMatch(row -> status(row, "Done")));
+        var marked = edt(() -> rowTexts(panel));
+        for (Runnable action : List.<Runnable>of(undo::undo, undo::redo, undo::undo)) {
+            edt(() -> { action.run(); return null; });
+            require(edt(() -> hasLabel(panel, "OSM data changed") && rowTexts(panel).equals(marked)),
+                    "Undo or Redo lost review findings or session marks");
+        }
+        require(before.equals(liveQueries(api)), "Browsing the previous scan made a network request");
+        settleLiveDisplay(imagery, map);
+        // Interrupt a replacement after verification, before any worker results can be installed.
+        var interrupted = new AtomicBoolean();
+        edt(() -> {
+            var progress = descendants(panel, javax.swing.JProgressBar.class).get(0);
+            progress.addPropertyChangeListener("string", event -> {
+                if ("Scanning: 0%".equals(event.getNewValue()) && interrupted.compareAndSet(false, true)) {
+                    imagery.setVisible(false);
+                }
+            });
+            button(panel, "Scan this view").doClick(0);
+            return null;
+        });
+        await("hide during replacement cancels only the pending scan", () -> interrupted.get()
+                && !button(panel, "Cancel scan").isEnabled() && hasLabel(panel, "Scan cancelled")
+                && hasLabel(panel, "OSM data changed") && rowTexts(panel).equals(marked));
+        edt(() -> { rows(panel).setSelectedIndex(0); return null; });
+        await("cancelled rescan retains inspection and marking", () -> button(panel, "Debug info").isEnabled()
+                && button(panel, "Ignore").isEnabled());
+        edt(() -> { imagery.setVisible(true); return null; });
+        settleLiveDisplay(imagery, map);
+        click(panel, "Scan this view");
+        await("fresh scan clears the edit notice and retains the mark", () -> !button(panel, "Cancel scan").isEnabled()
+                && !hasLabel(panel, "OSM data changed") && hasLabel(panel, "Scan complete")
+                && rowTexts(panel).equals(marked));
+        passed(run, Check.LIVE_REVIEW_SURVIVES_EDITS_AND_HIDING);
+    }
+
+    private static void assertEditKeepsRevokedCoverageHidden(Path run, HighwayReviewDialog panel, DataSet data)
             throws Exception {
         var node = data.getPrimitiveById(LiveScene.STANDALONE_NODE_ID, OsmPrimitiveType.NODE);
         edt(() -> {
             UndoRedoHandler.getInstance().add(new ChangePropertyCommand(node, "note", "Review stale after edit"));
             return null;
         });
-        await("OSM edit invalidates the previous result", () -> hasLabel(panel, "OSM data changed")
+        await("OSM edit cannot restore revoked findings", () -> hasLabel(panel, "OSM data changed")
+                && rowTexts(panel).stream().noneMatch(row -> normalize(row).contains("missing way") || deviationRow(row))
                 && !button(panel, "Done").isEnabled());
         click(panel, "Scan this view");
         await("manual scan completes after the edit",
@@ -622,7 +698,8 @@ public final class MissingHighwayGuiSmokeMain {
             UndoRedoHandler.getInstance().undo();
             return null;
         });
-        await("Undo invalidates the newer review result", () -> hasLabel(panel, "OSM data changed")
+        await("Undo cannot restore revoked findings", () -> hasLabel(panel, "OSM data changed")
+                && rowTexts(panel).stream().noneMatch(row -> normalize(row).contains("missing way") || deviationRow(row))
                 && !button(panel, "Done").isEnabled());
         passed(run, Check.LIVE_OSM_EDIT_AND_UNDO_REQUIRE_RESCAN);
     }

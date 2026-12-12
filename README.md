@@ -365,6 +365,12 @@ Select one area to mark it. **Ignore**,
 **Done**, and **To review** update geographic marks for the current session.
 The review leaves OSM data and Undo/Redo history intact.
 
+After a scan, you can hide the heatmap, edit the map, undo or redo edits,
+and keep working through the same list. Highlights and **Debug info** refer
+to the original scan. When **OSM data changed** appears, show the heatmap
+and click **Scan this view** to check your edits. Changing the data layer,
+heatmap source or scan settings requires a new scan.
+
 **Record a case for debugging.** In **Settings & details**, click **Start recording**
 before editing. Wait for **Recording**, then scan as many views as needed in the
 same OSM layer. Each attempt keeps its own footprint, thresholds, coverage,

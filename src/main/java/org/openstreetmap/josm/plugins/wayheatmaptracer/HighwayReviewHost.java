@@ -190,7 +190,7 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
                     else store.ready().thenRunAsync(task, worker);
                 }, this::postOwner, view -> {
                     dialog.update(view);
-                    if (recorder != null) recorder.refresh();
+                    if (liveMode) updateLiveControls();
                 });
         if (liveMode) recorder = new ReviewFieldRecorder(frame.mapView, dialog, services, this::captureLiveView,
                 layers::getEditLayer, controller::view, () -> reviewWorkerThread, worker, pluginVersion);
@@ -304,17 +304,23 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
         boolean optionsChanged = !options.equals(nextOptions);
         options = nextOptions;
         DataStamp stamp = watch == null ? DataStamp.INITIAL : watch.stamp.get();
-        boolean invalidScan = scanBinding != null && (!stillCurrent(scanBinding) || optionsChanged);
+        // Keep the original scan stamp for review. Verification and new scans still require
+        // a current visible display and an unchanged data revision, including at publication.
+        boolean keepReview = scanBinding != null && !optionsChanged && !layerChanged
+                && controller.retainedLiveReview().isPresent() && ownsCompletedReview(scanBinding, stamp);
+        boolean invalidScan = scanBinding != null && (optionsChanged || layerChanged
+                || (!keepReview || controller.view().actions().canCancelScan()) && !stillCurrent(scanBinding));
+        if (keepReview && invalidScan) controller.cancelScan();
         boolean invalidVerification = verification != null && (!stillCurrent(verification.binding())
                 || optionsChanged && verification.forScan());
-        if (layerChanged || !stamp.equals(observed) || invalidScan) {
+        if (layerChanged || !stamp.equals(observed) || invalidScan && !keepReview) {
             boolean osmChanged = !layerChanged && stamp.osm() != observed.osm();
             String change = layerChanged ? "edit-layer" : osmChanged ? "osm-data"
                     : optionsChanged ? "scan-settings" : "review-context";
             if (recorder != null && recorder.recording()) recorder.event("review-context-changed", Json.createObjectBuilder()
                     .add("osmRevision", stamp.osm()).add("downloadBoundsRevision", stamp.footprint())
                     .add("scanInvalidated", invalidScan).add("editLayerChanged", layerChanged).add("change", change));
-            if (scanBinding != null) {
+            if (invalidScan && !keepReview) {
                 if (osmChanged) liveNotice = tr("OSM data changed. Click Scan this view again.");
                 else if (optionsChanged && !layerChanged)
                     liveNotice = tr("Scan settings changed. Click Scan this view again.");
@@ -322,9 +328,13 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
             }
             revision++;
             observed = stamp;
-            scanBinding = null;
-            controller.setLiveContext(layer == null ? null : new Context(layer, Optional.empty(), EMPTY.downloaded(),
-                    revision, options, Set.of(), OsmProvenance.UNKNOWN));
+            if (!keepReview) {
+                scanBinding = null;
+                controller.setLiveContext(layer == null ? null : new Context(layer, Optional.empty(), EMPTY.downloaded(),
+                        revision, options, Set.of(), OsmProvenance.UNKNOWN));
+            } else {
+                liveNotice = "";
+            }
         }
         if (invalidVerification) {
             cancelVerification();
@@ -333,8 +343,23 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
         updateLiveControls();
     }
 
+    private boolean reviewLayerHidden() {
+        if (scanBinding == null || controller.retainedLiveReview().isEmpty()) return false;
+        var imagery = scanBinding.captured().imageryLayer();
+        return !imagery.isVisible() || imagery.getOpacity() <= 0;
+    }
+
     private void updateLiveControls() {
-        dialog.liveControls(liveMode, layer != null, verification != null, liveNotice,
+        String notice = liveNotice;
+        if (notice.isEmpty() && reviewLayerHidden()) {
+            notice = tr("Show a managed Strava heatmap layer before scanning.");
+        }
+        if (scanBinding != null && verification == null && !controller.view().actions().canCancelScan()
+                && controller.retainedLiveReview().filter(previous -> previous.osmRevision() != revision).isPresent()) {
+            notice = tr("OSM data changed. Showing previous findings. Scan this view to update.")
+                    + (notice.isEmpty() ? "" : " " + notice);
+        }
+        dialog.liveControls(liveMode, layer != null, verification != null, notice,
                 verification != null && verification.forScan(), scanBinding == null ? "" : scanCoverageDetail);
         if (recorder != null) recorder.refresh();
     }
@@ -345,6 +370,16 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
         if (recorder != null && currentSelectionUnchanged()) recorder.label();
     }
     @Override public void discardRecording() { if (recorder != null) recorder.confirmEnd(); }
+
+    private boolean ownsCompletedReview(LiveBinding binding, DataStamp stamp) {
+        try {
+            return !closed && binding.watch() == watch && binding.stamp().footprint() == stamp.footprint()
+                    && binding.apiEvent() == apiEvent.get() && binding.api().equals(services.verificationApiIdentity())
+                    && ReviewHostServices.ownsCompletedReview(frame.mapView, binding.captured());
+        } catch (RuntimeException unavailable) {
+            return false;
+        }
+    }
 
     private boolean stillCurrent(LiveBinding binding) {
         try {
@@ -377,7 +412,8 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
                     services.verificationApiIdentity());
         } catch (ReviewHostServices.LiveViewUnavailable unavailable) {
             recordException("display-unavailable", unavailable);
-            liveNotice = unavailable.getMessage();
+            // A hidden layer has a transient instruction, derived from visibility in updateLiveControls.
+            liveNotice = reviewLayerHidden() ? "" : unavailable.getMessage();
         } catch (RuntimeException unavailable) {
             recordException("display-capture-failed", unavailable);
             liveNotice = tr("The view could not be captured. Wait for the map to render, then try again.");

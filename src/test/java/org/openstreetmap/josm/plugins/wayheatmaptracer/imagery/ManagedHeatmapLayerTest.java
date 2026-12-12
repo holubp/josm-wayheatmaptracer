@@ -381,10 +381,15 @@ class ManagedHeatmapLayerTest {
         SwingUtilities.invokeAndWait(() -> {
             layer.setVisible(false);
             assertTrue(nativePaint.capture().isEmpty());
+            assertTrue(layer.ownsReviewSource(captured.get(), projection));
             layer.setVisible(true);
+            assertFalse(layer.isReviewDisplayCurrent(captured.get(), projection));
+            assertTrue(layer.ownsReviewSource(captured.get(), projection));
+            assertFalse(layer.ownsReviewSource(captured.get(), Projections.getProjectionByCode("EPSG:4326")));
             assertFalse(layer.isReviewDisplayCurrent(captured.get(), Projections.getProjectionByCode("EPSG:4326")));
             coordinator.updateActiveGeneration(new ManagedTileGeneration(GENERATION.value() + 1));
             coordinator.updateActiveGeneration(GENERATION);
+            assertFalse(layer.ownsReviewSource(captured.get(), projection));
             assertTrue(nativePaint.capture().isEmpty());
         });
         assertEquals(xs.length, coordinator.stats().transportExecutions());

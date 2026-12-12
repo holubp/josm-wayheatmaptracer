@@ -56,7 +56,7 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.TileRequest;
 public final class ManagedHeatmapLayer extends TMSLayer {
     private static final long MAX_REVIEW_VIEW_TILES = 4_096;
 
-    private final Object reviewIdentity = new Object();
+    private Object reviewIdentity = new Object();
     private long reviewRevision;
     // The painter and click are EDT-owned. TileSet.visitTiles may invoke its callbacks in parallel.
     private boolean offscreenPaint;
@@ -128,7 +128,7 @@ public final class ManagedHeatmapLayer extends TMSLayer {
     @Override
     public void displaySettingsChanged(TileSourceDisplaySettings.DisplaySettingsChangeEvent event) {
         mutateVisibleSource(() -> {
-            if ("displacement".equals(event.getChangedSetting())) reviewRevision++;
+            if ("displacement".equals(event.getChangedSetting())) invalidateReviewSource();
             super.displaySettingsChanged(event);
         });
     }
@@ -140,7 +140,7 @@ public final class ManagedHeatmapLayer extends TMSLayer {
     @Override
     public void clearTileCache() {
         mutateVisibleSource(() -> {
-            reviewRevision++;
+            invalidateReviewSource();
             List.copyOf(pending.values()).forEach(submission -> submission.cancellation().cancel());
             super.clearTileCache();
         });
@@ -364,19 +364,36 @@ public final class ManagedHeatmapLayer extends TMSLayer {
         }
     }
 
-    /** The frozen view may outlive pans/zooms, but remains owned by the same visible registered source. */
-    public boolean isReviewDisplayCurrent(ReviewDisplay display, Projection projection) {
+    private void invalidateReviewSource() {
+        reviewIdentity = new Object();
+        reviewRevision++;
+    }
+
+    /** A finished review may be inspected while hidden. This does not authorize reading imagery. */
+    public boolean ownsReviewSource(ReviewDisplay display, Projection projection) {
         requireReviewEdt();
         synchronized (sourceEpoch) {
-            return display.layerIdentity() == reviewIdentity && display.revision() == reviewRevision
-                && reviewSourceVisible() && ReviewRasterRegistration.supports(projection.toCode())
+            return display.layerIdentity() == reviewIdentity && reviewSourceCurrent()
+                && ReviewRasterRegistration.supports(projection.toCode())
                 && display.registration().equals(reviewRegistration(projection));
         }
     }
 
+    /** The frozen view may outlive pans/zooms, but remains owned by the same visible registered source. */
+    public boolean isReviewDisplayCurrent(ReviewDisplay display, Projection projection) {
+        requireReviewEdt();
+        synchronized (sourceEpoch) {
+            return display.revision() == reviewRevision && isVisible() && getOpacity() > 0
+                && ownsReviewSource(display, projection);
+        }
+    }
+
     private boolean reviewSourceVisible() {
-        return !destroyed && isVisible() && getOpacity() > 0 && source != null
-            && source.coordinator().isCurrent(source.stamp());
+        return isVisible() && getOpacity() > 0 && reviewSourceCurrent();
+    }
+
+    private boolean reviewSourceCurrent() {
+        return !destroyed && source != null && source.coordinator().isCurrent(source.stamp());
     }
 
     private ReviewRasterRegistration reviewRegistration(Projection projection) {

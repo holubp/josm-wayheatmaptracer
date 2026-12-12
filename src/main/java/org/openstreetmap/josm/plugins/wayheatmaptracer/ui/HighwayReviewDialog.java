@@ -789,7 +789,10 @@ public final class HighwayReviewDialog extends ToggleDialog {
         }
 
         private void updateStatus(View view) {
-            boolean inspectable = !view.stale() && (view.scanState() == ScanState.COMPLETE || view.scanState() == ScanState.PARTIAL);
+            boolean inspectable = !view.stale() && (view.scanState() == ScanState.COMPLETE
+                    || view.scanState() == ScanState.PARTIAL
+                    || live && !view.coverage().isEmpty() && (view.scanState() == ScanState.CANCELLED
+                            || view.scanState() == ScanState.FAILED));
             reasonFilter.setVisible(view.scanState() != ScanState.SCANNING || view.totalFindings() > 0);
             inspect.setEnabled(inspectable);
             debug.setEnabled(inspectable && view.selectedRows().size() == 1

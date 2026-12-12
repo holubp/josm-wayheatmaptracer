@@ -844,6 +844,50 @@ class HighwayGapDetectorTest {
         }
     }
 
+    @Test void shortTraceCanEndAcrossASharedRoadVertex() {
+        for (double direction : new double[] {1, -1}) {
+            Scene scene = new Scene(50, .5);
+            paintShortTrace(scene, -3.2, 3.2);
+            var unmapped = scene.scan(CASE_OPTIONS);
+            assertPortion(unmapped, Reason.MISSING_WAY, 5, 7);
+            double length = portions(unmapped).get(0).supportedLengthMetres();
+            scene.road(1, -18 * direction, .2, 2.55 * direction, .15);
+            scene.road(2, 2.59 * direction, .15, 20 * direction, 1.6);
+            assertPortion(scene.scan(CASE_OPTIONS), Reason.MISSING_WAY, 5, 7);
+            scene.roads.remove(1);
+            scene.road(2, 2.55 * direction, .15, 2.55 * direction, 15);
+            assertPortion(scene.scan(CASE_OPTIONS), Reason.MISSING_WAY, 5, 7);
+            scene.roads.remove(1);
+            scene.road(2, 20 * direction, 1.6, 2.55 * direction, .15);
+            assertMatchedShortTrace(scene, length);
+        }
+    }
+
+    @Test void mappedTraceWithASkippedCentreCanEndAcrossASharedRoadVertex() {
+        Scene scene = new Scene(55, .5, 15);
+        scene.paint(-4 * scene.pitch, -.1, 4 * scene.pitch, .1, (x, y) -> {
+            long column = Math.round(Math.abs(x) / scene.pitch);
+            return column == 0 || column == 4 ? 1 : .4;
+        });
+        var unmapped = scene.scan(CASE_OPTIONS);
+        assertPortion(unmapped, Reason.MISSING_WAY, 5, 6);
+        double vertex = 2.45 * scene.pitch;
+        scene.road(1, -15, .5, vertex, .5);
+        scene.road(1, vertex, .5, 15, .5 + (15 - vertex) * .2);
+        var observed = assertMatchedShortTrace(scene, portions(unmapped).get(0).supportedLengthMetres());
+        assertTrue(observed.stream().anyMatch(edge -> !edge.direct() && edge.edgeSupportedMetres() == 0
+                && edge.decision().equals("MATCHED")), observed::toString);
+    }
+
+    private static List<ReviewScanEvidence.RidgeEdge> assertMatchedShortTrace(Scene scene, double length) {
+        var recorded = new ArrayList<ReviewScanEvidence.RidgeEdge>();
+        var result = scene.scan(CASE_OPTIONS, new HighwayGapDetector(), recorded::add);
+        assertTrue(portions(result).isEmpty(), recorded::toString);
+        assertEquals(length, recorded.stream().filter(edge -> edge.direct() && edge.decision().equals("MATCHED"))
+                .mapToDouble(ReviewScanEvidence.RidgeEdge::edgeSupportedMetres).sum(), 1e-6, recorded::toString);
+        return recorded;
+    }
+
     @Test void alignedShortTraceHasFiniteRoadSupportInBothDirections() {
         var options = new ReviewScanOptions(5, 7);
         for (boolean split : new boolean[] {false, true}) {
