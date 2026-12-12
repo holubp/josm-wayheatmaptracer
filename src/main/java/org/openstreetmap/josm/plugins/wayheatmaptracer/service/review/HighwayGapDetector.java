@@ -424,8 +424,17 @@ public final class HighwayGapDetector {
         // Avoid spending ridge capacity on isolated flecks. The graph still
         // has to confirm continuation in the measured direction on both sides.
         boolean hasOppositeSupport(long x, long y) {
-            return supportedPair(x, y, 1, 0) || supportedPair(x, y, 0, 1)
-                    || supportedPair(x, y, 1, 1) || supportedPair(x, y, 1, -1);
+            if (supportedPair(x, y, 1, 0) || supportedPair(x, y, 0, 1)
+                    || supportedPair(x, y, 1, 1) || supportedPair(x, y, 1, -1)) return true;
+            // Where a thin line changes rows, one neighbour can be diagonal
+            // and the other axial. Require at least 135 degrees between them.
+            for (int sign = -1; sign <= 1; sign += 2) {
+                if (at(x + sign, y) >= traceMinimumPeak && (at(x - sign, y - 1) >= traceMinimumPeak
+                        || at(x - sign, y + 1) >= traceMinimumPeak)) return true;
+                if (at(x, y + sign) >= traceMinimumPeak && (at(x - 1, y - sign) >= traceMinimumPeak
+                        || at(x + 1, y - sign) >= traceMinimumPeak)) return true;
+            }
+            return false;
         }
 
         private boolean supportedPair(long x, long y, int dx, int dy) {
@@ -443,7 +452,15 @@ public final class HighwayGapDetector {
         }
 
         boolean directlySupports(RidgePoint a, RidgePoint b) {
-            return a.adjacent(b) && sample((a.x + b.x) / 2, (a.y + b.y) / 2) >= traceMinimumPeak;
+            if (!a.adjacent(b)) return false;
+            double mid = sample((a.x + b.x) / 2, (a.y + b.y) / 2);
+            if (mid >= traceMinimumPeak) return true;
+            // At a common pixel corner the two diagonal samples contribute
+            // only half their strength. The faint pass verifies the longer
+            // chain before these links can become measured evidence.
+            return (a.nativeFloor || b.nativeFloor) && mid >= traceMinimumPeak * .5
+                    && at(a.pixel.x, a.pixel.y) >= traceMinimumPeak
+                    && at(b.pixel.x, b.pixel.y) >= traceMinimumPeak;
         }
 
         ShoulderSupport shoulders(double x, double y, double nx, double ny, double pitch, double peak) {
@@ -479,13 +496,15 @@ public final class HighwayGapDetector {
         final double x, y, tx, ty, strength;
         final RidgePoint[] edges = new RidgePoint[2];
         final boolean needsContinuity;
+        final boolean nativeFloor;
         boolean visited;
 
         RidgePoint(Pixel pixel, double x, double y, double tx, double ty, double strength) {
-            this(pixel, x, y, tx, ty, strength, false);
+            this(pixel, x, y, tx, ty, strength, false, false);
         }
 
-        RidgePoint(Pixel pixel, double x, double y, double tx, double ty, double strength, boolean needsContinuity) {
+        RidgePoint(Pixel pixel, double x, double y, double tx, double ty, double strength,
+                boolean needsContinuity, boolean nativeFloor) {
             this.pixel = pixel;
             this.x = x;
             this.y = y;
@@ -493,6 +512,7 @@ public final class HighwayGapDetector {
             this.ty = ty;
             this.strength = strength;
             this.needsContinuity = needsContinuity;
+            this.nativeFloor = nativeFloor;
         }
 
         int side(RidgePoint other) {
@@ -560,13 +580,22 @@ public final class HighwayGapDetector {
             double separation = Math.hypot(xx - yy, 2 * xy);
             double curvature = (xx + yy - separation) * .5;
             double along = (xx + yy + separation) * .5;
-            if (!Double.isFinite(curvature) || curvature > -.024 || along < curvature * .48) return null;
+            if (!Double.isFinite(curvature) || curvature > -.024) return null;
+            // A one-cell diagonal has no axial neighbours. Its sampled Hessian
+            // looks like a spot even with a peak on both sides along the line.
+            // Admit only an unambiguous diagonal, still subject to the two
+            // shoulders and the two-step continuity check in each direction.
+            if (along < curvature * .48) {
+                if (!needsContinuity || l != 0 || r != 0 || u != 0 || d != 0
+                        || raster.supportedPair(x, y, 1, 1) == raster.supportedPair(x, y, 1, -1)) return null;
+            }
             double nx = xy, ny = curvature - xx;
             if (Math.abs(nx) + Math.abs(ny) < Math.abs(curvature - yy) + Math.abs(xy)) {
                 nx = curvature - yy;
                 ny = xy;
             }
             double norm = Math.hypot(nx, ny);
+            if (!(norm > 0)) return null;
             nx /= norm;
             ny /= norm;
             double offset = -((r - l) * nx + (d - u) * ny) / (2 * curvature);
@@ -578,7 +607,7 @@ public final class HighwayGapDetector {
             ShoulderSupport support = raster.shoulders(px, py, nx, ny, pitch, peak);
             if (support == ShoulderSupport.NONE) return null;
             return new RidgePoint(new Pixel(x, y), px, py, -ny, nx, peak,
-                    needsContinuity || support == ShoulderSupport.ONE_WEAK);
+                    needsContinuity || support == ShoulderSupport.ONE_WEAK, needsContinuity);
         }
 
         List<List<RidgePoint>> paths(Raster raster, Area assessed, CancellationToken token, ScanProgress progress) {
@@ -620,7 +649,10 @@ public final class HighwayGapDetector {
                 RidgePoint after = secondWitness(point, 1, raster);
                 // A short closed loop cannot reuse one observation on both sides.
                 if (before == null || after == null || before == after
-                        || before == point.edges[1] || after == point.edges[0]) unsupported.add(point);
+                        || before == point.edges[1] || after == point.edges[0]
+                        || (point.nativeFloor && needsLongerRun(point, raster) && !sustained(point, raster))) {
+                    unsupported.add(point);
+                }
             }
             // Decide against the same graph for all points, then disconnect failures together.
             for (RidgePoint point : unsupported) {
@@ -633,6 +665,33 @@ public final class HighwayGapDetector {
                     }
                 }
             }
+        }
+
+        private static boolean needsLongerRun(RidgePoint p, Raster raster) {
+            for (RidgePoint q : p.edges) {
+                if (raster.sample((p.x + q.x) / 2, (p.y + q.y) / 2) < raster.traceMinimumPeak) return true;
+            }
+            return false;
+        }
+
+        // Two samples on either side are enough for ordinary peaks. A row
+        // change at the very bottom of the display ramp needs a longer run:
+        // three times the usual four edges. Never count the same cycle twice.
+        private static boolean sustained(RidgePoint start, Raster raster) {
+            int steps = 0;
+            for (int direction = 0; direction < 2; direction++) {
+                RidgePoint p = start;
+                int side = direction;
+                while (p.edges[side] != null) {
+                    RidgePoint q = p.edges[side];
+                    if (!raster.directlySupports(p, q)) break;
+                    if (++steps >= 12) return true;
+                    if (q == start) return false;
+                    side = 1 - q.side(p);
+                    p = q;
+                }
+            }
+            return false;
         }
 
         private static RidgePoint secondWitness(RidgePoint point, int side, Raster raster) {

@@ -111,6 +111,42 @@ class HighwayGapDetectorTest {
         assertTrue(faint.get(0).supportedLengthMetres() > 50);
     }
 
+    @Test void faintOnePixelBendSurvivesChangesOfPixelRowButNotBlankGaps() {
+        var options = new ReviewScanOptions(10, 7, ReviewScanOptions.TraceSensitivity.FAINT_CONTINUOUS);
+        for (boolean broken : List.of(false, true)) {
+            Scene scene = indexedTrace("gray", 0, false);
+            for (var entry : scene.tiles.entrySet()) {
+                int left = (entry.getKey().x() - scene.tileX) * Scene.TILE;
+                int top = (entry.getKey().y() - scene.tileY) * Scene.TILE;
+                for (int x = -24; x <= 24; x++) {
+                    if (broken && Math.floorMod(x, 6) == 0) continue;
+                    int y = (int) Math.round(5 * Math.sin(x / 8.0));
+                    if (x >= left && x < left + Scene.TILE && y >= top && y < top + Scene.TILE) {
+                        entry.getValue().getRaster().setSample(x - left, y - top, 0, 36);
+                    }
+                }
+            }
+            assertTrue(portions(scene.scan(new ReviewScanOptions(10, 7))).isEmpty());
+            var hits = portions(scene.scan(options));
+            if (broken) {
+                assertTrue(hits.isEmpty(), "Short marks separated by empty columns must stay separate");
+            } else {
+                assertEquals(1, hits.size());
+                assertTrue(hits.get(0).supportedLengthMetres() > 60);
+                scene.road(1, -48, 0, 48, 0);
+                assertTrue(portions(scene.scan(new ReviewScanOptions(10, 10, options.traceSensitivity()))).isEmpty());
+            }
+        }
+    }
+
+    @Test void shortRunsOfCornerTouchingPixelsDoNotEstablishAWeakLine() {
+        Scene scene = indexedTrace("gray", 0, false);
+        var tile = scene.tiles.get(new ManagedTileAddress("all", "gray", scene.zoom, scene.tileX, scene.tileY));
+        // Ten dim points touching at their corners without a longer continuation.
+        for (int i = 0; i < 10; i++) tile.getRaster().setSample(3 + i, 3 + i, 0, 36);
+        assertTrue(portions(scene.scan(CASE_OPTIONS)).isEmpty());
+    }
+
     @Test void continuousCircuitsStayClosedAcrossPixelPhasesAndTileCorners() {
         for (double width : new double[]{1, 2, 3}) {
             for (double phase : new double[]{0, .25, .5}) {
