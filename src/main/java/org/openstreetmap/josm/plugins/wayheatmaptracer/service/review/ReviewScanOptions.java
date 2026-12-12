@@ -6,8 +6,8 @@ import java.util.Objects;
 public record ReviewScanOptions(double minimumOutsideLengthMetres, double highwayToleranceMetres,
         TraceSensitivity traceSensitivity) {
     public enum TraceSensitivity {
-        STANDARD("Standard", "ridge-standard-018-v1", .18, .15),
-        FAINT_CONTINUOUS("Faint continuous traces", "ridge-faint-continuity-v2", .16, .075);
+        STANDARD("Standard", "ridge-standard-018-v2", .18, .15),
+        FAINT_CONTINUOUS("Faint continuous traces", "ridge-faint-continuity-v3", .16, .075);
 
         private final String label;
         private final String policyId;

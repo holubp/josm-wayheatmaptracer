@@ -34,6 +34,7 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewArea
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanInput.ComparisonSupport;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanInput.Footprint;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanInput.HighwaySegment;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanInput.ScanSource;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanInput.TileIdentity;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanResult.Coverage;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanResult.RidgeDecision;
@@ -133,7 +134,7 @@ public final class HighwayGapDetector {
         }
 
         Frame frame = new Frame(input.source().zoom());
-        Raster raster = new Raster(frame, coverage.available, input.source().palette(), reader, token,
+        Raster raster = new Raster(frame, coverage.available, input.source(), reader, token,
                 cachedTiles, input.options().traceSensitivity());
         List<ManagedTileAddress> addresses = input.tileManifest().keySet().stream()
                 .sorted(Comparator.comparingInt(ManagedTileAddress::y).thenComparingInt(ManagedTileAddress::x)).toList();
@@ -330,29 +331,32 @@ public final class HighwayGapDetector {
     }
 
     private record Pixel(long x, long y) { }
+    private record ScalarTile(byte[] values, boolean calibrated) { }
 
     /** Scan-local cache of one byte of semantic scalar intensity per native source pixel. */
     private static final class Raster {
         private final Frame frame;
         private final Area available;
-        private final String palette;
+        private final ScanSource source;
         private final PreparedRasterReader reader;
         private final CancellationToken token;
         private final int capacity;
         private final double traceMinimumPeak;
+        private final ReviewScanOptions.TraceSensitivity sensitivity;
         private final double corroboratedDip;
         private final Map<Pixel, TileIdentity> sources = new HashMap<>();
-        private final LinkedHashMap<Pixel, byte[]> tiles = new LinkedHashMap<>(16, .75f, true);
+        private final LinkedHashMap<Pixel, ScalarTile> tiles = new LinkedHashMap<>(16, .75f, true);
 
-        Raster(Frame frame, Area available, String palette, PreparedRasterReader reader, CancellationToken token,
+        Raster(Frame frame, Area available, ScanSource source, PreparedRasterReader reader, CancellationToken token,
                 int capacity, ReviewScanOptions.TraceSensitivity sensitivity) {
             this.frame = frame;
             this.available = available;
-            this.palette = palette;
+            this.source = source;
             this.reader = reader;
             this.token = token;
             this.capacity = capacity;
             this.traceMinimumPeak = sensitivity.minimumPeak;
+            this.sensitivity = sensitivity;
             this.corroboratedDip = sensitivity.corroboratedDip;
         }
 
@@ -373,8 +377,8 @@ public final class HighwayGapDetector {
             return image;
         }
 
-        byte[] tile(Pixel key) {
-            byte[] tile = tiles.get(key);
+        ScalarTile tile(Pixel key) {
+            ScalarTile tile = tiles.get(key);
             if (tile != null) return tile;
             TileIdentity identity = sources.get(key);
             if (identity == null) return null;
@@ -384,27 +388,44 @@ public final class HighwayGapDetector {
             return tile;
         }
 
-        private byte[] scalar(BufferedImage image) {
+        private ScalarTile scalar(BufferedImage image) {
             byte[] tile = new byte[TILE * TILE];
             int[] row = new int[TILE];
+            byte[] levels = ReviewPalette.levels(source, image, sensitivity);
             for (int y = 0; y < TILE; y++) {
                 check(token);
+                if (levels != null) {
+                    image.getRaster().getSamples(0, y, TILE, 1, 0, row);
+                    for (int x = 0; x < TILE; x++) tile[y * TILE + x] = levels[row[x]];
+                    continue;
+                }
                 image.getRGB(0, y, TILE, 1, row, 0, TILE);
                 for (int x = 0; x < TILE; x++) {
                     int argb = row[x];
                     if ((argb >>> 24) == 0 || (argb & 0xffffff) == 0) continue;
-                    double intensity = ManagedModernPreviewSource.scalarIntensity(argb, palette,
+                    double intensity = ManagedModernPreviewSource.scalarIntensity(argb, source.palette(),
                             IntensitySamplingMode.COLOR_MAPPING);
                     tile[y * TILE + x] = (byte) Math.round(255 * intensity);
                 }
             }
-            return tile;
+            return new ScalarTile(tile, levels != null);
         }
 
         double at(long x, long y) {
-            byte[] tile = tile(new Pixel(Math.floorDiv(x, TILE), Math.floorDiv(y, TILE)));
+            ScalarTile tile = tile(new Pixel(Math.floorDiv(x, TILE), Math.floorDiv(y, TILE)));
             return tile == null ? Double.NaN
-                    : (tile[Math.floorMod(y, TILE) * TILE + Math.floorMod(x, TILE)] & 255) / 255.0;
+                    : (tile.values[Math.floorMod(y, TILE) * TILE + Math.floorMod(x, TILE)] & 255) / 255.0;
+        }
+
+        // Avoid spending ridge capacity on isolated flecks. The graph still
+        // has to confirm continuation in the measured direction on both sides.
+        boolean hasOppositeSupport(long x, long y) {
+            return supportedPair(x, y, 1, 0) || supportedPair(x, y, 0, 1)
+                    || supportedPair(x, y, 1, 1) || supportedPair(x, y, 1, -1);
+        }
+
+        private boolean supportedPair(long x, long y, int dx, int dy) {
+            return at(x - dx, y - dy) >= traceMinimumPeak && at(x + dx, y + dy) >= traceMinimumPeak;
         }
 
         // World coordinates are pixel boundaries; the scalar samples live at index + 0.5.
@@ -493,7 +514,7 @@ public final class HighwayGapDetector {
                 check(token);
                 if (!assessed.intersects(raster.frame.tileBounds(address))) continue;
                 // Keep the owning tile while sampling its neighbours through the cache.
-                byte[] tile = raster.tile(new Pixel(address.x(), address.y()));
+                ScalarTile tile = raster.tile(new Pixel(address.x(), address.y()));
                 if (tile == null) continue;
                 long left = address.x() * (long) TILE, top = address.y() * (long) TILE;
                 for (int y = 0; y < TILE; y++) {
@@ -501,10 +522,13 @@ public final class HighwayGapDetector {
                     progress.update(10, 65, (long) tileIndex * TILE + y, totalRows);
                     double pitch = raster.frame.pitch(top + y + .5);
                     for (int x = 0; x < TILE; x++) {
-                        double centre = (tile[y * TILE + x] & 255) / 255.0;
+                        int strength = tile.values[y * TILE + x] & 255;
+                        double centre = strength / 255.0;
                         if (centre < raster.traceMinimumPeak || !assessed.contains(raster.frame.lon(left + x + .5),
                                 raster.frame.lat(top + y + .5))) continue;
-                        RidgePoint point = measure(raster, left + x, top + y, pitch, centre);
+                        boolean weak = tile.calibrated && strength == ReviewPalette.FAINT_FLOOR;
+                        if (weak && !raster.hasOppositeSupport(left + x, top + y)) continue;
+                        RidgePoint point = measure(raster, left + x, top + y, pitch, centre, weak);
                         if (point != null && assessed.contains(raster.frame.lon(point.x), raster.frame.lat(point.y))) {
                             if (graph.ordered.size() + graph.provisional.size() == MAX_CENTRES) throw new CapacityExceeded();
                             if (point.needsContinuity) {
@@ -521,7 +545,8 @@ public final class HighwayGapDetector {
         }
 
         // The most negative Hessian direction is transverse to a ridge. A local quadratic locates its centre.
-        private static RidgePoint measure(Raster raster, long x, long y, double pitch, double centre) {
+        private static RidgePoint measure(Raster raster, long x, long y, double pitch, double centre,
+                boolean needsContinuity) {
             if (!raster.frame.containsSegment(raster.available, x - .5, y - .5, x + 1.5, y + 1.5)) return null;
             double l = raster.at(x - 1, y), r = raster.at(x + 1, y);
             double u = raster.at(x, y - 1), d = raster.at(x, y + 1);
@@ -548,7 +573,8 @@ public final class HighwayGapDetector {
             double peak = Math.max(centre, raster.sample(px, py));
             ShoulderSupport support = raster.shoulders(px, py, nx, ny, pitch, peak);
             if (support == ShoulderSupport.NONE) return null;
-            return new RidgePoint(new Pixel(x, y), px, py, -ny, nx, peak, support == ShoulderSupport.ONE_WEAK);
+            return new RidgePoint(new Pixel(x, y), px, py, -ny, nx, peak,
+                    needsContinuity || support == ShoulderSupport.ONE_WEAK);
         }
 
         List<List<RidgePoint>> paths(Raster raster, Area assessed, CancellationToken token, ScanProgress progress) {
@@ -1038,8 +1064,48 @@ public final class HighwayGapDetector {
             edges.set(i, edge.withRoad(road));
             if (!edge.direct) left = i + 1;
         }
+        matchShortStrand(edges, stations[edges.size()], options);
         matchSharedRoadVertices(edges, options, token);
         return edges;
+    }
+
+    // At native zoom a step of one pixel can rotate an individual edge past
+    // the direction threshold. Use the whole short strand only when it moves
+    // forward along one finite road, including both ends. Never span a gap,
+    // a road join or a deviation larger than the native sampling allowance.
+    private static void matchShortStrand(List<RidgeEdge> edges, double length, ReviewScanOptions options) {
+        if (length > 2 * MIN_COMPARISON_OVERLAP_METRES || edges.size() < 2) return;
+        Road witness = null;
+        boolean incomplete = false;
+        for (RidgeEdge edge : edges) {
+            if (!edge.direct) return;
+            if (edge.road == null) {
+                incomplete = true;
+            } else {
+                if (witness != null && edge.road.road != witness) return;
+                witness = edge.road.road;
+            }
+        }
+        if (!incomplete || witness == null) return;
+        RidgePoint first = edges.get(0).a, last = edges.get(edges.size() - 1).b;
+        double advance = witness.position(last.x, last.y) - witness.position(first.x, first.y);
+        double pitch = edges.get(0).pitch;
+        if (Math.abs(advance) * witness.length * pitch < ROAD_DIRECTION * length) return;
+        double margin = Math.min(1.5, Math.min(2, options.highwayToleranceMetres()) / pitch);
+        for (RidgeEdge edge : edges) {
+            double from = witness.position(edge.a.x, edge.a.y), to = witness.position(edge.b.x, edge.b.y);
+            if ((to - from) * advance <= 0 || from < 0 || from > 1 || to < 0 || to > 1
+                    || Math.abs(witness.lateralDistance(edge.a.x, edge.a.y)) > margin
+                    || Math.abs(witness.lateralDistance(edge.b.x, edge.b.y)) > margin) return;
+        }
+        double chord = Math.hypot(last.x - first.x, last.y - first.y);
+        for (int i = 0; i < edges.size(); i++) {
+            RidgeEdge edge = edges.get(i);
+            if (edge.road == null) {
+                edges.set(i, edge.withRoad(witness.hit(edge.x, edge.y, (last.x - first.x) / chord,
+                        (last.y - first.y) / chord, ROAD_DIRECTION)));
+            }
+        }
     }
 
     private static void matchSharedRoadVertices(List<RidgeEdge> edges, ReviewScanOptions options, CancellationToken token) {

@@ -117,6 +117,18 @@ class HeatmapFixtureArchiveTest {
     }
 
     @Test
+    void managedAlignmentStillUsesTheRenderedPaletteForIndividualColours() {
+        for (var sample : Map.of("hot", 0xffffff, "gray", 0x4b699d, "blue", 0xffffff,
+                "purple", 0xf7f4ff, "bluered", 0xff0f1d).entrySet()) {
+            int rgb = sample.getValue();
+            assertEquals(RenderedHeatmapSampler.normalizedColorIntensity(
+                            rgb >>> 16, (rgb >>> 8) & 255, rgb & 255, sample.getKey()),
+                    ManagedModernPreviewSource.scalarIntensity(0xff000000 | rgb, sample.getKey(),
+                            IntensitySamplingMode.COLOR_MAPPING), sample.getKey());
+        }
+    }
+
+    @Test
     void paletteSpecificIntensityOrderingMatchesExpectedCenters() {
         double hotWhite = RenderedHeatmapSampler.colorIntensity(255, 255, 255, "hot");
         double hotYellow = RenderedHeatmapSampler.colorIntensity(255, 255, 0, "hot");

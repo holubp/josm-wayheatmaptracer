@@ -395,6 +395,16 @@ and behind show the same line. The minimum length still applies.
 Broken marks, broad glow and ground without usable imagery may still yield no
 finding. The faint setting can find more areas to review.
 
+On recognised Strava tiles, the scanner reads the order of the colours in
+the original PNG. With the same imagery, coverage and settings, a trace
+should give the same finding in Hot, Blue-red, Purple, Blue and Gray.
+Blue-red hides the faintest band, so the scanner leaves that band out in
+all five schemes. Faint uses the weakest shared band only where a line
+continues on both sides. Very thin diagonal traces can still be missed
+where pixels touch only at their corners. Other image formats and
+unrecognised palettes still use the rendered colours. Scanning uses only
+the selected layer. This change does not affect way alignment.
+
 To compare two similar places, pan each one to the centre of the map and
 click **Explain map centre**. The last scan reports the local coverage and,
 where available, the nearest measured stretch within 5 m. It distinguishes a

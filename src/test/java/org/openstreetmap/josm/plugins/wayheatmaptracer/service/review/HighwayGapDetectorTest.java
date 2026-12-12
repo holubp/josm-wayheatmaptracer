@@ -3,12 +3,14 @@ package org.openstreetmap.josm.plugins.wayheatmaptracer.service.review;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.awt.geom.Area;
 import java.awt.geom.Rectangle2D;
 import java.awt.image.BufferedImage;
+import java.awt.image.IndexColorModel;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -34,6 +36,144 @@ class HighwayGapDetectorTest {
     private static final ReviewScanOptions CASE_OPTIONS = new ReviewScanOptions(5, 7,
             ReviewScanOptions.TraceSensitivity.FAINT_CONTINUOUS);
     private static final double DIM = 45.0 / 255;
+
+    @Test void nativeColoursReportTheSameUnmappedTraceAndExcludeTheSameMappedTrace() {
+        for (var sensitivity : ReviewScanOptions.TraceSensitivity.values()) {
+            var options = new ReviewScanOptions(25, 7, sensitivity);
+            List<ReviewArea.GeographicPoint> reference = null;
+            for (String colour : List.of("hot", "bluered", "purple", "blue", "gray")) {
+                Scene scene = indexedTrace(colour, 255, false);
+                var hits = portions(scene.scan(options));
+                assertEquals(1, hits.size(), colour);
+                assertEquals(Reason.MISSING_WAY, hits.get(0).reason());
+                if (reference == null) reference = hits.get(0).points();
+                assertEquals(reference, hits.get(0).points(), colour);
+                scene.road(1, -45, 2, 45, 2);
+                assertTrue(portions(scene.scan(options)).isEmpty(), colour);
+            }
+        }
+    }
+
+    @Test void lowestDisplayBandDoesNotBecomeASeparatePurpleRoad() {
+        for (String colour : List.of("purple", "blue", "gray", "hot", "bluered")) {
+            var scene = indexedTrace(colour, 22, false);
+            assertTrue(portions(scene.scan(CASE_OPTIONS)).isEmpty(), colour);
+        }
+    }
+
+    @Test void weakContinuousLineRequiresFaintAcrossTheFullAndCroppedRamps() {
+        for (String colour : List.of("hot", "bluered", "purple", "blue", "gray")) {
+            var scene = indexedTrace(colour, 50, false);
+            assertTrue(portions(scene.scan(new ReviewScanOptions(25, 7))).isEmpty(), colour);
+            var faint = portions(scene.scan(new ReviewScanOptions(25, 7,
+                    ReviewScanOptions.TraceSensitivity.FAINT_CONTINUOUS)));
+            assertEquals(1, faint.size(), colour);
+            assertTrue(faint.get(0).supportedLengthMetres() > 50, colour);
+        }
+    }
+
+    @Test void firstSharedBandNeedsLongitudinalSupportInFaintMode() {
+        for (String colour : List.of("hot", "bluered", "purple", "blue", "gray")) {
+            Scene continuous = indexedTrace(colour, 36, false);
+            assertTrue(portions(continuous.scan(new ReviewScanOptions(5, 7))).isEmpty());
+            assertEquals(1, portions(continuous.scan(CASE_OPTIONS)).size(), colour);
+
+            Scene fragments = indexedTrace(colour, 36, false);
+            // Five consecutive pixels span more than 5 m at z15, but do not
+            // corroborate enough of the weakest band to establish a 5 m line.
+            for (var entry : fragments.tiles.entrySet()) {
+                var raster = entry.getValue().getRaster();
+                for (int x = 0; x < Scene.TILE; x++) {
+                    if (Math.floorMod(entry.getKey().x() * Scene.TILE + x, 9) >= 5) raster.setSample(x, 0, 0, 0);
+                }
+            }
+            assertTrue(portions(fragments.scan(CASE_OPTIONS)).isEmpty(), colour);
+        }
+    }
+
+    @Test void firstSharedBandCanFollowAnObliqueLineAcrossTileCorners() {
+        Scene scene = indexedTrace("hot", 0, false);
+        for (var entry : scene.tiles.entrySet()) {
+            int left = (entry.getKey().x() - scene.tileX) * Scene.TILE;
+            int top = (entry.getKey().y() - scene.tileY) * Scene.TILE;
+            // Two neighbouring rows across a diagonal keep its midpoint supported.
+            for (int x = -16; x <= 16; x++) {
+                for (int y = x - 1; y <= x; y++) {
+                    if (x >= left && x < left + Scene.TILE && y >= top && y < top + Scene.TILE) {
+                        entry.getValue().getRaster().setSample(x - left, y - top, 0, 36);
+                    }
+                }
+            }
+        }
+        assertTrue(portions(scene.scan(new ReviewScanOptions(5, 7))).isEmpty());
+        var faint = portions(scene.scan(CASE_OPTIONS));
+        assertEquals(1, faint.size());
+        assertTrue(faint.get(0).supportedLengthMetres() > 50);
+    }
+
+    @Test void indexedCalibrationIsRestrictedToTheExpectedSourceAndPalette() {
+        BufferedImage hot = indexedTrace("hot", 255, false).tiles.values().iterator().next();
+        var standard = ReviewScanOptions.TraceSensitivity.STANDARD;
+        assertNull(ReviewPalette.levels(Scene.source(15), hot, standard));
+        var strava = new ReviewScanInput.FeatureScope("strava", "global-heatmap", "all");
+        var generation = new ManagedTileGeneration(1);
+        assertNull(ReviewPalette.levels(new ScanSource(strava, generation, "blue", 15), hot, standard));
+        var source = new ScanSource(strava, generation, "hot", 15);
+        byte[] levels = ReviewPalette.levels(source, hot, standard);
+        assertNotNull(levels);
+        assertEquals(0, levels[0]);
+        assertEquals(255, Byte.toUnsignedInt(levels[255]));
+        for (int i = 1; i < levels.length; i++) {
+            assertTrue(Byte.toUnsignedInt(levels[i]) >= Byte.toUnsignedInt(levels[i - 1]));
+        }
+    }
+
+    @Test void unknownIndexedImageStillUsesTheRenderedColour() {
+        // A white line can be stored at a low index in an arbitrary PNG.
+        assertEquals(1, portions(indexedTrace("hot", 22, true).scan(CASE_OPTIONS)).size());
+    }
+
+    // Generated PNG-style ramps and a single strand crossing a tile boundary at native z15.
+    private static Scene indexedTrace(String colour, int level, boolean reordered) {
+        Scene scene = new Scene(50, .5, 15);
+        scene.nativeColour = colour;
+        int offset = colour.equals("bluered") ? 25 : 0;
+        int[] anchors = switch (colour) {
+            case "hot" -> new int[] {0x310026, 0xffffff};
+            case "blue" -> new int[] {0x10004b, 0xffffff};
+            case "gray" -> new int[] {0xc7d5a4, 0x4b699d};
+            case "purple" -> new int[] {0x1e006f, 0xf7f4ff};
+            case "bluered" -> new int[] {0xcbeff9, 0xff0f1d};
+            default -> throw new IllegalArgumentException(colour);
+        };
+        int[] ramp = new int[256];
+        int last = 255 - offset;
+        double crop = offset == 0 ? 0 : .6;
+        for (int i = 0; i <= last; i++) {
+            int alpha = (int) Math.round(255 * Math.pow(Math.max(0, i - crop) / (last - crop), .2));
+            ramp[i] = alpha << 24;
+            for (int shift : new int[] {0, 8, 16}) {
+                int lo = (anchors[0] >> shift) & 255, hi = (anchors[1] >> shift) & 255;
+                ramp[i] |= (lo + (hi - lo) * i / last) << shift;
+            }
+        }
+        if (reordered) ramp[22] = 0xffffffff;
+        var model = new IndexColorModel(8, 256, ramp, 0, true, 0, java.awt.image.DataBuffer.TYPE_BYTE);
+        scene.tiles.clear();
+        for (int y = scene.tileY - 1; y <= scene.tileY; y++) {
+            for (int x = scene.tileX - 1; x <= scene.tileX; x++) {
+                var tile = new BufferedImage(Scene.TILE, Scene.TILE, BufferedImage.TYPE_BYTE_INDEXED, model);
+                if (y == scene.tileY) {
+                    for (int i = 0; i < 24; i++) {
+                        tile.getRaster().setSample(x == scene.tileX ? i : Scene.TILE - 1 - i, 0, 0,
+                                Math.max(0, level - offset));
+                    }
+                }
+                scene.tiles.put(new ManagedTileAddress("all", colour, scene.zoom, x, y), tile);
+            }
+        }
+        return scene;
+    }
 
     @Test void continuousDimStraightAndBendAreReportableAtTwoNativePitches() {
         for (int zoom : new int[] {15, 16}) {
@@ -459,6 +599,36 @@ class HighwayGapDetectorTest {
         Scene shifted = displaced(30, 9);
         shifted.ridge(-16, -4.5, 16, -4.5, .52, 1.1);
         assertPortion(shifted.scan(), Reason.MISSING_WAY, 24, 35);
+    }
+
+    @Test void shortPixelStaircaseNeedsACompleteAlignedRoadWitness() {
+        for (double direction : new double[] {1, -1}) {
+            var options = new ReviewScanOptions(5, 7);
+            Scene scene = new Scene(50, 0, 15);
+            // The first step is oblique at native pitch. The detector places
+            // its first centre 2.24 m north of the origin and the rest near 0.
+            scene.ridge(-3.5, 1.2, -2.2, 0, .95, 1.5);
+            scene.ridge(-2.2, 0, 3.5, 0, .95, 1.5);
+            assertPortion(scene.scan(options), Reason.MISSING_WAY, 6, 9);
+            scene.road(1, 0, -15, 0, 15);
+            assertPortion(scene.scan(options), Reason.MISSING_WAY, 6, 9);
+            scene.roads.clear();
+            scene.road(2, -2 * direction, 0, 2 * direction, 0);
+            assertPortion(scene.scan(options), Reason.MISSING_WAY, 6, 9);
+            scene.roads.clear();
+            scene.road(3, -15 * direction, 0, 15 * direction, 0);
+            assertPortion(scene.scan(options), Reason.MISSING_WAY, 6, 9);
+            scene.roads.clear();
+            // This road covers the entire short strand within two metres.
+            scene.road(4, -15 * direction, .5, 15 * direction, .5);
+            assertPortion(scene.scan(new ReviewScanOptions(5, 1)), Reason.MISSING_WAY, 6, 9);
+            var observed = new ArrayList<ReviewScanEvidence.RidgeEdge>();
+            var result = scene.scan(options, new HighwayGapDetector(), observed::add);
+            assertTrue(portions(result).isEmpty());
+            assertTrue(observed.stream().anyMatch(edge -> edge.decision().equals("MATCHED")));
+            assertTrue(observed.stream().filter(edge -> edge.decision().equals("MATCHED"))
+                    .allMatch(edge -> edge.direct() && edge.road() != null && edge.road().wayId() == 4));
+        }
     }
 
     @Test void alignedShortTraceHasFiniteRoadSupportInBothDirections() {
@@ -1069,6 +1239,7 @@ class HighwayGapDetectorTest {
         int readCalls;
         int unpreparedTiles;
         boolean extraTilesPrepared;
+        String nativeColour;
 
         Scene(double latitude, double pixelPhase) {
             this(latitude, pixelPhase, 17);
@@ -1144,7 +1315,9 @@ class HighwayGapDetectorTest {
 
         ReviewScanResult scan(ReviewScanOptions options, HighwayGapDetector detector,
                 java.util.function.Consumer<ReviewScanEvidence.RidgeEdge> evidence) {
-            ScanSource source = source(zoom);
+            ScanSource source = nativeColour == null ? source(zoom) : new ScanSource(
+                    new ReviewScanInput.FeatureScope("strava", "global-heatmap", "all"),
+                    new ManagedTileGeneration(1), nativeColour, zoom);
             Area downloaded = box(-72, -69, 72, 69);
             downloaded.subtract(hole);
             Area unknownImagery = new Area();
