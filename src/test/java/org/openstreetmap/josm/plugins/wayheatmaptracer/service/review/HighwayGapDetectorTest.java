@@ -111,6 +111,139 @@ class HighwayGapDetectorTest {
         assertTrue(faint.get(0).supportedLengthMetres() > 50);
     }
 
+    @Test void continuousCircuitsStayClosedAcrossPixelPhasesAndTileCorners() {
+        for (double width : new double[]{1, 2, 3}) {
+            for (double phase : new double[]{0, .25, .5}) {
+                var scene = circuit(width, phase, false);
+                for (var sensitivity : ReviewScanOptions.TraceSensitivity.values()) {
+                    var parts = portions(scene.scan(new ReviewScanOptions(25, 7, sensitivity)));
+                    String context = "width " + width + " phase " + phase + " " + sensitivity;
+                    assertEquals(1, parts.size(), context);
+                    var points = parts.get(0).points();
+                    assertEquals(points.get(0), points.get(points.size() - 1), context);
+                    assertEquals(2 * Math.PI * 40, parts.get(0).supportedLengthMetres(), 10, context);
+                }
+            }
+        }
+    }
+
+    @Test void shortFragmentsAlongOneMappedHighwayDoNotBecomeAMissingWay() {
+        var scene = new Scene(55, .5, 15);
+        // Two isolated hot spots interrupt centre extraction. The remaining
+        // one-, two- and one-edge fragments all sit on the same road.
+        scene.paint(-5 * scene.pitch, -.1, 5 * scene.pitch, .1, (x, y) -> {
+            long column = Math.round(Math.abs(x) / scene.pitch);
+            return column == 2 || column == 5 ? 1 : .4;
+        });
+        scene.road(1, -25, 0, 25, 0);
+        var observed = new ArrayList<ReviewScanEvidence.RidgeEdge>();
+        var result = scene.scan(new ReviewScanOptions(5, 7), new HighwayGapDetector(), observed::add);
+        assertTrue(observed.stream().filter(ReviewScanEvidence.RidgeEdge::direct)
+                .mapToDouble(ReviewScanEvidence.RidgeEdge::edgeSupportedMetres).sum() >= 5, observed::toString);
+        assertTrue(result.areas().isEmpty(), observed::toString);
+    }
+
+    @Test void aMappedRidgeWithAMissingCentreIsStillExplainedByTheRoad() {
+        var scene = new Scene(55, .5, 15);
+        scene.paint(-4 * scene.pitch, -.1, 4 * scene.pitch, .1, (x, y) -> {
+            long column = Math.round(Math.abs(x) / scene.pitch);
+            return column == 0 || column == 4 ? 1 : .4;
+        });
+        var options = new ReviewScanOptions(5, 7);
+        assertPortion(scene.scan(options), Reason.MISSING_WAY, 5, 6);
+        scene.road(1, -25, 0, 25, 0);
+        assertTrue(portions(scene.scan(options)).isEmpty(), "one highway covers both sides and the join");
+    }
+
+    @Test void reconnectingAContinuousRidgeDoesNotCreditSkippedCellsAsMeasuredLength() {
+        var scene = circuit(1, .25, false);
+        var recorded = new ArrayList<ReviewScanEvidence.RidgeEdge>();
+        var parts = portions(scene.scan(new ReviewScanOptions(25, 7), new HighwayGapDetector(), recorded::add));
+        assertEquals(1, parts.size());
+        var bridges = recorded.stream().filter(e -> !e.direct()).toList();
+        assertFalse(bridges.isEmpty());
+        assertTrue(bridges.stream().allMatch(e -> e.edgeSupportedMetres() == 0));
+        double measured = recorded.stream().filter(ReviewScanEvidence.RidgeEdge::direct)
+                .mapToDouble(ReviewScanEvidence.RidgeEdge::edgeSupportedMetres).sum();
+        assertEquals(measured, parts.get(0).supportedLengthMetres(), 1e-6);
+        assertTrue(portions(scene.scan(new ReviewScanOptions(measured + .1, 7))).isEmpty());
+    }
+
+    @Test void adjacentParallelCircuitsRemainTwoIndependentTraces() {
+        var scene = new Scene(50, .5, 15);
+        scene.paint(-46, -46, 46, 46, (x, y) -> {
+            double radius = Math.hypot(x, y);
+            double distance = Math.min(Math.abs(radius - 34), Math.abs(radius - 40));
+            return Math.exp(-.5 * distance * distance);
+        });
+        var parts = portions(scene.scan(new ReviewScanOptions(25, 7)));
+        assertTrue(parts.size() >= 2);
+        for (var part : parts) {
+            var radii = part.points().stream().mapToDouble(p -> Math.hypot(
+                    (p.lon() - scene.lon(scene.originX)) * scene.grid / 360,
+                    imageY(scene.grid, p.lat()) - scene.originY) * scene.pitch).summaryStatistics();
+            assertTrue(radii.getMax() - radii.getMin() < 2, radii::toString);
+        }
+    }
+
+    @Test void minimumLengthAppliesToTheWholeUnmappedArcAcrossTheStartOfACircuit() {
+        var scene = circuit(2, 0, false);
+        var options = new ReviewScanOptions(25, 7);
+        var loop = portions(scene.scan(options)).get(0).points();
+        assertEquals(loop.get(0), loop.get(loop.size() - 1));
+        // Leave about 36 m centred on the arbitrary start of the walk. Neither half qualifies alone.
+        int n = loop.size() - 1;
+        int skip = (int) Math.round(n * 18 / (2 * Math.PI * 40));
+        for (int i = skip; i < n - skip; i++) {
+            var a = loop.get(i);
+            var b = loop.get(i + 1);
+            scene.roads.add(new HighwaySegment(1, i, a.lon(), a.lat(), b.lon(), b.lat()));
+        }
+        assertPortion(scene.scan(options), Reason.MISSING_WAY, 25, 46);
+        scene.roads.clear();
+        for (int i = 0; i < n; i++) {
+            var a = loop.get(i);
+            var b = loop.get(i + 1);
+            scene.roads.add(new HighwaySegment(1, i, a.lon(), a.lat(), b.lon(), b.lat()));
+        }
+        assertTrue(portions(scene.scan(options)).isEmpty());
+    }
+
+    @Test void missingPixelsInACircuitRemainAnOpenBreak() {
+        var scene = circuit(2, .25, true);
+        for (var sensitivity : ReviewScanOptions.TraceSensitivity.values()) {
+            var parts = portions(scene.scan(new ReviewScanOptions(25, 7, sensitivity)));
+            assertEquals(1, parts.size());
+            for (var part : parts) {
+                var points = part.points();
+                assertFalse(points.get(0).equals(points.get(points.size() - 1)));
+                for (int i = 1; i < points.size(); i++) {
+                    var a = points.get(i - 1);
+                    var b = points.get(i);
+                    assertFalse(a.lon() > 0 && b.lon() > 0
+                            && (a.lat() - scene.lat(scene.originY)) * (b.lat() - scene.lat(scene.originY)) <= 0);
+                }
+            }
+        }
+    }
+
+    private static Scene circuit(double width, double phase, boolean gap) {
+        Scene scene = indexedTrace("hot", 0, false);
+        for (var entry : scene.tiles.entrySet()) {
+            int left = (entry.getKey().x() - scene.tileX) * Scene.TILE;
+            int top = (entry.getKey().y() - scene.tileY) * Scene.TILE;
+            var raster = entry.getValue().getRaster();
+            for (int y = Math.max(top, -42); y <= Math.min(top + Scene.TILE - 1, 42); y++) {
+                for (int x = Math.max(left, -42); x <= Math.min(left + Scene.TILE - 1, 42); x++) {
+                    if (gap && x > 0 && y == 0) continue;
+                    double offset = (Math.hypot(x - phase, y - phase) * scene.pitch - 40) / width;
+                    raster.setSample(x - left, y - top, 0, (int) Math.round(255 * Math.exp(-.5 * offset * offset)));
+                }
+            }
+        }
+        return scene;
+    }
+
     @Test void indexedCalibrationIsRestrictedToTheExpectedSourceAndPalette() {
         BufferedImage hot = indexedTrace("hot", 255, false).tiles.values().iterator().next();
         var standard = ReviewScanOptions.TraceSensitivity.STANDARD;

@@ -11,6 +11,7 @@ import static org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.Rev
 import java.awt.BasicStroke;
 import java.awt.geom.AffineTransform;
 import java.awt.geom.Area;
+import java.awt.geom.Line2D;
 import java.awt.geom.Path2D;
 import java.awt.geom.Rectangle2D;
 import java.awt.image.BufferedImage;
@@ -59,6 +60,8 @@ public final class HighwayGapDetector {
     private static final double ROAD_DIRECTION = Math.cos(Math.toRadians(32));
     private static final double CONNECTION_DIRECTION = Math.cos(Math.toRadians(52));
     private static final double MAX_GAP_METRES = 2;
+    private static final int MAX_CONTINUATION_PIXELS = 4;
+    private static final double MAX_CONTINUATION_METRES = 7;
     private static final double MAX_VERTEX_GAP_METRES = 2;
     private static final double MIN_COMPARISON_OVERLAP_METRES = 6;
     private static final double MIN_GROUP_OVERLAP_METRES = 8;
@@ -583,6 +586,9 @@ public final class HighwayGapDetector {
             progress.update(72, 72, 0, 1);
             connect(raster, assessed, LinkPass.GAP, token);
             if (!provisional.isEmpty()) connectFaint(raster, assessed, token);
+            // Resolve adjacent subpixel pairs before looking past them for a continuation.
+            reconnectSupportedEnds(raster, assessed, token, 1);
+            reconnectSupportedEnds(raster, assessed, token, MAX_CONTINUATION_PIXELS);
             progress.update(79, 79, 0, 1);
             List<List<RidgePoint>> paths = new ArrayList<>();
             for (RidgePoint point : ordered) {
@@ -694,6 +700,94 @@ public final class HighwayGapDetector {
                 return Double.POSITIVE_INFINITY;
             }
             return length + (2 - alignA - alignB);
+        }
+
+        // A curved peak can yield two nearly coincident centres, or none in a cell
+        // where the quadratic estimate falls outside its owner. Keep all existing links.
+        private void reconnectSupportedEnds(Raster raster, Area assessed, CancellationToken token, int radius) {
+            Map<RidgePoint, RidgePoint> proposals = new HashMap<>();
+            for (RidgePoint point : ordered) {
+                check(token);
+                if (!isEnd(point)) continue;
+                RidgePoint only = null;
+                search:
+                for (int dy = -radius; dy <= radius; dy++) {
+                    for (int dx = -radius; dx <= radius; dx++) {
+                        if (radius > 1 && Math.abs(dx) <= 1 && Math.abs(dy) <= 1) continue;
+                        RidgePoint other = centres.get(new Pixel(point.pixel.x + dx, point.pixel.y + dy));
+                        if (other == null || other == point || !isEnd(other)
+                                || point.edges[point.side(other)] != null || other.edges[other.side(point)] != null
+                                || !continuous(point, other, raster, assessed)) continue;
+                        if (only != null) {
+                            only = null; // No guessing at a fork.
+                            break search;
+                        }
+                        only = other;
+                    }
+                }
+                if (only != null) proposals.put(point, only);
+            }
+            for (RidgePoint point : ordered) {
+                check(token);
+                RidgePoint other = proposals.get(point);
+                if (other == null || proposals.get(other) != point || !isEnd(point)
+                        || crossesRidge(point, other, proposals)) continue;
+                point.edges[point.side(other)] = other;
+                other.edges[other.side(point)] = point;
+            }
+        }
+
+        private static boolean isEnd(RidgePoint p) {
+            return (p.edges[0] == null) != (p.edges[1] == null);
+        }
+
+        private static boolean continuous(RidgePoint a, RidgePoint b, Raster raster, Area assessed) {
+            double dx = b.x - a.x, dy = b.y - a.y;
+            double length = Math.hypot(dx, dy);
+            if (length < 1e-6 || length > MAX_CONTINUATION_PIXELS
+                    || Math.abs(a.tx * dx + a.ty * dy) < length * ROAD_DIRECTION
+                    || Math.abs(b.tx * dx + b.ty * dy) < length * ROAD_DIRECTION
+                    || Math.abs(a.tx * b.tx + a.ty * b.ty) < ROAD_DIRECTION
+                    || !raster.frame.containsSegment(assessed, a.x, a.y, b.x, b.y)) return false;
+            if (a.adjacent(b)) return length < .4 && raster.directlySupports(a, b);
+            double pitch = raster.frame.pitch((a.y + b.y) / 2);
+            // Do not build a long trace by chaining isolated one-edge fragments.
+            if (length * pitch > MAX_CONTINUATION_METRES
+                    || secondWitness(a, 1 - a.side(b), raster) == null
+                    || secondWitness(b, 1 - b.side(a), raster) == null) return false;
+            // This is a break in extracted centres, not permission to bridge blank
+            // imagery. Verify the ridge at half-pixel spacing. Nonadjacent links
+            // still contribute zero to the supported length.
+            int steps = (int) Math.ceil(2 * length);
+            for (int i = 1; i < steps; i++) {
+                double x = a.x + dx * i / steps, y = a.y + dy * i / steps;
+                double peak = raster.sample(x, y);
+                if (!(peak >= raster.traceMinimumPeak)
+                        || raster.shoulders(x, y, -dy / length, dx / length, pitch, peak) != ShoulderSupport.FULL) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private boolean crossesRidge(RidgePoint a, RidgePoint b, Map<RidgePoint, RidgePoint> proposals) {
+            // An intersecting segment has an end at most half its length from the crossing.
+            int margin = MAX_CONTINUATION_PIXELS / 2 + 1;
+            for (long y = Math.min(a.pixel.y, b.pixel.y) - margin; y <= Math.max(a.pixel.y, b.pixel.y) + margin; y++) {
+                for (long x = Math.min(a.pixel.x, b.pixel.x) - margin; x <= Math.max(a.pixel.x, b.pixel.x) + margin; x++) {
+                    RidgePoint p = centres.get(new Pixel(x, y));
+                    if (p == null || p == a || p == b) continue;
+                    for (RidgePoint q : p.edges) {
+                        if (q != null && q != a && q != b && Line2D.linesIntersect(a.x, a.y, b.x, b.y, p.x, p.y, q.x, q.y)) {
+                            return true;
+                        }
+                    }
+                    RidgePoint q = proposals.get(p);
+                    if (q != null && proposals.get(q) == p
+                            && Line2D.linesIntersect(a.x, a.y, b.x, b.y, p.x, p.y, q.x, q.y)) return true;
+                }
+            }
+            return false;
         }
 
         private static void walk(RidgePoint start, List<List<RidgePoint>> paths, CancellationToken token) {
@@ -954,7 +1048,28 @@ public final class HighwayGapDetector {
         }
     }
 
-    private record MeasuredPath(List<RidgeEdge> edges, Evidence[] labels) { }
+    private record MeasuredPath(List<RidgeEdge> edges, Evidence[] labels) {
+        // A closed walk has no natural start. Never split one run across the list
+        // boundary before testing its supported length or recording its decision.
+        MeasuredPath startAtTransition(CancellationToken token) {
+            int n = labels.length;
+            if (n < 2 || edges.get(0).a != edges.get(n - 1).b || labels[0] != labels[n - 1]) return this;
+            int start = 1;
+            while (start < n && labels[start] == labels[0]) {
+                if ((++start & 255) == 0) check(token);
+            }
+            if (start == n) return this;
+            List<RidgeEdge> rotated = new ArrayList<>(n);
+            Evidence[] decisions = new Evidence[n];
+            for (int i = 0; i < n; i++) {
+                if ((i & 255) == 0) check(token);
+                int j = (start + i) % n;
+                rotated.add(edges.get(j));
+                decisions[i] = labels[j];
+            }
+            return new MeasuredPath(rotated, decisions);
+        }
+    }
 
     /** One midpoint per directly supported edge at most, bounded by the ridge graph's centre limit.
      * The completed scan keeps these small arrays in memory for explicit point inspection.
@@ -1188,7 +1303,7 @@ public final class HighwayGapDetector {
         int totalPortions = 0;
         for (MeasuredPath measured : measuredPaths) {
             keepAssessedEvidence(measured, raster.frame, coverage.assessed, token);
-            totalPortions += describeAreas(pending, runs, measured, options, token);
+            totalPortions += describeAreas(pending, runs, measured.startAtTransition(token), options, token);
         }
         boolean[] retain = null;
         if (totalPortions > maximumPortions) {
@@ -1271,11 +1386,13 @@ public final class HighwayGapDetector {
 
         RidgeEdge a = edges.get(first), b = edges.get(afterLast - 1);
         double overlap = terminalRoadAdvance(a, a.a, options) + terminalRoadAdvance(b, b.b, options);
-        double length = a.length();
+        // supportedRoadAdvance excludes skipped cells. Use the same distance
+        // for the denominator or a short ridge on a road can look unmapped.
+        double length = a.supportedLength();
         for (int i = first + 1; i < afterLast; i++) {
             if ((i & 255) == 0) check(token);
             overlap += supportedRoadAdvance(edges.get(i - 1), edges.get(i));
-            length += edges.get(i).length();
+            length += edges.get(i).supportedLength();
         }
         // A short trace entirely explained by a finite road needs no surrounding context.
         // Require covered endpoints and the minimum advance of a direction-compatible

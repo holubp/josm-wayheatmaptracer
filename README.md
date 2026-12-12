@@ -52,10 +52,10 @@ Select only the way to align a closed ring such as a roundabout. The closing nod
 
 For longer ways, `Select Longest Junctionless Segment` uses endpoints and shared-way nodes to divide the way into maximal candidate ranges, then removes branching or uncertain junction nodes from each candidate's ends. It chooses the longest remaining range with at least two occurrences. A junction can remain an endpoint only when exactly two complete, non-degenerate ways in the active data layer meet there at their respective endpoints. With one node selected alone, the containing way is inferred only when exactly one live way in the active data layer refers to that node and the way has complete geometry. If the node belongs to multiple live ways, select the intended way too. With a way and one node selected, the selector considers the original adjacent ranges containing the hint, trims their junction endpoints, and chooses the longer eligible result. An unsafe junction hint is excluded from the returned range; a safe end-to-end continuation can remain an endpoint. The hint is replaced by the chosen range's two safe endpoints, ready for immediate alignment. Repeated-node ambiguity is rejected and may require splitting the way or choosing a simpler section.
 
-WayHeatmapTracer 0.23.0-rc.7 requires JOSM revision 19555 or newer. Install
+WayHeatmapTracer 0.23.0-rc.8 requires JOSM revision 19555 or newer. Install
 `wayheatmaptracer.jar` into the JOSM profile's plugin directory, restart JOSM,
-and confirm that the Plugins dialog reports `0.23.0-rc.7`. See the
-[release candidate notes](release-notes/0.23.0-rc.7.md) for test scope and limitations.
+and confirm that the Plugins dialog reports `0.23.0-rc.8`. See the
+[release candidate notes](release-notes/0.23.0-rc.8.md) for test scope and limitations.
 
 ## Current Capabilities
 
@@ -382,7 +382,10 @@ Both scan thresholds show ground metres beside the value.
 **Minimum trace length** defaults to
 25 m of supported length along one linked trace outside a plausible mapped
 highway. The scanner can bridge a small interruption, but the gap contributes
-zero metres. Separate traces are measured independently. **Highway tolerance**
+zero metres. The distance follows bends. On a loop, one continuous missing
+stretch can count across the point where the scanner started. A crossing,
+faint patch or break in coverage may still split the loop into several findings.
+Separate traces are measured independently. **Highway tolerance**
 defaults to 7 m sideways. A trace running 3 m alongside a mapped
 track should count as mapped. A different trace that crosses the same track
 can still qualify on either side.
