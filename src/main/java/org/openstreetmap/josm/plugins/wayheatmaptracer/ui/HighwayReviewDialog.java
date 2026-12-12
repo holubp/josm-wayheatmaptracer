@@ -169,7 +169,7 @@ public final class HighwayReviewDialog extends ToggleDialog {
         private final Operations operations;
         private final JLabel preparation = new WrappingLabel();
         private final JLabel scanState = new WrappingLabel();
-        private final JLabel compactStatus = new JLabel();
+        private final JLabel compactStatus = new WrappingLabel();
         private final JComboBox<String> reasonFilter = new JComboBox<>(
                 new String[]{"All types", "Missing ways", "Suspicious deviations"});
         private final JCheckBox inViewOnly = new JCheckBox("In view only");
@@ -309,7 +309,8 @@ public final class HighwayReviewDialog extends ToggleDialog {
             back.addActionListener(e -> cards.show(cardPanel, "findings"));
 
             JPanel header = reflowStack();
-            header.add(compactRow(prepare, scan, cancelScan, verify, details, compactStatus, progress));
+            header.add(compactRow(prepare, scan, cancelScan, verify, details, progress));
+            header.add(compactStatus);
             verify.setToolTipText("Verify downloaded OSM coverage for the current map view.");
             verify.setVisible(false);
 
@@ -451,7 +452,9 @@ public final class HighwayReviewDialog extends ToggleDialog {
                 if (!getText().equals(measurement.getText())) measurement.setText(getText());
                 Object html = measurement.getClientProperty(javax.swing.plaf.basic.BasicHTML.propertyKey);
                 java.awt.Container viewport = SwingUtilities.getAncestorOfClass(JViewport.class, this);
-                int width = viewport == null || viewport.getWidth() <= 0 ? 220 : Math.max(40, viewport.getWidth() - 24);
+                int width = viewport == null || viewport.getWidth() <= 0
+                        ? (getParent() == null || getParent().getWidth() <= 0 ? 220 : Math.max(40, getParent().getWidth()))
+                        : Math.max(40, viewport.getWidth() - 24);
                 if (html instanceof javax.swing.text.View view) {
                     view.setSize(width, 0);
                     return new Dimension(width, (int) Math.ceil(view.getPreferredSpan(javax.swing.text.View.Y_AXIS)));
@@ -650,7 +653,7 @@ public final class HighwayReviewDialog extends ToggleDialog {
                 Footprint footprint = view.coverage().get(reason);
                 if (footprint == null || footprint.area().isEmpty()) continue;
                 text.append("<br>").append(coverageLabel(reason));
-                if (live && reason == Coverage.UNKNOWN_OSM) text.append(" — Verify OSM coverage for this view.");
+                if (live && reason == Coverage.UNKNOWN_OSM) text.append(" — Verify OSM coverage, then scan this view again.");
                 if (live && reason == Coverage.UNKNOWN_IMAGERY) text.append(" — Let JOSM load the heatmap, then scan again.");
             }
             return text.append("</html>").toString();
@@ -779,9 +782,10 @@ public final class HighwayReviewDialog extends ToggleDialog {
             if (hasCoverage(view, Coverage.CAPACITY))
                 return "Scan reached its result limit. Zoom in and rescan the skipped area.";
             if (hasCoverage(view, Coverage.ASSESSED)) return "Scan complete with partial coverage";
+            if (hasCoverage(view, Coverage.UNKNOWN_OSM))
+                return "No area assessed. Verify OSM coverage, then scan this view again.";
             if (hasCoverage(view, Coverage.BOUNDARY_MARGIN))
                 return "No area assessed. Widen the view or download and verify more OSM coverage.";
-            if (hasCoverage(view, Coverage.UNKNOWN_OSM)) return "No area assessed. Verify OSM coverage for this view.";
             return "No area assessed. Check the coverage details and scan again.";
         }
 

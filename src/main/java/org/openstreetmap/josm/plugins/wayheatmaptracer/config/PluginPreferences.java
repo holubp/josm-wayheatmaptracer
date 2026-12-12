@@ -63,7 +63,7 @@ public final class PluginPreferences {
     private static final String REVIEW_MINIMUM_LENGTH = PREFIX + "review.minimumOutsideLengthMetres";
     private static final String REVIEW_HIGHWAY_TOLERANCE = PREFIX + "review.highwayToleranceMetres";
     private static final String REVIEW_TRACE_SENSITIVITY = PREFIX + "review.traceSensitivity";
-    private static final ReviewScanOptions DEFAULT_REVIEW_OPTIONS = new ReviewScanOptions(25.0, 7.0);
+    private static final ReviewScanOptions DEFAULT_REVIEW_OPTIONS = new ReviewScanOptions(10.0, 7.0, TraceSensitivity.FAINT_CONTINUOUS);
     private static final String TRACING_SCHEMA_VERSION = PREFIX + "tracing.schemaVersion";
     private static final String TRACING_ENGINE = PREFIX + "tracing.engine";
     private static final String TRACING_DIAGNOSTIC_COMPARISONS = PREFIX + "tracing.diagnosticComparisons";
@@ -113,14 +113,14 @@ public final class PluginPreferences {
         return new ReviewScanOptions(
                 positiveOrDefault(preferences.getDouble(REVIEW_MINIMUM_LENGTH, minimum), minimum),
                 positiveOrDefault(preferences.getDouble(REVIEW_HIGHWAY_TOLERANCE, tolerance), tolerance),
-                reviewSensitivity(preferences.get(REVIEW_TRACE_SENSITIVITY, TraceSensitivity.STANDARD.name())));
+                reviewSensitivity(preferences.get(REVIEW_TRACE_SENSITIVITY, DEFAULT_REVIEW_OPTIONS.traceSensitivity().name())));
     }
 
     private static TraceSensitivity reviewSensitivity(String name) {
         try {
             return TraceSensitivity.valueOf(name);
         } catch (IllegalArgumentException unknown) {
-            return TraceSensitivity.STANDARD;
+            return DEFAULT_REVIEW_OPTIONS.traceSensitivity();
         }
     }
 

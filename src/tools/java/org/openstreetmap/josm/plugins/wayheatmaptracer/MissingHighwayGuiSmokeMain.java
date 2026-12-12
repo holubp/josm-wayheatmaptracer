@@ -454,6 +454,8 @@ public final class MissingHighwayGuiSmokeMain {
                     click(panel, "Back to findings");
                 }
                 assertBareScanDoesNotRepaint(map, panel);
+                require(edt(() -> hasLabel(panel, "Verify OSM coverage, then scan this view again")),
+                        "Unverified scan must explain verification and rescan");
                 var afterFirstScan = liveQueries(api);
                 require(afterFirstScan.equals(beforeFirstScan), "Unverified Scan made a request: " + beforeFirstScan + " -> " + afterFirstScan);
 

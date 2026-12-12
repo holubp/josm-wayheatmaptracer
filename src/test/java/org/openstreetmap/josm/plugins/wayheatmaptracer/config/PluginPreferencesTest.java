@@ -31,11 +31,11 @@ class PluginPreferencesTest {
 
     @Test
     void missingOrInvalidReviewDistancesUseIndependentMetreDefaults() {
-        assertEquals(new ReviewScanOptions(25.0, 7.0), PluginPreferences.loadReviewOptions());
+        assertEquals(new ReviewScanOptions(10.0, 7.0, ReviewScanOptions.TraceSensitivity.FAINT_CONTINUOUS), PluginPreferences.loadReviewOptions());
         Config.getPref().putDouble(PREFIX + "review.minimumOutsideLengthMetres", Double.NaN);
         Config.getPref().putDouble(PREFIX + "review.highwayToleranceMetres", -1);
 
-        assertEquals(new ReviewScanOptions(25.0, 7.0), PluginPreferences.loadReviewOptions());
+        assertEquals(new ReviewScanOptions(10.0, 7.0, ReviewScanOptions.TraceSensitivity.FAINT_CONTINUOUS), PluginPreferences.loadReviewOptions());
     }
 
     @Test
@@ -46,7 +46,9 @@ class PluginPreferencesTest {
         assertTrue(PluginPreferences.isReviewContextPreference(PREFIX + "review.traceSensitivity"));
 
         Config.getPref().put(PREFIX + "review.traceSensitivity", "UNKNOWN");
-        assertEquals(new ReviewScanOptions(15, 8), PluginPreferences.loadReviewOptions());
+        assertEquals(new ReviewScanOptions(15, 8, ReviewScanOptions.TraceSensitivity.FAINT_CONTINUOUS), PluginPreferences.loadReviewOptions());
+        PluginPreferences.saveReviewOptions(new ReviewScanOptions(25, 7));
+        assertEquals(new ReviewScanOptions(25, 7), PluginPreferences.loadReviewOptions());
     }
 
     @Test

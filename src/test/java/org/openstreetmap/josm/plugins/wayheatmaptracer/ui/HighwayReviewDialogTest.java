@@ -468,6 +468,24 @@ class HighwayReviewDialogTest {
         assertTrue(hasLabel(panel, "Zoom in and rescan the skipped area"));
     }
 
+    @Test void unknownOsmCoveragePromptsVerificationAndRescanOnFindingsPage() {
+        var empty = new Footprint(new Area());
+        var area = new Footprint(new Area(new Rectangle2D.Double(14, 49, .01, .01)));
+        var panel = new HighwayReviewDialog.Panel(new Recording(), new org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanOptions(25, 7));
+        panel.liveControls(true, true, false, "");
+        panel.update(new View(Optional.empty(), ScanState.PARTIAL, Failure.NONE, ReviewTilePreparation.State.READY,
+                ReviewTilePreparation.Reason.NONE, area, area, empty, area, empty,
+                Map.of(Coverage.UNKNOWN_OSM, area, Coverage.BOUNDARY_MARGIN, area), false,
+                List.of(), List.of(), Optional.empty(), new Actions(false, true, false, false, false, false)));
+        assertTrue(hasLabel(panel, "Verify OSM coverage, then scan this view again"));
+        panel.setSize(260, 320);
+        layoutTree(panel);
+        var notice = child(panel, javax.swing.JLabel.class,
+                label -> label.getText() != null && label.getText().contains("Verify OSM coverage, then scan this view again"));
+        assertTrue(notice.getHeight() >= notice.getPreferredSize().height);
+        assertTrue(notice.getVisibleRect().height >= notice.getHeight());
+    }
+
     @Test void noLocalImageryIsShownOnlyAfterAnEmptyScan() {
         var panel = new HighwayReviewDialog.Panel(new Recording(), new org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanOptions(25, 10));
         panel.update(view(List.of(), Optional.empty()));
