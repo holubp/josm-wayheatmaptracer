@@ -28,6 +28,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.openstreetmap.josm.data.osm.DataSet;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.HighwayReviewController.AreaKey;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.HighwayReviewController.Context;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.HighwayReviewController.Failure;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.HighwayReviewController.ResetScope;
@@ -256,6 +257,26 @@ class HighwayReviewControllerTest {
         controller.markSelected(ReviewStatus.DONE);
         assertEquals(ReviewStatus.IGNORED, store.view().marks().get(0).status());
         assertMask(area.footprint(), store.view().marks().get(0).footprint());
+    }
+
+    @Test void debugReportIsBoundToOneSelectedFindingAndItsCompletedScan() throws Exception {
+        open(ALLOWED);
+        controller.requestScan();
+        runWorker();
+        var key = controller.view().rows().get(0).key();
+        controller.select(key);
+        String text = controller.findingReport(key).orElseThrow();
+        assertTrue(text.contains("MISSING_WAY") && text.contains("SUSPICIOUS_DEVIATION"), text);
+        assertTrue(text.contains("minimum=50.0 m") && text.contains("tolerance=8.0 m"), text);
+        assertTrue(text.contains("palette=" + SOURCE.palette()) && text.contains("zoom=" + SOURCE.zoom()), text);
+        assertTrue(text.contains("lat,lon") && text.contains("unavailable"), text);
+        assertFalse(text.contains("fixture"), "Do not print arbitrary source metadata");
+        assertTrue(controller.findingReport(new AreaKey("other")).isEmpty());
+        controller.selectAreas(List.of(), null);
+        assertTrue(controller.findingReport(key).isEmpty());
+        controller.select(key);
+        controller.requestScan();
+        assertTrue(controller.findingReport(key).isEmpty());
     }
 
     @Test void mixedFindingInViewMustHaveMatchingLineInView() throws Exception {

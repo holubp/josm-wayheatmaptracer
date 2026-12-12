@@ -76,7 +76,7 @@ public record ReviewRasterRegistration(String projectionCode, double east, doubl
             return new ReviewArea.GeographicPoint(mapped.lon(), mapped.lat());
         }).toList();
         return new ReviewArea.SupportedPortion(portion.reason(), portion.supportedLengthMetres(),
-                points, toMap(portion.footprint()));
+                points, toMap(portion.footprint()), portion.comparison());
     }
 
     private Area translate(Area geometry, double dx, double dy) {

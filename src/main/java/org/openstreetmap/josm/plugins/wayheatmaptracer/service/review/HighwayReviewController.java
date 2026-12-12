@@ -77,8 +77,11 @@ public final class HighwayReviewController implements AutoCloseable {
     public record AreaKey(String value) { }
 
     /** Assessed centreline geometry clipped to the row, retaining its original classification. */
-    public record DisplayPortion(Reason reason, List<GeographicPoint> points) {
-        public DisplayPortion { points = List.copyOf(points); }
+    public record DisplayPortion(Reason reason, List<GeographicPoint> points, Optional<ReviewArea.RoadComparison> comparison) {
+        public DisplayPortion(Reason reason, List<GeographicPoint> points) {
+            this(reason, points, Optional.empty());
+        }
+        public DisplayPortion { points = List.copyOf(points); Objects.requireNonNull(comparison); }
     }
 
     /** Exact geographic footprint and each reason's geometry, including saved areas with no current trace. */
@@ -291,6 +294,14 @@ public final class HighwayReviewController implements AutoCloseable {
     }
 
     public View view() { return view; }
+
+    public Optional<String> findingReport(AreaKey key) {
+        if (closed || current != null || stale || published == null || view.selectedRows().size() != 1
+                || scanState != ScanState.COMPLETE && scanState != ScanState.PARTIAL) return Optional.empty();
+        Row selected = view.selectedRows().get(0);
+        if (!selected.key().equals(key) || selected.portions().isEmpty()) return Optional.empty();
+        return Optional.of(ReviewFindingReport.format(selected, published.context(), scanState));
+    }
 
     public String explainAt(double lon, double lat) {
         if (closed || current != null || stale || published == null || scanState != ScanState.COMPLETE && scanState != ScanState.PARTIAL)
@@ -1085,7 +1096,7 @@ public final class HighwayReviewController implements AutoCloseable {
 
     private static Row wholeArea(FeatureScope scope, ReviewArea area) {
         List<DisplayPortion> display = area.portions().stream()
-                .map(portion -> new DisplayPortion(portion.reason(), portion.points())).toList();
+                .map(portion -> new DisplayPortion(portion.reason(), portion.points(), portion.comparison())).toList();
         return new Row(key(scope, area.footprint().area()), scope, ReviewStatus.TO_REVIEW,
                 area.footprint(), area.reasons(), display);
     }
@@ -1219,7 +1230,7 @@ public final class HighwayReviewController implements AutoCloseable {
         for (SupportedPortion portion : portions) {
             for (List<GeographicPoint> cut : clip(portion.points(), area, boundary)) {
                 reasons.add(portion.reason());
-                displayed.add(new DisplayPortion(portion.reason(), cut));
+                displayed.add(new DisplayPortion(portion.reason(), cut, portion.comparison()));
             }
         }
         return new Row(key(scope, area), scope, status, footprint, reasons, displayed);

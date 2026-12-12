@@ -554,6 +554,19 @@ class HighwayReviewDialogTest {
         list.dispatchEvent(new java.awt.event.MouseEvent(list, java.awt.event.MouseEvent.MOUSE_CLICKED, now + 2, 0, x, y, 1, false, java.awt.event.MouseEvent.BUTTON1));
     }
 
+    @Test void keepZoomAndDebugAreAvailableBesideTheExistingReviewControls() {
+        var panel = new HighwayReviewDialog.Panel(new Recording(),
+                new org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanOptions(10, 7));
+        var keep = child(panel, javax.swing.JCheckBox.class, c -> "Keep zoom".equals(c.getText()));
+        assertNotNull(keep);
+        assertFalse(keep.isSelected());
+        assertSame(child(panel, javax.swing.JCheckBox.class, c -> "In view only".equals(c.getText())).getParent(),
+                keep.getParent());
+        var debug = findButton(panel, "Debug");
+        assertSame(findButton(panel, "To review").getParent(), debug.getParent());
+        assertFalse(debug.isEnabled());
+    }
+
     @Test void findingFiltersFitNarrowDockAndLocalSelectionRequiresExplicitFit() {
         var footprint = new Footprint(new Area(new Rectangle2D.Double(14, 49, .01, .01)));
         var scope = new FeatureScope("test", "test", "ride");
@@ -561,6 +574,7 @@ class HighwayReviewDialogTest {
         var second = new Row(new AreaKey("two"), scope, ReviewStatus.TO_REVIEW, footprint, Set.of(), List.of());
         var results = List.of(first, second);
         var fits = new java.util.ArrayList<List<Row>>();
+        var centred = new java.util.ArrayList<Row>();
         var local = new java.util.concurrent.atomic.AtomicBoolean();
         var type = new java.util.concurrent.atomic.AtomicReference<Optional<Reason>>();
         var panelRef = new java.util.concurrent.atomic.AtomicReference<HighwayReviewDialog.Panel>();
@@ -576,6 +590,7 @@ class HighwayReviewDialogTest {
             }
             @Override public void navigate(int direction) { selectAreas(List.of(second.key()), second.key()); }
             @Override public void focusRows(List<Row> selected) { fits.add(selected); }
+            @Override public void centreRows(List<Row> selected, Row lead) { centred.add(lead); }
         };
         var panel = new HighwayReviewDialog.Panel(port, new org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanOptions(25, 7));
         panelRef.set(panel);
@@ -599,6 +614,18 @@ class HighwayReviewDialogTest {
         assertSame(fit.getParent(), count.getParent());
         assertTrue(panel.rows.getParent().getHeight() >= 40, () -> findingsLayout(panel.rows));
 
+        var keep = child(panel, javax.swing.JCheckBox.class, c -> "Keep zoom".equals(c.getText()));
+        assertTrue(keep.getVisibleRect().contains(keep.getWidth() / 2, keep.getHeight() / 2));
+        keep.doClick(0);
+        panel.rows.setSelectedIndex(0);
+        panel.update(view(results, Optional.of(first)));
+        findButton(panel, "Next").doClick(0);
+        assertEquals(List.of(first, second), centred);
+        assertTrue(fits.isEmpty());
+        fit.doClick(0);
+        assertEquals(List.of(List.of(second)), fits);
+        fits.clear();
+        keep.doClick(0);
         inView.doClick(0);
         panel.rows.setSelectedIndex(0);
         assertTrue(fits.isEmpty());
@@ -622,6 +649,12 @@ class HighwayReviewDialogTest {
                 System.currentTimeMillis(), 0, 10, 10, 2, false, java.awt.event.MouseEvent.BUTTON1));
         assertEquals(List.of(first), fits.get(2));
 
+        keep.doClick(0);
+        panel.rows.setSelectedIndex(1);
+        assertEquals(List.of(first, second, second), centred);
+        panel.rows.dispatchEvent(new java.awt.event.MouseEvent(panel.rows, java.awt.event.MouseEvent.MOUSE_CLICKED,
+                System.currentTimeMillis(), 0, 10, 30, 2, false, java.awt.event.MouseEvent.BUTTON1));
+        assertEquals(3, fits.size());
         panel.update(filteredView(List.of(), Optional.empty(), List.of(), true, 2, true));
         assertFalse(fit.isEnabled());
         var showAll = findButton(panel, "Show all locations");
@@ -661,7 +694,10 @@ class HighwayReviewDialogTest {
                 var missing = new Row(new AreaKey("missing"), area, ReviewStatus.TO_REVIEW,
                         footprint, Set.of(Reason.MISSING_WAY), List.of());
                 var deviation = new Row(new AreaKey("deviation"), area, ReviewStatus.TO_REVIEW,
-                        footprint, Set.of(Reason.SUSPICIOUS_DEVIATION), List.of());
+                        footprint, Set.of(Reason.SUSPICIOUS_DEVIATION), List.of(new DisplayPortion(
+                        Reason.SUSPICIOUS_DEVIATION, List.of(
+                            new org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewArea.GeographicPoint(14, 49),
+                            new org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewArea.GeographicPoint(14.01, 49.01)))));
                 var empty = new Footprint(new Area());
                 var allowed = org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewSourceCapabilities.Permission.allow();
                 var capability = new org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewSourceCapabilities(
@@ -672,6 +708,7 @@ class HighwayReviewDialogTest {
                         Map.of(Coverage.ASSESSED, footprint, Coverage.BOUNDARY_MARGIN, footprint), false,
                         List.of(missing, deviation), List.of(), Optional.of(deviation),
                         new Actions(true, true, false, true, true, true)));
+                assertTrue(findButton(dialog, "Debug").isEnabled());
                 for (var size : List.of(new java.awt.Dimension(260, 320), new java.awt.Dimension(321, 229))) {
                     dialog.setSize(size);
                     layoutTree(dialog);
@@ -683,7 +720,7 @@ class HighwayReviewDialogTest {
                                 "Finding must be clickable in the dock at " + size + ": " + index + " " + findingsLayout(rows));
                     }
                     for (String action : List.of("Prepare imagery", "Scan for missing paths", "Previous", "Next", "Ignore", "Done",
-                            "To review")) {
+                            "To review", "Debug")) {
                         var button = child(dialog, javax.swing.JButton.class, value -> action.equals(value.getText()));
                         assertTrue(button.getVisibleRect().contains(button.getWidth() / 2, button.getHeight() / 2),
                                 "Review action must be visible in the dock: " + action);

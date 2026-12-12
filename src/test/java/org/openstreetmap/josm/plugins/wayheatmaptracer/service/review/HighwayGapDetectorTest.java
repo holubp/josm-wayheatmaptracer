@@ -954,6 +954,19 @@ class HighwayGapDetectorTest {
         }
     }
 
+    @Test void shallowCrossingWithinToleranceIsNotAMissingWay() {
+        Scene scene = new Scene(50, .5);
+        paintShortTrace(scene, -25, 25);
+        double slope = Math.tan(Math.toRadians(5));
+        scene.road(23, -31, -31 * slope, 31, 31 * slope);
+        var edges = new ArrayList<ReviewScanEvidence.RidgeEdge>();
+        var result = scene.scan(new ReviewScanOptions(10, 7, ReviewScanOptions.TraceSensitivity.FAINT_CONTINUOUS),
+                new HighwayGapDetector(), edges::add);
+        assertTrue(portions(result).isEmpty());
+        assertTrue(edges.stream().anyMatch(edge -> "MATCHED".equals(edge.decision()) && edge.road() != null
+                && edge.road().wayId() == 23 && edge.road().distanceMetres() < 1));
+    }
+
     @Test void lateralToleranceBoundaryRetainsTheSustainedDeviationAndRoadWitness() {
         var options = new ReviewScanOptions(5, 7);
         Scene scene = new Scene(50, .5);
@@ -965,6 +978,12 @@ class HighwayGapDetectorTest {
         var edges = new ArrayList<ReviewScanEvidence.RidgeEdge>();
         var result = scene.scan(options, new HighwayGapDetector(), edges::add);
         assertPortion(result, Reason.SUSPICIOUS_DEVIATION, 24.3, 24.8);
+        var evidence = portions(result).get(0).comparison().orElseThrow();
+        assertEquals(5, evidence.closest().orElseThrow().wayId());
+        assertTrue(evidence.closest().orElseThrow().distanceMetres() >= 7);
+        assertTrue(evidence.compared() > 0);
+        assertEquals(0, evidence.withinTolerance());
+        assertEquals(portions(result).get(0).supportedLengthMetres(), evidence.supportedMetres());
         double expectedLon = scene.lon(scene.originX + boundary / scene.pitch);
         var transition = portions(result).get(0).points().stream().mapToDouble(p -> p.lon()).min().orElseThrow();
         assertEquals(expectedLon, transition, 1e-9);

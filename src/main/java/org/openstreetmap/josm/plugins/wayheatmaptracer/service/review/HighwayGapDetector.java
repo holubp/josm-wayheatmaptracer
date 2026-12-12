@@ -1401,7 +1401,7 @@ public final class HighwayGapDetector {
                         raster.frame, BasicStroke.CAP_ROUND);
                 geometry.footprint.intersect(coverage.assessed);
                 portions.add(new SupportedPortion(portion.reason, portion.length, geometry.points,
-                        new Footprint(geometry.footprint)));
+                        new Footprint(geometry.footprint), java.util.Optional.of(portion.comparison(options, token))));
             }
             areas.add(area(portions));
         }
@@ -1949,6 +1949,32 @@ public final class HighwayGapDetector {
     }
 
     private record PendingPortion(List<RidgeEdge> edges, int start, int end, Reason reason, double length) {
+        // Summarise only retained runs. Never repeat the road search or retain the raster for inspection.
+        ReviewArea.RoadComparison comparison(ReviewScanOptions options, CancellationToken token) {
+            int direct = 0, compared = 0, within = 0;
+            RidgeEdge closest = null;
+            for (int i = start; i < end; i++) {
+                if ((i & 255) == 0) check(token);
+                RidgeEdge edge = edges.get(i);
+                if (!edge.direct) continue;
+                direct++;
+                if (edge.road == null) continue;
+                compared++;
+                if (edge.withinTolerance(options)) within++;
+                if (closest == null || edge.road.distance * edge.pitch < closest.road.distance * closest.pitch)
+                    closest = edge;
+            }
+            ReviewArea.RoadSample sample = null;
+            if (closest != null && closest.road.road.source != null) {
+                RoadHit hit = closest.road;
+                HighwaySegment road = hit.road.source;
+                double cosine = Math.abs(closest.dx * hit.tx + closest.dy * hit.ty);
+                sample = new ReviewArea.RoadSample(road.wayId(), road.index(), hit.distance * closest.pitch,
+                        Math.toDegrees(Math.acos(Math.min(1, cosine))));
+            }
+            return new ReviewArea.RoadComparison(length, direct, compared, within, java.util.Optional.ofNullable(sample));
+        }
+
         Rectangle2D bounds(Frame frame, ComparisonWork work) {
             RidgePoint first = edges.get(start).a;
             GeographicPoint point = frame.point(first.x, first.y);

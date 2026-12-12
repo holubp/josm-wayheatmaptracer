@@ -788,11 +788,45 @@ public final class MissingHighwayGuiSmokeMain {
                 && originalView.equals(map.getRealBounds()));
         edt(() -> { rows(panel).setSelectionInterval(0, 1); return null; });
         await("multi-selection leaves this view in place", () -> rows(panel).getSelectedIndices().length == 2
-                && button(panel, "Fit selection").isEnabled() && originalView.equals(map.getRealBounds()));
+                && button(panel, "Fit selection").isEnabled() && !button(panel, "Debug").isEnabled()
+                && originalView.equals(map.getRealBounds()));
         click(panel, "Fit selection");
         await("explicit fit brings both selected findings into a closer view", () -> !originalView.equals(map.getRealBounds())
                 && rows(panel).getSelectedIndices().length == 2
                 && visible(map, LiveScene.MISSING) && visible(map, LiveScene.DEVIATION));
+        var keep = edt(() -> descendants(panel, JCheckBox.class).stream()
+                .filter(c -> "Keep zoom".equals(c.getText()) && c.isShowing()).findFirst().orElseThrow());
+        var before = edt(map::getCenter);
+        double scale = edt(map::getScale);
+        edt(() -> { keep.doClick(0); return null; });
+        clickRow(new Robot(), panel, row -> normalize(row).contains("missing way"));
+        edt(() -> {
+            require(!map.getCenter().equals(before) && visible(map, LiveScene.MISSING)
+                    && Math.abs(map.getScale() - scale) < 1e-9,
+                    "Keep zoom must centre the newly selected finding. Scale " + scale + " -> " + map.getScale()
+                    + ", centre " + before + " -> " + map.getCenter() + ", selected " + rows(panel).getSelectedValuesList()
+                    + ", enabled=" + keep.isSelected() + ", visible=" + visible(map, LiveScene.MISSING));
+            return null;
+        });
+        click(panel, "Debug");
+        var report = edt(() -> showingDialog("Finding debug info").orElseThrow());
+        edt(() -> {
+            var text = descendants(report, javax.swing.JTextArea.class).get(0);
+            require(!report.isModal() && !text.isEditable() && text.getText().contains("MISSING_WAY")
+                    && text.getText().contains("direct edges=") && !text.getText().contains("SUSPICIOUS_DEVIATION"),
+                    "Debug must show measurements for only the selected finding");
+            return null;
+        });
+        click(report, "Copy");
+        edt(() -> {
+            var text = descendants(report, javax.swing.JTextArea.class).get(0);
+            var clipboard = text.getToolkit().getSystemClipboard();
+            require(text.getText().equals(clipboard.getData(java.awt.datatransfer.DataFlavor.stringFlavor)),
+                    "Copy must put the entire finding report on the clipboard");
+            return null;
+        });
+        click(report, "Close");
+        edt(() -> { keep.doClick(0); return null; });
         edt(() -> { map.zoomTo(LiveScene.bounds(130, 148, 252, 263)); return null; });
         await("pan limits rows to the missing way", () -> matches(rowTexts(panel), "To review", "Missing way"));
         edt(() -> { map.zoomTo(LiveScene.bounds(530, 550, 252, 263)); return null; });

@@ -347,6 +347,17 @@ to select a range. **Fit selection** or Enter with the list focused brings
 the whole selection into view. Untick **In view only** to browse the full
 list again and automatically centre the map as you select findings.
 
+Tick **Keep zoom** to centre each new selection at the current scale, including
+when you use **Previous** or **Next**. **Fit selection** and Enter still zoom
+to the whole selection. When both checkboxes are on, selecting a single item
+centres it. Selecting a range keeps the view still so the filter stays put.
+
+Select one finding and click **Debug** beside **To review** to see what the
+scan measured. **Copy** puts the report on the clipboard. It includes map
+coordinates and may include OSM way IDs, so share it privately. A road
+candidate is a segment the detector considered. It may have been too short,
+too far away or too poorly aligned to explain the heatmap line.
+
 Select one area to mark it. **Ignore**,
 **Done**, and **To review** update geographic marks for the current session.
 The review leaves OSM data and Undo/Redo history intact.

@@ -92,6 +92,7 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
     private final HighwayReviewController controller;
     private final HighwayReviewDialog dialog;
     private final MapHighlight highlight;
+    private final String pluginVersion;
     private final ReviewTilePreparation preparation;
     private ReviewFieldRecorder recorder;
     private volatile Thread reviewWorkerThread;
@@ -168,6 +169,7 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
     private String liveNotice = "";
 
     HighwayReviewHost(MapFrame frame, ReviewHostServices services, ReviewSample sample, String pluginVersion) {
+        this.pluginVersion = pluginVersion;
         this.sample = sample;
         this.frame = frame;
         this.services = services;
@@ -709,9 +711,22 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
         controller.confirmReset(confirmation);
     }
     @Override public void focusRows(List<Row> rows) {
+        focusRows(rows, Optional.empty());
+    }
+    @Override public void centreRows(List<Row> rows, Row lead) {
+        focusRows(rows, Optional.of(lead));
+    }
+    private void focusRows(List<Row> rows, Optional<Row> centre) {
         if (liveMode || controller.view().inViewOnly()) refreshFindingContext();
         var current = controller.view();
-        if (!current.stale() && !rows.isEmpty() && current.selectedRows().equals(rows)) highlight.focusRows(rows);
+        if (current.stale() || rows.isEmpty() || !current.selectedRows().equals(rows)) return;
+        if (centre.isPresent() && !current.selectedArea().equals(centre)) return;
+        highlight.focusRows(rows, centre);
+    }
+    @Override public void debugFinding(AreaKey key) {
+        if (closed || !currentSelectionUnchanged()) return;
+        controller.findingReport(key).ifPresent(report ->
+                dialog.showFindingReport("WayHeatmapTracer " + pluginVersion + "\n" + report));
     }
     @Override public void refreshHighlightRows(List<Row> rows) { highlight.refreshRows(rows); }
     @Override public void clearHighlight() { highlight.clear(); }
