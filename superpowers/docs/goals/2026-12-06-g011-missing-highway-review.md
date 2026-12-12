@@ -1,9 +1,9 @@
 # G011 — Missing-highway review in JOSM
 
-- **Implementation status:** PARTIALLY IMPLEMENTED
-- **Execution state:** ACTIVE
-- **Created / updated:** 2026-12-06 / 2026-12-09
-- **Selected for execution:** Yes
+- **Implementation status:** COMPLETED for current-view review
+- **Execution state:** COMPLETED
+- **Created / updated:** 2026-12-06 / 2026-12-12
+- **Selected for execution:** No
 - **Coordinator:** Sol 6.2 medium
 
 ## Objective
@@ -46,18 +46,26 @@ unavailable in the ordinary panel.
   their focused and integrated checks.
 - [x] The published RC1 artifact passed public validation, the then-current
   headed workflow and independent final review.
-- [ ] The viewport candidate passes the exact-JAR headed workflow, public
+- [x] The viewport candidate passes the exact-JAR headed workflow, public
   qualification and independent final review.
-- [ ] The maintainer confirms the viewport workflow with their own open
+- [x] The maintainer confirms the viewport workflow with their own open
   layers. Record those mapper observations separately from synthetic tests.
 
-## Next RC after the RC4 field recordings
+## Current-view outcome for 0.23.0
+
+The maintainer used the panel with real layers and supplied recordings
+of multiple scans, colour schemes and edits. The field examples informed
+the detector and its defaults. The [execution checkpoint](../../../docs/superpowers/plans/2026-12-06-missing-highway-execution.md)
+separates these observations from the RC9 package tests. Off-screen
+preparation and persistent marks for live imagery remain outside this
+workflow. See the [release notes](../../../release-notes/0.23.0.md).
+
+## Earlier RC5 plan
 
 The [RC5 field detection and release plan](../../../docs/superpowers/plans/2026-12-10-g011-rc5-field-detection.md)
-starts from published RC4 (`86b283a5`). Its current milestone is planning.
-Use it for short mapped-track matches, busy scans, faint-line sensitivity
-and GitHub prerelease qualification. The notes below record the earlier
-viewport rollout.
+started from published RC4 (`86b283a5`). It covered short mapped-track
+matches, busy scans, faint-line sensitivity and GitHub prerelease
+qualification. The notes below record the earlier viewport rollout.
 
 ## Earlier viewport rollout
 

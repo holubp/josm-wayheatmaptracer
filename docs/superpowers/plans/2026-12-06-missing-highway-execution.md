@@ -1,5 +1,28 @@
 # G011 execution checkpoint
 
+## 2026-12-12 current-view review for 0.23.0
+
+The [RC9 qualification run](https://github.com/holubp/josm-wayheatmaptracer/actions/runs/48973642919)
+passed 3,796 public tests, 13 GUI scenarios, 31 review checks and both
+Legacy performance checks. Independent review of `84385232` requested
+a further recovery test. With the hosted JAR in JOSM 19555 and a local
+test server, adding a way invalidated coverage. The panel prompted
+verification and both finding types returned after verification and a
+fresh scan. Neither scan made network requests.
+
+Separately, the maintainer supplied recordings from open OSM and heatmap
+layers, including hand-drawn examples. Local replays of the same view at
+the new defaults gave identical detected lines across the five palettes.
+None of the 18 isolated mapped-road controls triggered. The examples
+are incomplete and do not establish a map-wide false positive rate.
+Faint traces and loops can still fragment. Keep recordings private.
+
+The stable release takes the RC9 implementation unchanged. The ordinary
+panel scans the visible map on request and keeps marks for the session.
+The [standing imagery decision](../../strava-imagery-use.md) governs
+off-screen preparation separately. Older rollout notes below describe
+the state at each earlier checkpoint.
+
 ## 2026-12-09 ordinary viewport candidate
 
 The maintainer approved reviewing already displayed originals while retaining
