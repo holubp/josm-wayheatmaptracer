@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="276" viewBox="0 0 760 276" role="img" aria-labelledby="title description">
+  <title id="title">Two distances, two different questions</title>
+  <desc id="description">Count the length of the continuous trace around the bend. Separately, measure sideways to the mapped way to decide whether it might explain that trace.</desc>
+  <rect width="760" height="276" rx="12" fill="#102535"/>
+  <g font-family="DejaVu Sans, sans-serif" font-size="18" fill="#f3f6fa">
+
+    <text x="23" y="35" font-weight="bold" fill="#9ef3de">Minimum trace length</text>
+    <text x="737" y="35" text-anchor="end">Along the line · default 10 m</text>
+    <path d="M32 126 Q130 57 253 74 T485 103 H725" stroke="#347880" stroke-width="33" fill="none" stroke-linecap="round"/>
+    <path d="M32 126 Q130 57 253 74 T485 103 H725" stroke="#9ef3de" stroke-width="5" fill="none"/>
+    <path d="M111 83 l-12 -4 5 15 Z M289 79 l-14 -10 -3 15 Z M499 103 l-14 -8 v16 Z" fill="#9ef3de"/>
+    <path d="M32 215 Q130 146 253 163 T485 192 H725" stroke="#ffb143" stroke-width="4" stroke-dasharray="12 7" fill="none"/>
+    <text x="65" y="222" fill="#ffd491">Mapped way</text>
+    <path d="M590 105 V190 M581 115 L590 105 599 115 M581 180 L590 190 599 180" fill="none" stroke="#fff" stroke-width="3"/>
+    <text x="605" y="153">Distance</text>
+    <text x="23" y="258" font-weight="bold">Highway tolerance</text>
+    <text x="737" y="258" text-anchor="end">Sideways · default 7 m</text>
+  </g>
+</svg>

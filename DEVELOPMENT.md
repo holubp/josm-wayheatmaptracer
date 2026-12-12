@@ -1,5 +1,15 @@
 # Development Notes
 
+For mapper instructions see [Quick start](README.md), [eight examples](USER-GUIDE.md),
+[settings](SETTINGS.md) and [troubleshooting](TROUBLESHOOTING.md).
+
+| Developer task | Reference |
+| --- | --- |
+| Build and qualify a JAR | [Build](#build) · [CI](#github-actions-ci) · [Validation profiles](#plugin-jar) · [Host qualification](#missing-highway-review-host-qualification) · [Versioning](#release-versioning) |
+| Check a tracing change | [Selection](#selection-and-live-review) · [Settings](#advanced-alignment-settings) · [Corridor A policy](#corridor-a-tracing-policy) · [Regression fixtures](#fixture-based-regression-testing) |
+| Inspect a failure | [Diagnostic files](#alignment-diagnostics) · [Tile failures](#managed-tile-troubleshooting) · [Bundle analysis](#local-bundle-analysis) |
+| Replay or calibrate | [Format 15](#offline-format-15-replay-development) · [Confidence](#offline-confidence-calibration) · [Palettes](#palette-calibration-workflow) · [Cache extraction](#extract-tiles-from-josm-cache) |
+
 The [methods figure guide](docs/methods/README.md) explains how to reproduce the paper’s examples offline against the released plugin JAR.
 
 Benchmark comparison defaults to strict RC6 equality. The separately approved
@@ -953,3 +963,476 @@ source checks do not paint or fetch tiles while the dataset write lock is held.
 Generic third-party visible imagery still lacks a provider-wide render lease;
 its separate Apply/Redo policy must be resolved before claiming full source
 freshness or release readiness.
+
+## Selection and live review
+
+Select only the way to align a closed ring such as a roundabout. The closing node stays fixed, even with junction adjustment enabled. To align part of a ring, choose two nodes that each occur once in the way. This selects the arc between those nodes in stored way order.
+
+For longer ways, `Select Longest Junctionless Segment` uses endpoints and shared-way nodes to divide the way into maximal candidate ranges, then removes branching or uncertain junction nodes from each candidate's ends. It chooses the longest remaining range with at least two occurrences. A junction can remain an endpoint only when exactly two complete, non-degenerate ways in the active data layer meet there at their respective endpoints. With one node selected alone, the containing way is inferred only when exactly one live way in the active data layer refers to that node and the way has complete geometry. If the node belongs to multiple live ways, select the intended way too. With a way and one node selected, the selector considers the original adjacent ranges containing the hint, trims their junction endpoints, and chooses the longer eligible result. An unsafe junction hint is excluded from the returned range; a safe end-to-end continuation can remain an endpoint. The hint is replaced by the chosen range's two safe endpoints, ready for immediate alignment. Repeated-node ambiguity is rejected and may require splitting the way or choosing a simpler section.
+
+### Stepwise review
+
+The ordinary action runs the saved starting algorithm once. **Refine using A**,
+**Refine using B** and **Smoothen** operate on the exact selected result, including
+a previously smoothed result. Each operation uses the selected parent’s detector.
+Choose among the available results after computation. The preview shows
+the current edit mode and the node changes from the proposed edit plan. Review Undo
+and Redo restore cached geometry, choices, findings and mode without rerunning work.
+
+In Move Existing Nodes, open the arrow beside Refine using A or Refine using B and
+choose **Run in Precise Shape** to refine the selected preview in that mode. If an
+A or B route only failed because the existing nodes could not represent its shape,
+the originating preview offers **Retry A in Precise Shape** or **Retry B in Precise Shape**.
+When a sibling succeeds, use Undo to return to the exact originating preview.
+The retry uses the original capture and edit limits. Successful Precise results pass
+their mode to later steps. If the starting Move result has no usable parent because
+it needs additional shape points, start a fresh Precise Shape alignment.
+
+When the starting A/B result already matches OSM, you can still refine or smooth
+it. Accepting that unchanged result leaves data and Undo history intact.
+
+Medium and Strong smoothing are alternatives from the same unsmoothed selected
+parent. Changing strength does not smooth the Medium result again. Original
+movement permissions, fixed and shared anchors, and whole-preview safety checks
+continue to apply. An unavailable or rejected optional result retains its parent.
+
+Rendered raw high-resolution input can exceed the bounded work available for a
+new refinement capture. That attempt reports a resource refusal and keeps the
+selected stage usable; it does not silently change resolution or run a detector
+with incomplete evidence.
+
+The result review hides while optional work runs. A modeless progress window
+provides Cancel, and the diagnostics menu and shortcut remain available. Returning
+to an earlier stage or selecting another retained root composition keeps its saved
+forward branch; only a successfully published replacement changes that branch.
+Intermediate previews do not edit OSM. One final Apply creates the edit command,
+whose Undo and Redo use stored coordinates. Export diagnostics through the menu or
+shortcut, including after failure or cancellation.
+
+Connections are preserved by default. In the modern preview, use **Disconnect
+selected way at shared nodes…** to choose individual shared-node occurrences or
+all eligible occurrences. The chooser explains unavailable tagged, relation-sensitive
+or incomplete cases and reports the connections being removed. It starts a fresh
+preview; review the highlighted disconnection locations and confirm that exact plan
+before Apply. The choice lasts only for this preview session. Original shared nodes
+and all other ways stay unchanged, and disconnection plus sliding is one Undo operation.
+
+Independent crossings, touches and overlaps require review rather than creating
+connections automatically. For a stream crossing, check the required bridge,
+culvert, tunnel or ford handling yourself; the plugin does not infer or change tags.
+
+Use the selected way alone or select it with the two nodes bounding a
+section. The preview permits panning, zooming and switching candidates.
+Use `Cancel` or `Close`, or supersede an action to cancel pending work. A change to
+the source, settings, projection or relevant OSM data invalidates an old
+preview. Modern routes share final validation.
+
+An applicable managed-source interval plan can Apply as one JOSM command after source
+and network validation; Undo/Redo preserves the complete edit transaction. Generic
+visible-layer interval previews are currently read-only because JOSM does not expose
+an authoritative render revision for a safe interval Apply. Narrow single-range
+visible A/B Apply remains subject to its existing source, geometry, and settings
+guards. Review-required routes need explicit session-local confirmation; blocked
+routes cannot Apply. A failed stale Redo shows a failure and requires a fresh
+alignment attempt.
+
+## Advanced alignment settings
+
+See [settings by task](SETTINGS.md) for user-facing recommendations.
+The following is the implementation reference for saved controls and
+candidate handling.
+
+- `Alignment mode`: use `Move Existing Nodes` for normal OSM ways whose node count should remain stable. Use `Precise Shape` when drawing from a rough sketch or when the existing geometry is too coarse.
+- `Starting algorithm` offers Legacy, Corridor-aware A and experimental Probabilistic B. Legacy uses managed tiles when access is configured and the visible layer otherwise. `Alignment source` selects the source for A and B. Automatic prefers managed tiles when access is configured. Refinement keeps the original capture and sampling. Refine and Smoothen use the displayed stage’s edit mode. In Move Existing Nodes, each A/B menu can run one refinement in Precise Shape.
+- `Inference mode` applies to Legacy on managed tiles. `Stable fixed scale` uses calibrated fixed-scale sampling and avoids broad z15 heat dilation. `Raw high-resolution` uses the source tiles directly. All three algorithms use the configured inference and validation zooms and metre-based sample step on managed tiles.
+- On managed tiles, rough 2-5 node sketches use the same configured `Search half-width (m)`. The 25 m default accommodates displaced paths. A narrower width can help when nearby parallel traces make the intended branch ambiguous.
+- When a preview offers `Retry with wider search...`, the button re-runs the complete unchanged selection once at the larger physical half-width you enter, capped at 14 m. The retry is run-scoped and captures fresh profiles.
+- With a visible layer, Legacy uses the pixel half-width and step. A and B use the pixel step and the larger of the pixel half-width converted to ground metres and the configured metric search half-width. On managed tiles, all three algorithms use the metric search half-width and sample step.
+- `Geometry cleanup...`: opens the dedicated cleanup dialog, also available as `More tools -> Geometry Cleanup Settings...`. Cleanup is disabled by default and applies to future Corridor-aware A candidates in Precise Shape mode.
+- `Geometry cleanup`: choose one effective operation: `Off`, `Reduce points only`, `Conservative`, `Balanced`, `Strong`, or `Custom`. Selecting a named cleanup choice enables constrained cleanup for future slides; upgrading an old disabled configuration remains `Off`. Every constrained choice evaluates the same fixed 6/10/20 m evidence bank, then applies its own monotonic ripple strength, Laplacian strength/pass count, reduction deviation, and fit-retention limits. `Reduce points only` never moves retained coordinates.
+- An enabled choice may add one cleaned sibling while retaining the raw candidate. The preview opens on a valid changed cleaned sibling of the highest-ranked applicable base candidate and prominently reports whether cleanup was unchanged, partial, fully applied, skipped, or rejected. A nonadjacent protected anchor freezes only its smallest safely bounded neighborhood; independent intervals may still be cleaned, and the preview reports both changed intervals and unchanged protected neighborhoods. Unsupported, interpolated, off-raster, no-signal, and scale-conflicted points remain exact local boundaries; they do not automatically disable cleanup on independent valid intervals.
+- `Intensity source`: `Color mapping` is the default for Strava heatmaps. Direct modes use pixel luminance, max channel, or alpha and run a single detector. Legacy supports direct modes on either source, and A and B support them on managed tiles. Visible-layer A and B require Color mapping with both detector expansion options off.
+- `Run alternative detector mappings on current source` requires `Color mapping`. On managed tiles, Legacy, A and B apply the variants to the selected managed color. On a visible layer, only Legacy applies the variants to the single rendered heatmap. Corridor-response alternatives include `hot-corridor`, `blue-corridor`, `bluered-corridor`, `purple-corridor`, `gray-corridor`, and the internal `dual-corridor`. These apply the same shoulder-preserving response after native palette-to-intensity conversion and then run the selected shared tracker. Additional calibration variants include `bluered-cool`, `gray-magenta`, `gray-strict`, and `purple-strict`. Experimental `bluered-combined`, `gray-combined`, and `multi-combined` modes first fuse named color-to-intensity mappings into one intensity field, then run the same ridge tracker on that fused field.
+- Candidate ordering evaluates the selected palette first, a proven complete managed `all-colors-combined` source second, and selected-raster alternative mappings after those source tiers. Every requested mapping remains listed with its outcome, including source or resource unavailability.
+- `Aggregate all managed color schemes into one intensity map` requires managed source tiles and `Color mapping`. It downloads and locally caches the base `hot`, `blue`, `bluered`, `purple`, and `gray` source tiles for the selected segment, converts each through its native semantic intensity mapping, fuses those intensities with the calibrated p=1.25 weighted power mean, and runs ridge tracking on that fused field. The aggregate candidate requires all five base source colors at every required zoom in the same sampling frame. If a required color is unavailable, the selected-palette candidate remains available and the aggregate failure is recorded.
+- `Show aggregate intensity layer`: adds a non-editable `WayHeatmapTracer aggregate intensity` layer after the settings dialog is accepted, even if the aggregate detector candidate itself is disabled. The layer sits immediately above the managed Strava layer, fetches the managed base colors for the visible map area, and visualizes the scalar aggregate field as white on transparent at 80% opacity. A tile is displayed only when all five source colors are usable; incomplete, authentication-blocked, and rate-limited states remain explicitly unavailable rather than rendering a misleading subset. Aggregation uses weighted native semantic intensities with a conservative power-mean emphasis on high-intensity evidence. This visualization is diagnostic only: enabling it does not add palettes to an alignment run or change candidates.
+- `Enable preview candidate rating mode`: default off. The Legacy preview adds `++`, `+`, `0`, `-`, `--` ratings and negative tags for `off-the-line`, `jumping`, `unnecessary kinks`, and `bad junction shapes`.
+- `Use nearby parallel ways as alignment context` is a saved compatibility option. The ordinary A and B action rejects it on both sources and Legacy ignores it. The saved wider-discovery option does not run a wider search in ordinary alignment.
+- `Allow aligning without downloaded OSM area`: default off. Enable only for intentional local heatmap-only drawing when no OSM server area is downloaded.
+- `Adjust junction and endpoint nodes` is a Legacy option and defaults to off. A and B use their own junction policy. Incident-way reconstruction requires the Reattach policy and an eligible junction.
+- `Verbose logging` applies to all three algorithms. `Debug overlay` is available in the Legacy preview.
+- `Bypass managed tile cache...`: use after expired cookies or failed authentication may have caused placeholder or low-quality tiles to be cached. It changes the managed layer URL and starts a new plugin source-tile cache generation, so both JOSM's visible managed layer and the fixed-resolution sampler fetch fresh tiles after you press `OK`.
+
+### Candidate inspection
+
+1. When preview candidate rating mode is enabled in settings, rate candidates with `++`, `+`, `0`, `-`, or `--` and tag negative features. Ratings are exported with the last-slide debug bundle for detector calibration.
+2. While the preview is open, pan/zoom the map and toggle layer visibility in the layer list as needed. The preview dialog is modeless, and candidate switching/rating uses the geometry captured at slide time rather than reprojecting through the later viewport.
+3. Avoid editing the selected way while the preview is open. If the way nodes or source coordinates change, the plugin refuses to switch/apply the stale preview and asks you to run the slide again.
+4. If geometry cleanup is enabled, compare the raw candidate with its separately labeled cleaned candidate. A changed valid cleaned sibling opens initially, while the raw sibling remains selectable. The detail line reports the selected candidate's actual cleanup outcome and point/operation counts. A cleaned candidate is applicable only when its retained heatmap evidence, protected anchors, assignments, and topology checks all pass.
+
+## Alignment capability reference
+
+- Create or refresh a plugin-managed heatmap TMS layer from user-supplied access values. Confirmed HTTP 404 tiles in spatially empty Strava areas are painted transparently instead of showing JOSM's `No tiles at this zoom level` error; authentication, rate-limit, transport, and invalid-image failures remain visible.
+- Choose Strava activity and color for the managed heatmap layer (`all`, `ride`, `run`, `water`, `winter` and `hot`, `blue`, `bluered`, `purple`, `gray`)
+- Align from managed fixed-resolution Strava source tiles, or from the JOSM-rendered heatmap imagery layer using the `0.2.0` rendered-layer sampler and ridge tracker when managed access is unavailable
+- Optionally run the same visible-layer detector with multiple color classifiers (`hot`, `blue`, `bluered`, `purple`, `gray`, internal `dual`, and experimental combined-intensity detectors) and show the resulting candidates in the preview
+- Optionally bypass palette color mapping and sample scalar rendered-pixel intensity directly from luminance, max RGB channel, or alpha for non-Strava or diagnostic scalar imagery
+- Use cross-section gradient evidence, intensity/prominence, raw/B3/B5 peak-center agreement, and source-pixel roughness when ranking ridge candidates and confirming longitudinal stability
+- Resolve ridge geometry through reliable anchor profiles and constrained intervals, reducing short weak side excursions near crossings
+- Treat source-tile resolution as a real evidence limit: sub-source-pixel alternating wiggles are penalized, while sustained bends remain available as candidate geometry
+- Choose Legacy, Corridor-aware A or Probabilistic B as the starting algorithm, then optionally refine or smooth the selected result; these optional operations never run automatically.
+- In corridor-aware mode, combine complementary intermittent recording strands into an additional `sparse corridor` candidate when their longitudinal union is coherent. Direct child evidence and bounded interpolation remain distinct, every elementary child stays selectable, and persistent deep-valley parallel roads remain separate.
+- In corridor-aware mode, map RGB to scalar intensity first, interpolate corridor edges and intensity evidence between source samples, then build local L0/L1/L2 Gaussian levels from the imagery already acquired for the slide. Source pixels define evidence uncertainty, not a grid to which the result must snap.
+- In corridor-aware mode, associate the same longitudinal strand through short gaps, fit confidence-weighted 5 m and 12 m robust corridor references, and add a 32 m reference only for weak signal without sustained motion. One exact second-order centerline optimization follows that evidence; temporary side traces cannot authorize a lateral switch, while sustained weak turns and switchbacks retain the local reference.
+- In corridor-aware mode, constrain fixed anchors before geometry is built, derive endpoint approach direction from the selected branch rather than the connected road, and keep movable endpoints/junctions within both a source-position prior and a hard 10 metre/configured-search limit. Missing reliable branch-approach evidence lowers candidate ranking and remains visible in diagnostics, but does not alone disable Apply; independently detected foldbacks, terminal kinks, or genuine pre-junction crossings still do.
+- Show the slide-time rendered tile zoom used by JOSM in the preview dialog when the heatmap layer exposes one
+- Optionally allow alignment in local/no-download layers, bypassing downloaded-area checks for heatmap-only drawing
+- Optionally allow junction and endpoint nodes to move with the traced heatmap geometry
+- Resolve the heatmap source as a managed source-tile configuration or as a visible imagery layer by managed layer, exact selected layer title, or regex
+- Align one selected way, or one way plus two selected nodes on that way
+- Offer two alignment modes:
+  `Move Existing Nodes` keeps the node count and only moves non-fixed interior nodes
+  `Precise Shape` rebuilds the selected segment from the traced heatmap centerline, reusing existing nodes where possible and adding or removing interior nodes as needed
+- Apply operations use JOSM undo/redo commands. Undoing a precise-shape slide restores its original topology, coordinates, and primitive modified flags, so a layer that was clean before the slide becomes clean again.
+- Keep fixed segment endpoints and shared interior nodes anchored while previewing/applying the result
+- Treat shared interior nodes as fixed anchors to avoid distorting branching topology
+- In the modern alignment path, a crossing, touch or overlap with independently captured, unchanged contextual geometry requires review instead of being blocked solely by that contact. Inspect the exact preview before confirming; for waterways, verify whether a bridge, culvert, tunnel or ford is needed. No tags or connections are inferred, other geometry remains unchanged, and shared nodes stay protected by default. Self-intersections, unsafe geometry, missing authority and stale sources remain blocked.
+- Select the globally longest endpoint/junction-bounded segment, or select a node on an unambiguous way, or a way plus a node, to target the containing segment
+- Configure optional future-slide geometry cleanup, which can reduce heatmap-traced points and, in its combined mode, apply constrained smoothing before reduction while preserving fixed anchors
+- Refuse to edit when the selected segment or proposed aligned geometry would extend outside the downloaded JOSM area
+- Refuse to apply a preview if the selected way or source node coordinates changed while the modeless preview was open
+- Refuse unsafe repeated-node selections where a selected node also occurs elsewhere in the way
+- Keep no-signal, too-weak, and structurally unsafe detector outcomes visible for diagnosis. No-signal candidates, structural/topology/assignment failures, stale-source failures, and downloaded-area failures are blocked and cannot be confirmed or applied. Meaningful-signal candidates with incomplete longitudinal evidence are review-required: their exact final preview can be inspected and explicitly confirmed before Apply. A core clipped by the search boundary is signal-existence evidence, never a measured center; only a bounded short gap between compatible observations may be bridged. Wider retry remains explicit and run-scoped.
+- Detect multiple nearby ridge candidates and allow the user to pick one
+- Show a modeless preview overlay before applying, including a legend, labeled alternative ridge candidates, and a ridge selector that updates the preview before confirmation
+- Export a redacted last-slide debug bundle for remote debugging, including exact settings, sampled color schemes, logs, original/preview geometry, scoring details, sparse-bundle/direct/interpolated CSV evidence, and heatmap tile images
+- Package logs on the JOSM machine with a small bash helper
+
+## Current Limits
+
+- Survey mode is not implemented yet.
+- Access values are kept out of docs and diagnostics, but the current plugin stores them in JOSM preferences rather than OS-backed secure storage.
+- Heatmap interpretation is strongest for `hot`, `bluered`, and `purple`. `gray` and `blue` are supported but may still need additional tuning in difficult cases. `gray` is treated as a dual-color scheme because high-activity traces can become pink/magenta rather than merely brighter gray; `purple` uses the real purple/lavender palette path rather than strict old magenta-only hue matching.
+- Managed Strava imagery consists of rendered PNG tiles. The plugin estimates intensity from pixel colours. It has no access to individual activities or raw activity counts.
+
+- New installations default to Legacy; saved Legacy/A/B starts remain selected. Sparse-corridor parents remain hypotheses, not declarations that several traces are one OSM way.
+- In the earlier corridor-aware tracker, parallel-way awareness was opt-in. The ordinary Legacy action now ignores this compatibility setting and A/B reject it. The compatibility implementation uses downloaded nearby `highway=*` ways as read-only ranking context; it never edits those ways and cannot prove lane or carriageway semantics on its own.
+- With complete managed Strava access values, `Stable fixed scale` and `Raw high-resolution` align from fetched source tiles rather than the current screen capture. This makes sliding independent of the current JOSM zoom and allows the selected way to extend outside the current viewport.
+- Without managed Strava access values, alignment falls back to the legacy visible rendered-layer path. In that fallback mode, the plugin temporarily renders the selected segment plus the search corridor through a normal-resolution virtual JOSM viewport. If one viewport would be too large, it pans that virtual viewport over the extent and stitches the rendered chunks for sampling, then restores the user's previous viewport.
+- Fixed source-tile inference uses the configured inference zoom, validation zoom, search half-width meters, and sample step meters. The fixed-scale sampling reference remains source tile z15, 6.0x reference raster, 0.389 m/px reference view, and about 1.56 m sampling step. New or missing search-width preferences default to a 25 m half-width, allowing realistic lateral displacement beyond the earlier 7.01 m search. Explicitly saved widths are preserved.
+
+## Corridor A Tracing Policy
+
+New Corridor A Precise Shape captures use `corridor-a-r7-owned-measured-core-cost-v1`.
+The prepared correspondence solve retains priority and its existing behavior. Otherwise,
+the exact optimizer uses directly measured heatmap centers as position targets, with a
+smaller competing pull from the smoothed corridor reference. It retains the original
+lateral choices and bounded gap rules. This addresses unsupported zigzags while preserving
+supported bends; weak or ambiguous imagery can still require review.
+
+Predicted points and clipped cores do not acquire measured-position authority. Sparse
+parent corridors remain alternatives alongside their individual strands, and their broad
+envelopes do not prove that a bright trace runs through the middle. Final image support,
+protected anchors, topology and immutable Apply assignments remain independently checked.
+MOVE and other engines retain their behavior. Older R3–R6 replay inputs retain their
+explicit policies, including the historical R5 shoulder restriction. Diagnostics distinguish
+the requested policy from the policy actually executed; unavailable observations stay
+unavailable. Public synthetic tests provide implementation evidence, with real-case and
+release qualification performed separately.
+
+## Offline Confidence Calibration
+
+The v0.22 offline calibration helper fits a fixed regularized logistic model only from independently human-labeled geographic groups, then evaluates its frozen coefficients on a disjoint deterministic holdout. Its model hash binds the parameter, domain, feature encoding, solver, and fixed reliability-gate settings. Public status distinguishes fitted/evaluated from validated: every populated predeclared probability bin needs sufficient independent-site support and a conservative group-level reliability bound within the fixed limit, otherwise empirical confidence remains unavailable. Actual outcome losses and predictions are averaged within a site to total site weight one; public JSON exposes no site identifiers. A numerical 1% severe-error certificate separately counts only eligible sites (an eligible site with any qualifying wrong outcome is an error); an empty eligible cohort is unavailable and even a certificate never grants Apply permission or bypasses deterministic geometry policy.
+
+## Build
+
+Requirements:
+
+- Java 17+
+- Gradle wrapper included (`sh gradlew`)
+- Python 3.11+ available as `python3` for the debug export/analyzer integration test
+
+Build:
+
+```bash
+sh gradlew clean build
+```
+
+### GitHub Actions CI
+
+GitHub Actions runs the public validation profile on Java 17 and Python 3.11,
+then runs the synthetic GUI smoke task under Xvfb after public validation
+passes. CI makes no AI service calls. Its retained artifacts are limited to
+public JUnit XML and HTML reports, the public runner's `summary.json` and
+`status.json`, the smoke task's compact summary, and the verified plugin jar
+after a public PASS. Private OSM data, heatmap tiles, captures, benchmark
+inputs, and raw execution logs stay outside CI artifacts. Controlled timing and
+private benchmark runs remain local workflows; shared CI results are not used
+as release timing evidence.
+
+The private benchmark retains strict RC6 equality by default. Its explicitly
+approved RC10 mode allows the reviewed fitting and junction-protection changes
+while retaining source, repeatability, native-plan, cancellation and 2× speed
+checks. See [the benchmark host guide](scripts/v022-benchmark-host.md) for the
+manifest choice and recorded differences.
+
+### Plugin jar
+
+The plugin jar is produced at:
+
+```text
+build/libs/wayheatmaptracer.jar
+```
+
+For unattended local validation, use Python 3.10+ and install the test
+dependencies in the environment that runs the checks. The scripts use
+`pytest`; the workflow-structure test also uses PyYAML. They do not depend on
+`pytest-subtests`:
+
+```bash
+python3 -m pip install "pytest==9.1.1" "PyYAML==6.0.2"
+```
+
+Then run the public validation profile and keep the JSON status, stage logs,
+JUnit reports, and a verified plugin jar outside `build/`:
+
+```bash
+python3 scripts/run-validation.py --profile public --output /tmp/josm-validation
+```
+
+Use `--background` to launch a plain local process, then inspect its durable
+state with `--status --output /tmp/josm-validation`. `--resume` reuses only
+successful stages whose source, inputs, and environment identity still match.
+The identity includes the installed pytest version. Java build, report, and JAR
+evidence use the same advisory build lock as the private benchmark; do not
+delete that lock file while validation is running.
+The private `rc` profile also requires explicit benchmark and strict replay
+manifest paths plus an explicit private fixture manifest; its inputs and reports
+stay local and are never part of CI. A public result records
+`private_fixture_scope: not-executed`; it does not claim private fixture, RC, or
+release validation.
+
+```bash
+python3 scripts/run-validation.py --profile rc \
+  --benchmark-manifest /path/to/private-benchmark.json \
+  --replay-manifest /path/to/private-replay.json \
+  --fixture-manifest /path/to/private-fixtures.json \
+  --output /tmp/josm-private-validation
+```
+
+The fixture manifest is an external JSON file with this exact schema and three
+archive keys. Each SHA-256 is checked against the archive bytes before Gradle
+starts and bound into resume identity; archives may remain in the local checkout
+or be stored elsewhere. Do not add these files or reports to CI artifacts.
+
+```json
+{
+  "schemaVersion": 1,
+  "fixtures": {
+    "fixtureRegression": {"path": "/private/wayheatmaptracer-testing.zip", "sha256": "<64 hex digits>"},
+    "heatmapArchive": {"path": "/private/extracted-tiles.zip", "sha256": "<64 hex digits>"},
+    "sparseCorridorDebug": {"path": "/private/last-slide-debug.zip", "sha256": "<64 hex digits>"}
+  }
+}
+```
+
+An explicit Gradle `-PvalidationProfile=public` excludes only the five tagged
+private archive cases. `-PvalidationProfile=rc` runs the full suite and requires
+all three archive paths. Calling `./gradlew test` without a profile preserves
+the historical full-suite behavior, including the sparse replay's optional
+assumption when no explicit archive property is supplied.
+
+## Alignment diagnostics
+
+[Collect a failure report](TROUBLESHOOTING.md#save-an-alignment-failure).
+Inspect archives locally. Some fields exist only for particular engines,
+source types and export formats.
+
+Since RC11, modern capture failures and rejected/no-route previews leave the UI usable,
+so you can run `Export Last Alignment Diagnostics` while the failure window remains
+open. An incomplete-relation failure still requires downloading the missing relation
+members before retrying. When a full export is unavailable, a small failure bundle
+records the failure phase and available inference work; it does not claim to contain
+the frozen inputs or an Apply plan. Geometry and topology safety blocks remain active.
+
+For a failed **Refine using A**, **Refine using B**, or **Smoothen** action, export while the
+review window still shows the affected candidate. Look in
+`latest-refinement-action.json` for the action, phase, reason, and parent. An
+edit-envelope refusal identifies the offending edge by its zero-based index.
+For a budget refusal, `corridor-execution.csv` and `b-preparation-refusals.json`
+carry the producer's work and limit facts when available. The refinement lineage
+can also carry per-attempt refusal facts. In a compact refinement export,
+look for `refinement-native-resource-refusals.json`. A missing measurement is
+distinct from a measured zero.
+
+`refinement-visual-context.json` identifies the selected geometry and held
+source imagery when the full Legacy context is too large. If a matching source
+can be registered, `private/refinement-source-overview.png` shows a bounded
+overview. Use the registration in the JSON to locate the geometry on the image.
+`refinement-candidate-quality.json` links stored findings and measurements to
+candidate geometry in the review history.
+`refinement-export-omissions.json` records payloads omitted from a compact export.
+
+The debug bundle covers the latest slide attempt. Depending on the available evidence, it can contain the following files and measurements.
+
+- exact redacted settings used for that slide, including intensity source
+- selected activity, visible color, sampled color schemes, and direct intensity source when enabled
+- immutable original selected geometry, proposed preview geometry, and, after Apply, the actual resulting segment as separate OSM files
+- raw candidate ridge geometries and final fixed-anchor preview geometries as separate OSM files, including review-required and blocked candidates
+- optional checksummed `geometry-quality.csv` (schema 1), separating raw, stored final-preview, and actual applied path measurements. It reports ground length, defined turns, and zero-length segments using a certified local metric frame. Missing slide-time projection information or a mismatch between the selected and stored preview produces an explicit unavailable result with blank measurements. Older bundles remain readable; Legacy's historical zero-valued corridor fields are not evidence of measured straightness or safety.
+- `candidate-metrics.csv`, with detector, visible color, intensity source, source tier, applicability, typed disposition and reason codes, raw score, measurable-quality score, detector prior, calibrated score, longitudinal coverage and gap details, support ratio, mean intensity, mean gradient strength, objective-derived and physical longitudinal stability, SNR, ambiguity, corridor existence/localization confidence, normalized optimizer cost, containment, tube residuals, source-pixel high-frequency residuals/deltas/acceleration, turns, forward-progress violations, unsupported excursions, endpoint quality, edge-pinning, and safety warnings for each candidate
+- `profile-peaks.csv`, with every detected cross-section peak, including offset, intensity, prominence, noise floor, support width, gradient strength/balance, native-vs-filtered maximum agreement, raw/B3/B5 center positions, scale agreement, center uncertainty, filter parameters, and synthetic-center flag
+- `palette-samples.csv`, with every profile's slide-time raster anchor/normal, strongest evidence, strongest gradient evidence, and peak counts for quick detector calibration and geometric reconstruction
+- `profile-intensity.csv`, with every in-raster and off-raster cross-section offset plus native, B3, B5, and profile-normalized scalar intensity
+- `corridor-bands.csv`, with nested shoulder/core boundaries, robust centers, valley ratios, confidence, uncertainty, and parent/child identity
+- `corridor-tracks.csv`, with longitudinal associations, bridged gaps, support, parent/child grouping, and lane/carriageway ambiguity evidence
+- `corridor-tube.csv`, with the robust physical-distance center/tangent, core and shoulder bounds, uncertainty, confidence, scale conflicts, and raw/B3/B5 center evidence
+- `association-decisions.csv`, with the selected strand transitions, predicted and observed offsets, source-pixel residuals, and gap decisions including profile count and physical distance
+- `endpoint-approaches.csv`, with fixed or movable boundary constraints, selected branch anchors, Hermite guide targets, and explicit unsupported reasons
+- `junction-safety.csv` and `junction-context.osm`, with the exact final-preview junction crossing evidence and only the adjacent connected segments that were evaluated
+- `optimizer-costs.csv`, with the selected offset and data, continuity, acceleration, tube, endpoint, containment, and total costs plus exact-state/evaluation counts for every profile/track
+- `geometry-cleanup-local-shape.csv`, with coordinate-free direct provenance, scale conflict, motion/turn support, wrinkle intervention, bend protection, and ambiguity for every retained candidate profile
+- `detector-performance.csv`, with per-detector sampling, extraction, scale association, tracking/grouping, exact optimization, diagnostic serialization, projection, total/unaccounted time, and operation counts
+- `parallel-context.json`, with redacted nearby OSM ids, assignment-relevant tags, distances, directions, overlap, and candidate reservation costs
+- selected candidate, raw candidate scores, calibrated ranking scores, SNR/evidence details, sampled offsets, roughness metrics, screen-space ridge points, and projected East/North ridge points
+- optional human candidate ratings and negative feature tags entered in the preview dialog, stored in both `candidate-ratings.json` and `status.json`
+- `detector-attempts.json`, with every requested source/mapping pair, terminal status, reason, and produced candidate ids
+- `tile-acquisition.json`, with the numeric cache generation, required/optional request purpose, safe tile identity, cache/network status, HTTP status, content type, attempt count, elapsed time, circuit state, cache-hit counts, and suppressed-retry counts. It contains no Cookie header, signed URL, response body, or credential-derived fingerprint.
+- `scale-space.csv`, with L0/L1/L2 transforms, extracted bands, persistence, compatible coarse centers, conflicts, and parallel-parent merges
+- visible-rendered-layer sampling details: source tile zoom captured while JOSM rendered the slide viewport, whether a virtual viewport/chunked capture was used, requested and actual capture bounds, viewport size and bounds, projection units per view pixel, measured ground metres per view/raster pixel, optional native tile resolution and raster footprint, tracker normalization policy, configured and effective cross-section width/step, physical profile count/path length and min/median/p95/max profile spacing, capture size, chunk count, and estimated visible tile range
+- managed all-color aggregate visualization, when source mosaics are available, as `aggregate-intensity/all-colors-combined-z*.png` plus `aggregate-intensity/metadata.json`
+- per-detector profile evidence: cross-section anchors, normals, detected peak offsets/intensities, peak support widths, gradient strength/balance, synthetic center flags, combined detector component weights, and per-detector support statistics
+- verbose/debug log lines captured for that slide
+- rendered heatmap layer capture used by visible-layer sampling
+
+Format-14 adds typed candidate disposition, reason codes, review confirmation and revalidation status, and immutable reviewed/applied preview identities. Format-13 adds search-boundary completeness/side/measured-center fields and cleanup eligible/changed/frozen interval counts. Wider-search retry lineage is retained in the redacted per-slide verbose log. Format-12 adds coordinate-free local-shape evidence and records the highest-ranked applicable base, initial preview candidate, and current selection separately. Format-11 added `tile-acquisition.json`; format 10 keeps robust ripple trend/residual evidence plus a separate cleanup-only absolute short-wave turn cost. Older formats remain readable and missing newer fields are unavailable rather than false zeros. Format-6 introduced runtime/build identity, unit-explicit sampling scale, bridge ownership, checksummed detailed CSV artifacts, and per-detector performance. Format-5 visible-rendered metre fields remain untrusted, and format 4 also has mutable post-Apply original-geometry risks. The export intentionally avoids Strava cookies, signed headers, response bodies, and full signed URLs.
+
+Legacy now stores each candidate's final reconstructed preview before assessment. New self-crossings, nonadjacent touches, and overlapping segments block Apply. An existing contact is preserved automatically only when both affected segments uniquely match the original directed segments exactly. If changed or simplified segments prevent that proof, the preview reports that inheritance is unproven. Sharp bends alone are not blocked. Apply rechecks the unchanged source and the exact displayed preview; this safety check does not improve the tracker’s fit to the heatmap.
+
+### Managed Tile Troubleshooting
+
+1. Save settings while the map is centered on a location that should have the selected activity/color tile, then read the selected-source check result. A visible JOSM fallback tile does not prove that the direct z15 check succeeded.
+2. For authentication failure, paste fresh access values and save. Credential changes advance the numeric tile generation automatically.
+3. For a suspected stale or bad cached response, use `Bypass managed tile cache...`, accept settings, and let the selected-source check run again.
+4. For rate limiting, wait until the reported retry time. Repainting or toggling the aggregate layer does not bypass the pause.
+5. `No tile at probe coordinate` is location-specific; center the map on another known heatmap location and save settings again.
+6. The managed Strava layer paints confirmed spatial HTTP 404 tiles transparently. A `No tiles at this zoom level` notice caused by another layer, zoom condition, or unclassified failure remains separate from plugin-direct selected-source and five-color diagnostics.
+
+### Local bundle analysis
+
+For local numerical analysis of nested bundles and repeated slides:
+
+```bash
+python3 scripts/analyze-debug-bundles.py problems.zip --raw-csv build/debug-candidates.csv
+python3 scripts/analyze-slide-undulations.py problems.zip --csv build/undulations.csv --json build/undulations.json
+python3 scripts/validate-sampling-scale.py --pretty
+```
+
+For refinement lineage archives, the analyzers report unavailable current metrics
+instead of treating nested Legacy root diagnostics as the refinement result.
+
+For a bounded privacy scan and deterministic manifest of many local archives,
+run `scripts/calibrate-lateral-stability.py` with an explicit `--archive-root`,
+include patterns, an ignored `build/` output directory, and
+`--manifest-only --strict`. The shared reader takes one immutable snapshot of each
+non-symlink outer file, validates nested depth, paths, entry types, CRCs, bounded
+stored/deflated/BZIP2/LZMA content, compression ratios, encryption, and duplicate
+contents without extraction. It scans the validated text inventory and ZIP comments
+for credential-like material without echoing values. Quarantined archives are
+excluded from the training/validation/holdout split lock.
+
+## Offline Format-15 Replay (development)
+
+The v0.22 corpus tool recognizes legacy diagnostic bundles and the exact frozen
+Format-15 production signature. Inventory errors remain typed failures in strict
+replay, including when other cases succeed. Generate the manifest with
+`scripts/v022-corpus.py inventory`, then run the `v022Replay` Gradle task with
+`--strict --offline`, an explicit engine list, output path, and empty ablation
+configuration. Current production replay covers frozen scalar inference and final
+geometry. A bundle may record one versioned scalar or final-geometry output fingerprint
+for a requested engine. The CLI reports reproduction fidelity separately from positive
+quality, so a faithfully reproduced no-route or resource-limited result still fails
+quality. Bundles without the level-specific artifact remain readable and report fidelity
+unavailable. Raster preprocessing, full edit plans, and deterministic expected
+cancellation remain unfinished.
+
+Development Legacy→B Hybrid bundles additionally freeze the actual Legacy raster and
+occurrence/simplification policy. They retain actual Legacy seeds, B references,
+section choices, fallback reasons and measured quality in `legacy-b-provenance.bin`,
+with native B work separately recorded in `legacy-b-native-work.json`. Live export
+and offline expected-output recording use the same production implementation.
+Strict replay recomputes this intermediate record; matching archive checksums alone
+cannot substitute different intermediate outputs. These captures contain private
+geometry and imagery and must stay out of public CI inputs.
+
+Format-15 interval bundles from the ordinary modern preview also carry one bounded
+private frozen source frame, the original partition authority, and each interval's
+production request. The strict interval runner recomputes the partition and every
+interval through the production engines before comparing the composed preview and
+plan identity. Its interval-production capability is separate from `FULL_EDIT_PLAN`,
+which remains unavailable. Older interval artifact-only bundles remain readable but
+cannot pass strict interval replay. Use `More tools -> Export Last Alignment
+Diagnostics` immediately after each reference attempt; keep human case annotations
+separate from Apply or Cancel, which are not quality labels.
+
+New explicit-disconnection bundles retain the original source, chosen occurrences,
+replacement identities, proposed ports, contact evidence and exact confirmation
+identity in versioned frozen artifacts and `disconnection-review.json`. Production
+replay recomputes the plan and compares this evidence. New contact-only previews
+also export checksummed `contact-review.json`. Older archives keep their original
+wire/fingerprint identities; missing newer fields provide no disconnection authority
+or implied contact/confirmation evidence. These checks do not claim general
+`FULL_EDIT_PLAN` replay or replaying the JOSM Apply transaction.
+
+### Capturing the fourteen alignment reference cases
+
+Choose the engine in settings and collect the fourteen reference cases through the
+ordinary action, which records the actual source policy,
+route choices, and final composed geometry. Managed tiles are preferred when access
+is configured; otherwise the ordinary action captures the selected visible imagery.
+
+## Palette Calibration Workflow
+
+For color-scheme tuning, use `More tools -> Diagnostics -> Export Heatmap Calibration Tiles` after selecting the relevant way or way segment. The plugin downloads and exports original tile images for the same selected segment across the base Strava color schemes: `hot`, `blue`, `bluered`, `purple`, and `gray`. The bundle contains mosaics, source tiles, and tile metadata, but not cookies or signed URLs.
+
+Analyze a calibration bundle or an existing last-slide debug bundle offline:
+
+```bash
+python3 scripts/heatmap-palette-lab.py /path/to/heatmap-calibration.zip --output-dir build/palette-lab --copy-images
+```
+
+The script also accepts image directories and extracted JOSM cache tiles. It writes `images.csv`, `palette-clusters.csv`, and `scheme-summary.csv`; add `--write-pixels` when you need per-color samples for deeper fitting. Add `--analyze-filters` to write `filter-summary.csv`, which compares the planned B3 and B5 profile filters against raw cross-section centers for each exported image. This is intended to let palette parameters and convolution filters be tuned numerically from real rendered tiles instead of by visual guessing.
+
+## Developer tools
+
+To test a local build, follow the [manual installation steps](README.md#install-or-update)
+using the JAR from [your build](#plugin-jar). Keep test profiles separate
+from profiles containing saved access values.
+
+The following scripts support local development.
+
+- `scripts/install-private-plugin.sh`
+- `scripts/package-debug-bundle.sh` for older manual log/tile collection workflows
+- `scripts/analyze-debug-bundles.py` to aggregate exported debug bundles by visible color, detector, subjective rating, SNR, and roughness
+- `scripts/heatmap-palette-lab.py` to extract rendered heatmap palette clusters and current color-to-intensity scores from debug bundles, calibration bundles, or image/cache tile dumps
+
+## Extract Tiles From JOSM Cache
+
+If you cannot provide screenshots directly, you can extract cached TMS tiles from a local JOSM cache directory.
+
+1. Close JOSM first, or copy the cache directory to a temporary folder so the cache files are not being written while you read them.
+2. List the available TMS layer prefixes:
+
+```bash
+sh gradlew extractJosmTmsCache --args="--cache-dir /path/to/JOSM/cache/tiles --list-prefixes"
+```
+
+3. Pick the prefix that matches the heatmap layer title and extract a sample set:
+
+```bash
+sh gradlew extractJosmTmsCache --args="--cache-dir /path/to/JOSM/cache/tiles --prefix 'Your Heatmap Layer Title' --out-dir build/extracted-tiles --limit 200"
+```
+
+4. Keep cache databases private. Review extracted tiles locally before sharing anything.
+
+The extractor reads JOSM's current `TMS_BLOCK_v2.key` and `TMS_BLOCK_v2.data` cache format directly.

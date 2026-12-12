@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="263" viewBox="0 0 760 263" role="img" aria-labelledby="title description">
+  <title id="title">New path or displaced road?</title>
+  <desc id="description">On the left, activity follows the mapped way and a separate route. On the right, one activity line runs beside a way with no activity on it.</desc>
+  <rect width="760" height="263" rx="12" fill="#102535"/>
+  <g font-family="DejaVu Sans, sans-serif" font-size="18" fill="#f3f6fa">
+
+    <defs>
+      <g id="trace" fill="none" stroke-linecap="round">
+        <path d="M37 139 C140 148 169 73 344 73" stroke="#347880" stroke-width="31"/>
+        <path d="M37 139 C140 148 169 73 344 73" stroke="#baf3d9" stroke-width="11"/>
+      </g>
+      <path id="road" d="M37 193 C140 202 169 127 344 127" fill="none" stroke="#ffb143" stroke-width="4" stroke-dasharray="11 6"/>
+    </defs>
+    <path d="M380 17 V245" stroke="#69808d"/>
+    <text x="190" y="34" text-anchor="middle" font-weight="bold">Missing way</text>
+    <use href="#trace"/><use href="#trace" y="54"/><use href="#road"/>
+    <text x="190" y="239" text-anchor="middle">Two distinct lines of activity</text>
+    <g transform="translate(380 0)">
+      <text x="190" y="34" text-anchor="middle" font-weight="bold">Suspicious deviations</text>
+      <use href="#trace"/><use href="#road"/>
+      <text x="190" y="239" text-anchor="middle">One line beside the mapped way</text>
+    </g>
+  </g>
+</svg>

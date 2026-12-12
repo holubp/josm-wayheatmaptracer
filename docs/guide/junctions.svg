@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="195" viewBox="0 0 760 195" role="img" aria-labelledby="title description">
+  <title id="title">Select a section between junctions</title>
+  <desc id="description">Two branching junctions divide the way. Only nodes inside the longest section are selected, from the first ordinary node to the last.</desc>
+  <rect width="760" height="195" rx="12" fill="#102535"/>
+  <g font-family="DejaVu Sans, sans-serif" font-size="18" fill="#f3f6fa">
+
+    <text x="20" y="33" font-weight="bold">Ctrl+Shift+J</text>
+    <text x="740" y="33" text-anchor="end">Select the way first</text>
+    <path d="M23 100 H737 M153 100 V51 M607 100 V153" stroke="#94a9bb" stroke-width="5" fill="none"/>
+    <path d="M212 100 H548" stroke="#62e6c4" stroke-width="9"/>
+    <g fill="#eef5fb" stroke="#102535" stroke-width="2"><circle cx="23" cy="100" r="6"/><circle cx="84" cy="100" r="6"/><circle cx="290" cy="100" r="6"/><circle cx="379" cy="100" r="6"/><circle cx="463" cy="100" r="6"/><circle cx="672" cy="100" r="6"/><circle cx="737" cy="100" r="6"/></g>
+    <g fill="#62e6c4" stroke="#102535" stroke-width="3"><circle cx="212" cy="100" r="10"/><circle cx="548" cy="100" r="10"/></g>
+    <g fill="#ffb143" stroke="#102535" stroke-width="2"><rect x="144" y="91" width="18" height="18"/><rect x="598" y="91" width="18" height="18"/></g>
+    <text x="380" y="77" text-anchor="middle" fill="#62e6c4">Selected section</text>
+    <text x="212" y="137" text-anchor="middle">Start</text><text x="548" y="137" text-anchor="middle">End</text>
+    <text x="380" y="176" text-anchor="middle" fill="#ffd491">The two orange junctions stay outside the selection.</text>
+  </g>
+</svg>

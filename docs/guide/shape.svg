@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="376" viewBox="0 0 760 376" role="img" aria-labelledby="title description">
+  <title id="title">Move Existing Nodes and Precise Shape</title>
+  <desc id="description">With three nodes the upper way misses both bends. Extra points let the lower way follow the S curve while keeping both endpoints.</desc>
+  <rect width="760" height="376" rx="12" fill="#102535"/>
+  <g transform="translate(0 30)" font-family="DejaVu Sans, sans-serif" font-size="18" fill="#f3f6fa">
+
+    <defs>
+      <g id="band" fill="none" stroke-linecap="round">
+        <path d="M32 100 C164 -37 254 62 374 93 S565 156 728 66" stroke="#347880" stroke-width="34"/>
+        <path d="M32 100 C164 -37 254 62 374 93 S565 156 728 66" stroke="#abe7cf" stroke-width="16"/>
+      </g>
+      <circle id="node" r="5.5" fill="#fff" stroke="#144cd6" stroke-width="3"/>
+    </defs>
+    <text x="20" y="-4" font-weight="bold">Move Existing Nodes</text><text x="740" y="-4" text-anchor="end">3 nodes</text>
+    <use href="#band"/>
+    <path d="M32 100 L374 93 728 66" fill="none" stroke="#529fff" stroke-width="4"/>
+    <use href="#node" x="32" y="100"/><use href="#node" x="374" y="93"/><use href="#node" x="728" y="66"/>
+    <path d="M20 157H740" stroke="#69808d"/>
+    <g transform="translate(0 187)">
+      <text x="20" y="-4" font-weight="bold">Precise Shape</text><text x="740" y="-4" text-anchor="end">More nodes around bends</text>
+      <use href="#band"/>
+      <path d="M32 100 L75 62 119 45 169 39 230 49 295 69 374 93 454 114 522 123 587 118 656 99 728 66" fill="none" stroke="#144cd6" stroke-width="4"/>
+      <g><use href="#node" x="32" y="100"/><use href="#node" x="75" y="62"/><use href="#node" x="119" y="45"/><use href="#node" x="169" y="39"/><use href="#node" x="230" y="49"/><use href="#node" x="295" y="69"/><use href="#node" x="374" y="93"/><use href="#node" x="454" y="114"/><use href="#node" x="522" y="123"/><use href="#node" x="587" y="118"/><use href="#node" x="656" y="99"/><use href="#node" x="728" y="66"/></g>
+    </g>
+  </g>
+</svg>
