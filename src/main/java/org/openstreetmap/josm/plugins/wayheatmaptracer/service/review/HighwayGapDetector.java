@@ -1445,13 +1445,50 @@ public final class HighwayGapDetector {
             if (explained) {
                 classifyInTolerance(edges, labels, i, end, options, roads, token);
             } else if (overlap < MIN_COMPARISON_OVERLAP_METRES) {
-                Arrays.fill(labels, i, end, Evidence.MISSING);
+                boolean shadowed = i == 0 && end == edges.size() && shortRoadShadow(edges, raster, options, token);
+                Arrays.fill(labels, i, end, shadowed ? Evidence.SHADOWED : Evidence.MISSING);
             } else {
                 classifyAlongRoad(edges, labels, i, end, raster, options, token);
             }
             i = end;
         }
         return labels;
+    }
+
+    // A short fringe may not span six metres between edge midpoints. Require the
+    // full comparison distance on the mapped core itself, never extend the fringe.
+    private static boolean shortRoadShadow(List<RidgeEdge> edges, Raster raster,
+            ReviewScanOptions options, CancellationToken token) {
+        if (edges.size() < 2) return false;
+        RidgeEdge first = edges.get(0), last = edges.get(edges.size() - 1);
+        Road road = first.road.road;
+        double start = road.position(first.a.x, first.a.y);
+        double end = road.position(last.b.x, last.b.y);
+        double centre = (start + end) / 2;
+        double span = Math.max(Math.abs(end - start) * road.length, MIN_COMPARISON_OVERLAP_METRES / first.pitch);
+        double half = span / (2 * road.length);
+        if (centre - half < 0 || centre + half > 1 || span * 2 > MAX_SEPARATION_PROBES) return false;
+
+        double direction = Math.signum(end - start);
+        double minimumCore = MIN_PEAK;
+        for (RidgeEdge edge : edges) {
+            check(token);
+            if (!edge.direct || edge.road.road != road
+                    || direction * (edge.dx * road.dx + edge.dy * road.dy) < ROAD_DIRECTION * road.length
+                    || onRoad(edge, raster, options).evidence != Evidence.SHADOWED) return false;
+            minimumCore = Math.max(minimumCore, BROAD_CORE_DOMINANCE * Math.max(edge.a.strength, edge.b.strength));
+        }
+
+        // Sample at most half a native pixel apart, including the ends of the road window.
+        double x = road.ax + (centre - half) * road.dx, y = road.ay + (centre - half) * road.dy;
+        double dx = 2 * half * road.dx, dy = 2 * half * road.dy;
+        if (!raster.frame.containsSegment(raster.available, x, y, x + dx, y + dy)) return false;
+        int steps = (int) Math.ceil(span * 2);
+        for (int i = 0; i <= steps; i++) {
+            double value = raster.sample(x + dx * i / steps, y + dy * i / steps);
+            if (!Double.isFinite(value) || value < minimumCore) return false;
+        }
+        return true;
     }
 
     private static void classifyInTolerance(List<RidgeEdge> edges, Evidence[] labels, int start, int end,

@@ -712,6 +712,45 @@ class HighwayGapDetectorTest {
         assertTrue(portions(scene.scan(options)).isEmpty());
     }
 
+    @Test void shortWeakSidebandNeedsAContinuousDominantRoadToBeShadowed() {
+        for (double direction : new double[] {1, -1}) {
+            Scene scene = shortSideband(7, .39);
+            scene.broadRidge(-35, 35, 3.8, 11.6);
+            assertEquals(Optional.of(RidgeDecision.MISSING), scene.decision(scene.scan(CASE_OPTIONS), 0, 12));
+            scene.road(1, -40 * direction, 0, 40 * direction, 0);
+            var result = scene.scan(CASE_OPTIONS);
+            assertEquals(Optional.of(RidgeDecision.SHADOWED), scene.decision(result, 0, 12));
+            assertTrue(portions(result).isEmpty());
+        }
+    }
+
+    @Test void shortIndependentSidebandsRemainMissingBesideAMappedRoad() {
+        for (Scene scene : List.of(shortSideband(6, .39), shortSideband(5, .92))) {
+            scene.road(1, -40, 0, 40, 0);
+            assertPortion(scene.scan(CASE_OPTIONS), Reason.MISSING_WAY, 5, 8);
+            scene.broadRidge(-35, 35, 3.8, 7.8);
+            assertPortion(scene.scan(CASE_OPTIONS), Reason.MISSING_WAY, 5, 8);
+        }
+    }
+
+    @Test void shortStrongSidebandOrTruncatedRoadDoNotProveAShadow() {
+        Scene strong = shortSideband(5, .92);
+        strong.road(1, -40, 0, 40, 0);
+        strong.broadRidge(-35, 35, 3.8, 11.6);
+        assertPortion(strong.scan(CASE_OPTIONS), Reason.MISSING_WAY, 5, 8);
+
+        Scene stub = shortSideband(7, .39);
+        stub.road(1, -2.7, 0, 2.7, 0);
+        stub.broadRidge(-35, 35, 3.8, 11.6);
+        assertPortion(stub.scan(CASE_OPTIONS), Reason.MISSING_WAY, 5, 8);
+    }
+
+    private static Scene shortSideband(double length, double strength) {
+        Scene scene = new Scene(50, .35, 15);
+        scene.ridge(-length / 2, 12, length / 2, 12, strength, 2.4);
+        return scene;
+    }
+
     @Test void dominantBroadMappedTraceDoesNotFlagAnAttachedWeakSideband() {
         for (double phase : new double[] {0, .35, .65}) {
             Scene scene = nativeSideband(phase, .39);
