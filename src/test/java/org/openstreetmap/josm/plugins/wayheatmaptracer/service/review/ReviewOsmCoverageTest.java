@@ -53,6 +53,119 @@ class ReviewOsmCoverageTest {
         ProjectionRegistry.setProjection(Projections.getProjectionByCode("EPSG:3857"));
     }
 
+    @Test void autoCheckReusesOnlyCheckedDownloadsForThisDatasetRevisionAndApi() {
+        var left = new Bounds(0, 0, .01, .01);
+        var right = new Bounds(0, .02, .01, .03);
+        var data = new DataSet();
+        data.addDataSource(new DataSource(left, API));
+        data.addDataSource(new DataSource(right, null));
+        var layer = new OsmDataLayer(data, "open map", null);
+        var server = new AtomicReference<>(API);
+        var calls = new ArrayList<Bounds>();
+        var verification = new ReviewOsmCoverage(server::get, (api, bounds, token) -> {
+            calls.add(bounds);
+            var detached = new DataSet();
+            detached.addDataSource(new DataSource(bounds, null));
+            return detached;
+        });
+        var token = new CancellationToken();
+        var first = new Footprint(new Area(left.asRect()));
+        var both = new Footprint(new Area(new Bounds(0, 0, .02, .04).asRect()));
+        var initial = verification.planForScan(layer, first, token).orElseThrow();
+        assertTrue(calls.isEmpty());
+        assertTrue(verification.accept(layer, verification.verify(initial, token), token));
+        assertTrue(verification.planForScan(layer, first, token).isEmpty());
+        var expanded = verification.planForScan(layer, both, token).orElseThrow();
+        var result = verification.verify(expanded, token);
+        assertEquals(List.of(left, right), calls);
+        assertEquals(ReviewOsmCoverage.Reason.NO_MATCHING_OSM_EVIDENCE, result.issues().get(0).reason());
+        assertTrue(verification.accept(layer, result, token));
+        assertTrue(verification.planForScan(layer, both, token).isEmpty(), "Do not repeat a partial verification");
+        var checked = verification.coverage(layer, token).verified().area();
+        assertTrue(checked.contains(.005, .005));
+        assertFalse(checked.contains(.025, .005), "Checked but unverified must stay unassessed");
+        verification.verify(verification.plan(layer, both, token), token);
+        assertEquals(List.of(left, right, left, right), calls, "Manual verification always refreshes");
+        server.set("https://other.invalid");
+        assertTrue(verification.planForScan(layer, both, token).isPresent());
+        server.set(API);
+        addPath(data, 20, .006);
+        assertTrue(verification.planForScan(layer, both, token).isPresent());
+    }
+
+    @Test void failedWideCheckDoesNotHideCleanSubviewOrStartAnEmptyScanOnRepeat() {
+        var wide = new Bounds(0, 0, .01, .02);
+        var data = new DataSet();
+        data.addDataSource(new DataSource(wide, API));
+        var layer = new OsmDataLayer(data, "open map", null);
+        var calls = new AtomicInteger();
+        var verification = new ReviewOsmCoverage(() -> API, (server, bounds, token) -> {
+            calls.incrementAndGet();
+            var remote = new DataSet();
+            remote.addDataSource(new DataSource(bounds, null));
+            if (bounds.getMinLon() < .01) addPath(remote, 20, .006);
+            return remote;
+        });
+        var token = new CancellationToken();
+        var view = new Footprint(new Area(wide.asRect()));
+        for (int click = 0; click < 2; click++) {
+            var result = verification.verify(verification.planForScan(layer, view, token).orElseThrow(), token);
+            assertEquals(ReviewOsmCoverage.Reason.UNEXPLAINED_HIGHWAY, result.issues().get(0).reason());
+            var receipt = verification.validate(layer, result, token).orElseThrow();
+            assertFalse(receipt.hasVerifiedArea(view));
+            assertTrue(verification.publish(layer, receipt, () -> true, token));
+            assertEquals(1, calls.get(), "No extra request for an identical conclusive failure");
+        }
+        var right = new Footprint(new Area(new Bounds(0, .01, .01, .02).asRect()));
+        var result = verification.verify(verification.planForScan(layer, right, token).orElseThrow(), token);
+        assertTrue(result.verified().area().equals(right.area()));
+        assertEquals(2, calls.get(), "A smaller view can now verify successfully");
+    }
+
+    @Test void automaticRequestLimitCountsOnlyPendingReadsAndKeepsEarlierProof() {
+        var data = new DataSet();
+        for (int i = 0; i < 18; i++)
+            data.addDataSource(new DataSource(new Bounds(0., .02 * i, .01, .02 * i + .01), API));
+        var layer = new OsmDataLayer(data, "open map", null);
+        var calls = new AtomicInteger();
+        var verification = new ReviewOsmCoverage(() -> API, (server, bounds, token) -> {
+            calls.incrementAndGet();
+            var remote = new DataSet();
+            remote.addDataSource(new DataSource(bounds, null));
+            return remote;
+        });
+        var token = new CancellationToken();
+        var first = new Footprint(new Area(new Bounds(0, 0, .01, .01).asRect()));
+        var seventeen = new Footprint(new Area(new Bounds(0, 0, .01, .33).asRect()));
+        var all = new Footprint(new Area(new Bounds(0, 0, .01, .35).asRect()));
+        assertTrue(verification.accept(layer, verification.verify(verification.plan(layer, first, token), token), token));
+        var over = verification.verify(verification.planForScan(layer, all, token).orElseThrow(), token);
+        assertEquals(ReviewOsmCoverage.Reason.ZOOM_IN, over.issues().get(0).reason());
+        assertTrue(verification.accept(layer, over, token));
+        assertEquals(1, calls.get());
+        assertTrue(verification.coverage(layer, token).verified().area().equals(first.area()));
+        var allowed = verification.verify(verification.planForScan(layer, seventeen, token).orElseThrow(), token);
+        assertEquals(17, calls.get(), "One saved check and sixteen new reads");
+        assertTrue(verification.accept(layer, allowed, token));
+        assertTrue(verification.planForScan(layer, seventeen, token).isEmpty());
+    }
+
+    @Test void failedTransferRemainsRetryableOnNextScan() {
+        var bounds = new Bounds(0, 0, .01, .01);
+        var data = new DataSet();
+        data.addDataSource(new DataSource(bounds, API));
+        var layer = new OsmDataLayer(data, "open map", null);
+        var view = new Footprint(new Area(bounds.asRect()));
+        var token = new CancellationToken();
+        var verification = new ReviewOsmCoverage(() -> API, (api, box, cancel) -> {
+            throw new org.openstreetmap.josm.io.OsmTransferException("offline");
+        });
+        var plan = verification.planForScan(layer, view, token).orElseThrow();
+        assertTrue(verification.accept(layer, verification.verify(plan, token), token));
+        assertTrue(verification.coverage(layer, token).verified().area().isEmpty());
+        assertTrue(verification.planForScan(layer, view, token).isPresent());
+    }
+
     @Test void verifiesOnlyTheClippedRequestsAndLeavesMissingServerHighwaysUnassessed() {
         var left = new Bounds(0, 0, .02, .01);
         var right = new Bounds(0, .02, .02, .03);

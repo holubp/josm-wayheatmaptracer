@@ -35,6 +35,8 @@ class HighwayReviewDialogTest {
         findButton(panel, "Scan this view").doClick(0);
         panel.liveControls(true, true, true, "Verifying OSM coverage…");
         assertFalse(findButton(panel, "Verify OSM coverage").isEnabled());
+        assertFalse(findButton(panel, "Scan this view").isEnabled());
+        assertTrue(findButton(panel, "Scan this view").getToolTipText().contains("OSM API"));
         findButton(panel, "Cancel verification").doClick(0);
         assertEquals(List.of("verify", "scan", "cancel"), calls);
     }
@@ -85,7 +87,7 @@ class HighwayReviewDialogTest {
         for (int width : List.of(200, 260, 440)) {
             panel.setSize(width, 420);
             layoutTree(panel);
-            for (String action : List.of("Verify OSM coverage", "Scan this view", "Previous", "Next", "Ignore", "Done", "To review")) {
+            for (String action : List.of("Verify OSM coverage", "Scan this view", "Previous", "Next", "Ignore", "Done", "To review", "Debug info")) {
                 var button = findButton(panel, action);
                 assertTrue(button.getWidth() >= button.getPreferredSize().width,
                         () -> action + " clipped at dock width " + width);
@@ -562,9 +564,30 @@ class HighwayReviewDialogTest {
         assertFalse(keep.isSelected());
         assertSame(child(panel, javax.swing.JCheckBox.class, c -> "In view only".equals(c.getText())).getParent(),
                 keep.getParent());
-        var debug = findButton(panel, "Debug");
+        var debug = findButton(panel, "Debug info");
         assertSame(findButton(panel, "To review").getParent(), debug.getParent());
         assertFalse(debug.isEnabled());
+    }
+
+    @Test void shortLiveDockWithLargeFontsCanReachKeepZoomAndDebugInfo() {
+        var panel = new HighwayReviewDialog.Panel(new Recording(),
+                new org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanOptions(25, 7));
+        panel.liveControls(true, true, false, "");
+        panel.update(view(List.of(), Optional.empty()));
+        var keep = child(panel, javax.swing.JCheckBox.class, c -> "Keep zoom".equals(c.getText()));
+        var debug = findButton(panel, "Debug info");
+        for (var control : List.of(keep, debug, findButton(panel, "Verify OSM coverage"), findButton(panel, "Scan this view")))
+            control.setFont(control.getFont().deriveFont(16f));
+        panel.setSize(195, 160);
+        layoutTree(panel);
+        layoutTree(panel);
+        for (var control : List.of(keep, debug)) {
+            var bounds = new java.awt.Rectangle(control.getSize());
+            control.scrollRectToVisible(bounds);
+            assertTrue(control.getWidth() >= control.getPreferredSize().width && control.getVisibleRect().contains(bounds),
+                    () -> control.getText() + " must be reachable in the short dock " + control.getVisibleRect());
+        }
+        assertTrue(panel.rows.getParent().getHeight() >= 30, "Leave room to select a finding");
     }
 
     @Test void findingFiltersFitNarrowDockAndLocalSelectionRequiresExplicitFit() {
@@ -607,7 +630,8 @@ class HighwayReviewDialogTest {
         assertEquals(Optional.of(Reason.SUSPICIOUS_DEVIATION), type.get());
         panel.setSize(195, 265);
         layoutTree(panel);
-        assertTrue(types.getWidth() >= types.getPreferredSize().width);
+        assertTrue(types.getWidth() >= types.getPreferredSize().width,
+                () -> types.getBounds() + " needs " + types.getPreferredSize() + " " + findingsLayout(panel.rows));
         assertTrue(inView.getWidth() >= inView.getPreferredSize().width);
         assertTrue(fit.getWidth() >= fit.getPreferredSize().width);
         var count = child(panel, javax.swing.JLabel.class, l -> "2 of 2 shown".equals(l.getText()));
@@ -708,7 +732,7 @@ class HighwayReviewDialogTest {
                         Map.of(Coverage.ASSESSED, footprint, Coverage.BOUNDARY_MARGIN, footprint), false,
                         List.of(missing, deviation), List.of(), Optional.of(deviation),
                         new Actions(true, true, false, true, true, true)));
-                assertTrue(findButton(dialog, "Debug").isEnabled());
+                assertTrue(findButton(dialog, "Debug info").isEnabled());
                 for (var size : List.of(new java.awt.Dimension(260, 320), new java.awt.Dimension(321, 229))) {
                     dialog.setSize(size);
                     layoutTree(dialog);
@@ -720,7 +744,7 @@ class HighwayReviewDialogTest {
                                 "Finding must be clickable in the dock at " + size + ": " + index + " " + findingsLayout(rows));
                     }
                     for (String action : List.of("Prepare imagery", "Scan for missing paths", "Previous", "Next", "Ignore", "Done",
-                            "To review", "Debug")) {
+                            "To review", "Debug info")) {
                         var button = child(dialog, javax.swing.JButton.class, value -> action.equals(value.getText()));
                         assertTrue(button.getVisibleRect().contains(button.getWidth() / 2, button.getHeight() / 2),
                                 "Review action must be visible in the dock: " + action);

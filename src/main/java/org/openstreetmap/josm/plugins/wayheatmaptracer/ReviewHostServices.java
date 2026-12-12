@@ -125,8 +125,10 @@ record ReviewHostServices(TileFetchCoordinator coordinator, ReviewSourceCapabili
         return coverage.apiIdentity();
     }
 
-    ReviewOsmCoverage.Plan planVerification(LiveView captured, CancellationToken token) {
-        return coverage.plan(captured.editLayer(), captured.display().viewport(), token);
+    Optional<ReviewOsmCoverage.Plan> planVerification(LiveView captured, CancellationToken token, boolean forScan) {
+        var viewport = captured.display().viewport();
+        return forScan ? coverage.planForScan(captured.editLayer(), viewport, token)
+                : Optional.of(coverage.plan(captured.editLayer(), viewport, token));
     }
 
     ReviewOsmCoverage.Result verify(ReviewOsmCoverage.Plan plan, CancellationToken token, ReviewOsmCoverage.ReadObserver observer) {

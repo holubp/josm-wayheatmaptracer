@@ -453,24 +453,20 @@ public final class MissingHighwayGuiSmokeMain {
                     await("recording baseline ready", () -> button(panel, "Save review ZIP…").isEnabled());
                     click(panel, "Back to findings");
                 }
-                assertBareScanDoesNotRepaint(map, panel);
-                require(edt(() -> hasLabel(panel, "Verify OSM coverage, then scan this view again")),
-                        "Unverified scan must explain verification and rescan");
+                assertOneClickScanDoesNotRepaint(map, panel);
                 var afterFirstScan = liveQueries(api);
-                require(afterFirstScan.equals(beforeFirstScan), "Unverified Scan made a request: " + beforeFirstScan + " -> " + afterFirstScan);
-
-                click(panel, "Verify OSM coverage");
-                await("explicit verification identifies the witness-free hole", () -> hasLabel(panel, "OSM coverage partly verified")
-                        && hasLabel(panel, "unchanged mapped highway node"));
+                require(edt(() -> hasLabel(panel, "OSM coverage partly verified")
+                        && hasLabel(panel, "unchanged mapped highway node") && hasLabel(panel, "OSM coverage unknown")),
+                        "Automatic verification must explain the witness-free hole");
                 var beforeVerifiedScan = liveQueries(api);
                 require(beforeVerifiedScan.osmMap() == 6 && beforeVerifiedScan.osmUncachedMap() == 3
                         && beforeVerifiedScan.osmCapabilities() == beforeFirstScan.osmCapabilities()
                         && beforeVerifiedScan.tileTransport() == beforeFirstScan.tileTransport(),
-                        "Only three uncached OSM map reads should have occurred during Verify: " + beforeVerifiedScan);
+                        "Scan must only make the three uncached OSM verification reads: " + beforeVerifiedScan);
                 if (!preexisting) passed(run, Check.LIVE_VERIFY_BEFORE_ASSESSMENT);
 
                 click(panel, "Scan this view");
-                await("verified scan completion", () -> hasLabel(panel, "Scan complete"));
+                await("verified scan completion", () -> !button(panel, "Cancel scan").isEnabled() && hasLabel(panel, "Scan complete"));
                 require(edt(() -> hasLabel(panel, "Scan complete with partial coverage") && hasLabel(panel, "Area assessed")
                         && hasLabel(panel, "Imagery unavailable") && hasLabel(panel, "OSM coverage unknown")
                         && matches(rowTexts(panel), "To review", "Missing way", SUSPICIOUS_DEVIATIONS)),
@@ -495,7 +491,7 @@ public final class MissingHighwayGuiSmokeMain {
                         var cancel = button(panel, "Cancel scan");
                         require(scan.isEnabled() && !cancel.isEnabled(), "Expected an idle scan before rescan");
                         scan.doClick(0);
-                        require(cancel.isEnabled() && hasLabel(panel, "Scanning the clicked view"),
+                        require(cancel.isEnabled() && hasLabel(panel, "Checking OSM coverage"),
                                 "Rescan click did not start a fresh scan");
                         return null;
                     });
@@ -527,6 +523,7 @@ public final class MissingHighwayGuiSmokeMain {
                 require(!Files.exists(status), "Live review created a persistent status file");
                 require(api.unexpectedCalls.get() == 0, "Loopback API received an unexpected endpoint");
                 if (preexisting) {
+                    verifyUnassessedAndCancelledScan(api, imagery, map, panel);
                     writeLiveRequests(run, "live-preexisting", beforeFirstScan, afterFirstScan, beforeVerifiedScan, afterVerifiedScan,
                             Optional.empty(), Optional.empty());
                     passed(run, Check.LIVE_VERIFY_PREEXISTING_DOWNLOAD);
@@ -630,7 +627,7 @@ public final class MissingHighwayGuiSmokeMain {
         passed(run, Check.LIVE_OSM_EDIT_AND_UNDO_REQUIRE_RESCAN);
     }
 
-    private static void assertBareScanDoesNotRepaint(MapView map, HighwayReviewDialog panel) throws Exception {
+    private static void assertOneClickScanDoesNotRepaint(MapView map, HighwayReviewDialog panel) throws Exception {
         var reviewRepaints = new AtomicInteger();
         var otherEdtRepaints = new AtomicInteger();
         var stack = StackWalker.getInstance(Set.of(StackWalker.Option.RETAIN_CLASS_REFERENCE,
@@ -652,21 +649,48 @@ public final class MissingHighwayGuiSmokeMain {
             edt(() -> {
                 map.addRepaintListener(listener);
                 button(panel, "Scan this view").doClick(0);
-                require(button(panel, "Cancel scan").isEnabled(), "Bare Scan did not start");
+                require(button(panel, "Cancel scan").isEnabled() && !button(panel, "Scan this view").isEnabled()
+                        && hasLabel(panel, "Checking OSM coverage"), "First Scan must start OSM verification");
                 // Exercise the non-review branch with a synchronous repaint during the scan.
                 int before = otherEdtRepaints.get();
                 map.repaint(0L, 0, 0, 1, 1);
                 require(otherEdtRepaints.get() > before, "Observer missed the unrelated MapView repaint");
                 return null;
             });
-            await("unknown OSM until explicitly verified", () -> hasLabel(panel, "OSM coverage unknown")
-                    && hasLabel(panel, "No area assessed") && rowTexts(panel).isEmpty()
+            await("one click verifies and scans the assessable parts", () -> hasLabel(panel, "Scan complete with partial coverage")
+                    && matches(rowTexts(panel), "To review", "Missing way", SUSPICIOUS_DEVIATIONS)
                     && !button(panel, "Cancel scan").isEnabled());
         } finally {
             edt(() -> { map.removeRepaintListener(listener); return null; });
         }
         require(reviewRepaints.get() == 0,
-                "Bare Scan requested " + reviewRepaints.get() + " review-originated MapView repaints");
+                "First Scan requested " + reviewRepaints.get() + " review-originated MapView repaints");
+    }
+
+    private static void verifyUnassessedAndCancelledScan(LiveMapApi api, ManagedHeatmapLayer imagery,
+            MapView map, HighwayReviewDialog panel) throws Exception {
+        var before = liveQueries(api);
+        edt(() -> {
+            button(panel, "Scan this view").doClick(0);
+            button(panel, "Cancel scan").doClick(0);
+            require(!button(panel, "Cancel scan").isEnabled() && button(panel, "Scan this view").isEnabled()
+                    && hasLabel(panel, "OSM verification cancelled"), "Cancellation must stop the queued scan");
+            map.zoomTo(LiveScene.bounds(328, 330, 257, 258));
+            return null;
+        });
+        await("painted view in the witness-free download", () -> imagery.captureReviewDisplay(map)
+                .filter(display -> LiveScene.downloadBounds().get(1).asRect().contains(display.viewport().area().getBounds2D()))
+                .isPresent());
+        for (int click = 0; click < 2; click++) {
+            click(panel, "Scan this view");
+            await("unverified area stays blocked with the reason on the findings page", () ->
+                    !button(panel, "Cancel scan").isEnabled() && descendants(panel, JLabel.class).stream()
+                            .anyMatch(label -> label.isShowing() && label.getText() != null
+                                    && label.getText().contains("unchanged mapped highway node")));
+            require(api.uncachedMapCalls.get() == before.osmUncachedMap() + 1,
+                    "Only the new, smaller request should reach the API");
+        }
+        require(liveQueries(api).tileTransport() == before.tileTransport(), "Rechecking fetched heatmap tiles");
     }
 
     private static void assertNarrowLiveCoverage(ManagedHeatmapLayer imagery, MapView map,
@@ -788,7 +812,7 @@ public final class MissingHighwayGuiSmokeMain {
                 && originalView.equals(map.getRealBounds()));
         edt(() -> { rows(panel).setSelectionInterval(0, 1); return null; });
         await("multi-selection leaves this view in place", () -> rows(panel).getSelectedIndices().length == 2
-                && button(panel, "Fit selection").isEnabled() && !button(panel, "Debug").isEnabled()
+                && button(panel, "Fit selection").isEnabled() && !button(panel, "Debug info").isEnabled()
                 && originalView.equals(map.getRealBounds()));
         click(panel, "Fit selection");
         await("explicit fit brings both selected findings into a closer view", () -> !originalView.equals(map.getRealBounds())
@@ -808,7 +832,7 @@ public final class MissingHighwayGuiSmokeMain {
                     + ", enabled=" + keep.isSelected() + ", visible=" + visible(map, LiveScene.MISSING));
             return null;
         });
-        click(panel, "Debug");
+        click(panel, "Debug info");
         var report = edt(() -> showingDialog("Finding debug info").orElseThrow());
         edt(() -> {
             var text = descendants(report, javax.swing.JTextArea.class).get(0);
@@ -978,8 +1002,8 @@ public final class MissingHighwayGuiSmokeMain {
     private static void writeLiveRequests(Path run, String phase, LiveQueries beforeInitialScan,
             LiveQueries afterInitialScan, LiveQueries beforeScan, LiveQueries afterScan,
             Optional<LiveQueries> beforeRescan, Optional<LiveQueries> afterRescan) throws IOException {
-        var json = new StringBuilder("{\"beforeUnverifiedScan\":").append(beforeInitialScan.json())
-                .append(",\"afterUnverifiedScan\":").append(afterInitialScan.json())
+        var json = new StringBuilder("{\"beforeScanWithAutoVerify\":").append(beforeInitialScan.json())
+                .append(",\"afterScanWithAutoVerify\":").append(afterInitialScan.json())
                 .append(",\"beforeVerifiedScan\":").append(beforeScan.json())
                 .append(",\"afterVerifiedScan\":").append(afterScan.json());
         beforeRescan.ifPresent(counts -> json.append(",\"beforeRescan\":").append(counts.json()));

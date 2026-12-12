@@ -118,8 +118,9 @@ public final class HighwayReviewDialog extends ToggleDialog {
         panel.recordingControls(canStart, canSave, canLabel, notice);
     }
 
-    public void liveControls(boolean live, boolean hasLayer, boolean verifying, String notice) {
-        panel.liveControls(live, hasLayer, verifying, notice);
+    public void liveControls(boolean live, boolean hasLayer, boolean verifying, String notice, boolean scanPending,
+                             String coverageDetail) {
+        panel.liveControls(live, hasLayer, verifying, notice, scanPending, coverageDetail);
     }
 
     /** Host registers these through JOSM's normal conflict-aware shortcut mechanism. */
@@ -240,7 +241,7 @@ public final class HighwayReviewDialog extends ToggleDialog {
         private final JButton ignored = new JButton("Ignore");
         private final JButton done = new JButton("Done");
         private final JButton reopen = new JButton("To review");
-        private final JButton debug = new JButton("Debug");
+        private final JButton debug = new JButton("Debug info");
         private final JButton clearArea = new JButton("Clear area marks");
         private final JButton clearAll = new JButton("Clear all marks");
         private final JSpinner minimum;
@@ -358,10 +359,11 @@ public final class HighwayReviewDialog extends ToggleDialog {
                 if (child instanceof JComponent component) component.setAlignmentX(LEFT_ALIGNMENT);
 
             reasonFilter.getAccessibleContext().setAccessibleName("Finding type");
+            reasonFilter.setFont(reasonFilter.getFont().deriveFont(java.awt.Font.PLAIN));
             for (JCheckBox box : List.of(inViewOnly, keepZoom)) {
                 box.setFont(box.getFont().deriveFont(java.awt.Font.PLAIN));
                 box.setMargin(new java.awt.Insets(2, 0, 2, 0));
-                box.setIconTextGap(2);
+                box.setIconTextGap(1);
             }
             inViewOnly.setToolTipText("Show findings whose traces intersect the current map view.");
             keepZoom.setToolTipText("Centre the map on the selected finding without changing zoom. Use Fit selection to zoom.");
@@ -386,13 +388,27 @@ public final class HighwayReviewDialog extends ToggleDialog {
             header.add(compactRow(findingsCount, fitSelection, showAllLocations));
             var findings = new JScrollPane(rows);
             findings.setMinimumSize(new Dimension(0, 38));
-            JPanel findingsPage = new JPanel(new BorderLayout());
+            JPanel actions = reflowStack();
+            // Only scroll the whole page when even two list rows and the wrapped controls
+            // cannot fit. Ordinarily the list retains all spare height and scrolls on its own.
+            var findingsPage = new WidthTrackingPanel() {
+                @Override public Dimension getPreferredSize() {
+                    int controlsHeight = header.getPreferredSize().height + actions.getPreferredSize().height;
+                    return new Dimension(0, controlsHeight + Math.max(44, rows.getFontMetrics(rows.getFont()).getHeight() * 2 + 6));
+                }
+                @Override public boolean getScrollableTracksViewportHeight() {
+                    return getParent() != null && getParent().getHeight() >= getPreferredSize().height;
+                }
+            };
+            findingsPage.setLayout(new BorderLayout());
             findingsPage.add(header, BorderLayout.NORTH);
             findingsPage.add(findings, BorderLayout.CENTER);
-            cardPanel.add(findingsPage, "findings");
+            var findingsScroll = new JScrollPane(findingsPage, ScrollPaneConstants.VERTICAL_SCROLLBAR_AS_NEEDED,
+                    ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER);
+            findingsScroll.setBorder(null);
+            cardPanel.add(findingsScroll, "findings");
             cardPanel.add(detailPage, "details");
             add(cardPanel, BorderLayout.CENTER);
-            JPanel actions = reflowStack();
             JButton previous = new JButton("Previous"), next = new JButton("Next");
             debug.setEnabled(false);
             debug.setToolTipText("Select one finding to view and copy its scan measurements.");
@@ -520,7 +536,7 @@ public final class HighwayReviewDialog extends ToggleDialog {
                 return new Dimension(Integer.MAX_VALUE, getPreferredSize().height);
             }
         }
-        private static final class WidthTrackingPanel extends JPanel implements Scrollable {
+        private static class WidthTrackingPanel extends JPanel implements Scrollable {
             @Override public Dimension getPreferredScrollableViewportSize() { return getPreferredSize(); }
             @Override public int getScrollableUnitIncrement(java.awt.Rectangle visible, int orientation, int direction) { return 16; }
             @Override public int getScrollableBlockIncrement(java.awt.Rectangle visible, int orientation, int direction) { return Math.max(16, visible.height - 16); }
@@ -613,6 +629,8 @@ public final class HighwayReviewDialog extends ToggleDialog {
                 @Override public Dimension getPreferredSize() {
                     var dock = SwingUtilities.getAncestorOfClass(Panel.class, this);
                     int width = dock != null && dock.getWidth() > 0 ? dock.getWidth() : 260;
+                    var viewport = SwingUtilities.getAncestorOfClass(JViewport.class, this);
+                    if (viewport != null && viewport.getWidth() > 0) width = Math.min(width, viewport.getWidth());
                     int natural = -4;
                     for (JComponent child : controls) if (child.isVisible()) natural += child.getPreferredSize().width + 4;
                     return new Dimension(Math.max(0, Math.min(natural, width)), arrange(width, false));
@@ -737,6 +755,11 @@ public final class HighwayReviewDialog extends ToggleDialog {
         }
 
         void liveControls(boolean mode, boolean layer, boolean verifyingCoverage, String notice) {
+            liveControls(mode, layer, verifyingCoverage, notice, false, "");
+        }
+
+        void liveControls(boolean mode, boolean layer, boolean verifyingCoverage, String notice, boolean scanPending,
+                          String coverageDetail) {
             recordingPanel.setVisible(mode);
             if (live != mode) {
                 coverageMode.setSelectedIndex(0);
@@ -753,13 +776,15 @@ public final class HighwayReviewDialog extends ToggleDialog {
             verify.setVisible(live);
             verify.setEnabled(live && hasLayer && !verifying);
             scan.setText(live ? "Scan this view" : "Scan for missing paths");
-            cancelScan.setText(live && verifying ? "Cancel verification" : "Cancel scan");
+            scan.setToolTipText(live ? "Check downloaded areas against the OSM API if needed, then scan the displayed heatmap." : null);
+            cancelScan.setText(live && verifying && !scanPending ? "Cancel verification" : "Cancel scan");
             clearArea.setText(live ? "Clear marks in view" : "Clear area marks");
             clearArea.setToolTipText(live ? "Clear session marks in the last scanned view." : "Clear marks in the downloaded area.");
             clearAll.setToolTipText(live ? "Clear every mark made in this session." : "Clear all saved marks.");
             liveNoticeText = notice;
-            liveNotice.setText(notice.isEmpty() ? "" : "<html>" + escape(notice) + "</html>");
-            liveNotice.setVisible(live && !notice.isEmpty());
+            String detail = notice.isEmpty() ? coverageDetail : notice;
+            liveNotice.setText(detail.isEmpty() ? "" : "<html>" + escape(detail) + "</html>");
+            liveNotice.setVisible(live && !detail.isEmpty());
             if (currentView != null) updateStatus(currentView);
         }
 
@@ -794,7 +819,7 @@ public final class HighwayReviewDialog extends ToggleDialog {
             }
             String summary = live ? liveScanText(view) : "Scan: " + view.scanState();
             if (live && !hasLayer) summary = "Open an editable OSM data layer.";
-            if (live && summary.isEmpty()) summary = liveNoticeText;
+            if (live && hasLayer && !liveNoticeText.isEmpty()) summary = liveNoticeText;
             compactStatus.setText(summary);
             compactStatus.setToolTipText(summary);
             compactStatus.setVisible(!summary.isEmpty() && view.scanState() != ScanState.SCANNING);
@@ -804,7 +829,7 @@ public final class HighwayReviewDialog extends ToggleDialog {
             Actions actions = view.actions();
             prepare.setEnabled(actions.canPrepare());
             cancelPreparation.setEnabled(view.preparationState().active());
-            scan.setEnabled(live ? hasLayer : actions.canScan());
+            scan.setEnabled(live ? hasLayer && !verifying : actions.canScan());
             cancelScan.setEnabled(actions.canCancelScan() || live && verifying);
             cancelScan.setVisible(cancelScan.isEnabled());
             boolean canMark = view.selectedRows().size() == 1 && actions.canMarkSelected();

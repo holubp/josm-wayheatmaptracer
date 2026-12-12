@@ -54,11 +54,11 @@ Select only the way to align a closed ring such as a roundabout. The closing nod
 
 For longer ways, `Select Longest Junctionless Segment` uses endpoints and shared-way nodes to divide the way into maximal candidate ranges, then removes branching or uncertain junction nodes from each candidate's ends. It chooses the longest remaining range with at least two occurrences. A junction can remain an endpoint only when exactly two complete, non-degenerate ways in the active data layer meet there at their respective endpoints. With one node selected alone, the containing way is inferred only when exactly one live way in the active data layer refers to that node and the way has complete geometry. If the node belongs to multiple live ways, select the intended way too. With a way and one node selected, the selector considers the original adjacent ranges containing the hint, trims their junction endpoints, and chooses the longer eligible result. An unsafe junction hint is excluded from the returned range; a safe end-to-end continuation can remain an endpoint. The hint is replaced by the chosen range's two safe endpoints, ready for immediate alignment. Repeated-node ambiguity is rejected and may require splitting the way or choosing a simpler section.
 
-WayHeatmapTracer 0.23.0 requires JOSM revision 19555 or newer.
-[Download wayheatmaptracer.jar](https://github.com/holubp/josm-wayheatmaptracer/releases/download/v0.23.0/wayheatmaptracer.jar)
+WayHeatmapTracer 0.23.1 requires JOSM revision 19555 or newer.
+[Download wayheatmaptracer.jar](https://github.com/holubp/josm-wayheatmaptracer/releases/download/v0.23.1/wayheatmaptracer.jar)
 and install it in your JOSM profile's plugin directory. Restart JOSM and
-confirm that the Plugins dialog reports `0.23.0`. See the
-[release notes](release-notes/0.23.0.md) for changes and known limitations.
+confirm that the Plugins dialog reports `0.23.1`. See the
+[release notes](release-notes/0.23.1.md) for changes and known limitations.
 
 ## Current Capabilities
 
@@ -320,8 +320,11 @@ return later. [How the plugin uses Strava imagery](docs/strava-imagery-use.md).
 With an editable OSM layer and one visible managed heatmap, open
 **More tools → Missing Highway Review** in Web Mercator. Click **Scan this
 view** to review the current map viewport using the heatmap tiles already
-displayed. If OSM coverage is unknown, click **Verify OSM coverage**, then scan again. Verification reads the active OSM API and compares
-its response with the open layer. It leaves the edit layer unchanged.
+displayed. The first scan automatically checks downloaded areas in this
+view against the active OSM API. It then scans the verified parts without
+another click. Repeat scans reuse current checks. **Verify OSM coverage**
+lets you repeat the check on its own. Neither action changes your OSM data
+or requests extra heatmap tiles.
 Imagery gaps, unverified OSM and areas without enough comparison context
 appear as separate coverage reasons. Wait for more imagery to load normally
 and click Scan again to include it.
@@ -352,7 +355,7 @@ when you use **Previous** or **Next**. **Fit selection** and Enter still zoom
 to the whole selection. When both checkboxes are on, selecting a single item
 centres it. Selecting a range keeps the view still so the filter stays put.
 
-Select one finding and click **Debug** beside **To review** to see what the
+Select one finding and click **Debug info** beside **To review** to see what the
 scan measured. **Copy** puts the report on the clipboard. It includes map
 coordinates and may include OSM way IDs, so share it privately. A road
 candidate is a segment the detector considered. It may have been too short,

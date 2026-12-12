@@ -167,6 +167,7 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
     private LiveBinding scanBinding;
     private Verification verification;
     private String liveNotice = "";
+    private String scanCoverageDetail = "";
 
     HighwayReviewHost(MapFrame frame, ReviewHostServices services, ReviewSample sample, String pluginVersion) {
         this.pluginVersion = pluginVersion;
@@ -304,7 +305,8 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
         options = nextOptions;
         DataStamp stamp = watch == null ? DataStamp.INITIAL : watch.stamp.get();
         boolean invalidScan = scanBinding != null && (!stillCurrent(scanBinding) || optionsChanged);
-        boolean invalidVerification = verification != null && !stillCurrent(verification.binding());
+        boolean invalidVerification = verification != null && (!stillCurrent(verification.binding())
+                || optionsChanged && verification.forScan());
         if (layerChanged || !stamp.equals(observed) || invalidScan) {
             boolean osmChanged = !layerChanged && stamp.osm() != observed.osm();
             String change = layerChanged ? "edit-layer" : osmChanged ? "osm-data"
@@ -326,13 +328,14 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
         }
         if (invalidVerification) {
             cancelVerification();
-            if (!invalidScan) liveNotice = tr("The verification context changed. Verify OSM coverage for this view again.");
+            if (!invalidScan) liveNotice = tr("The review context changed. Click Scan this view again.");
         }
         updateLiveControls();
     }
 
     private void updateLiveControls() {
-        dialog.liveControls(liveMode, layer != null, verification != null, liveNotice);
+        dialog.liveControls(liveMode, layer != null, verification != null, liveNotice,
+                verification != null && verification.forScan(), scanBinding == null ? "" : scanCoverageDetail);
         if (recorder != null) recorder.refresh();
     }
 
@@ -515,7 +518,7 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
             controller.requestScan();
             return;
         }
-        cancelVerification();
+        if (verification != null) return;
         controller.cancelScan();
         var binding = bindLiveAction();
         var evidence = recorder.scan(binding == null ? null : binding.captured(), options,
@@ -528,8 +531,15 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
             }
             return;
         }
+        if (evidence != null) evidence.phase("checking-osm-coverage");
+        startVerification(binding, true, evidence);
+    }
+
+    private void startVerifiedScan(Verification attempt, String notice) {
+        var binding = attempt.binding();
         scanBinding = binding;
         liveNotice = "";
+        scanCoverageDetail = notice;
         updateLiveControls();
         var captured = binding.captured();
         controller.requestLiveScan(liveScanContext(binding, revision, options), captured.display().registration(),
@@ -537,7 +547,7 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
                         HighwayGapDetector.comparisonSupport(context.options())),
                 () -> scanBinding == binding && stillCurrent(binding),
                 () -> scanBinding == binding && revisionCurrent(binding),
-                captured.editLayer().getDataSet(), evidence);
+                captured.editLayer().getDataSet(), attempt.evidence());
     }
 
     @Override public void verifyOsmCoverage() {
@@ -546,11 +556,16 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
         var binding = bindLiveAction();
         if (binding == null) return;
         controller.cancelScan();
-        var next = new Verification(binding, new CancellationToken(), recorder.verificationObserver());
+        startVerification(binding, false, null);
+    }
+
+    private void startVerification(LiveBinding binding, boolean forScan, ReviewScanEvidence.Recording evidence) {
+        var next = new Verification(binding, new CancellationToken(), recorder.verificationObserver(), forScan, evidence);
         if (next.observer() != null) recorder.event("osm-verification-requested", Json.createObjectBuilder()
+                .add("forScan", forScan)
                 .add("viewportLonLatRings", ReviewDebugSession.rings(binding.captured().display().viewport())));
         verification = next;
-        liveNotice = tr("Verifying OSM coverage for the clicked view…");
+        liveNotice = forScan ? tr("Checking OSM coverage before scanning…") : tr("Verifying OSM coverage for the clicked view…");
         updateLiveControls();
         try {
             worker.execute(() -> verifyCoverage(next));
@@ -562,20 +577,36 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
     private void verifyCoverage(Verification attempt) {
         try {
             var binding = attempt.binding();
-            var plan = services.planVerification(binding.captured(), attempt.token());
-            if (!binding.api().equals(plan.apiIdentity()) || !binding.api().equals(services.verificationApiIdentity())
+            var pending = services.planVerification(binding.captured(), attempt.token(), attempt.forScan());
+            if (!binding.api().equals(services.verificationApiIdentity())
                     || !binding.stamp().equals(binding.watch().stamp.get()) || binding.layerEvent() != layerEvent.get()
-                    || binding.apiEvent() != apiEvent.get()) {
+                    || binding.apiEvent() != apiEvent.get()
+                    || pending.isPresent() && !binding.api().equals(pending.get().apiIdentity())) {
                 postOwner(() -> verificationContextChanged(attempt));
                 return;
             }
-            var result = services.verify(plan, attempt.token(), attempt.observer());
+            if (pending.isEmpty()) {
+                postOwner(() -> {
+                    if (verification != attempt || attempt.token().isCancelled()) return;
+                    if (!stillCurrent(binding)) {
+                        verificationContextChanged(attempt);
+                        return;
+                    }
+                    verification = null;
+                    if (attempt.observer() != null) recorder.event("osm-verification-reused", Json.createObjectBuilder());
+                    startVerifiedScan(attempt, "");
+                });
+                return;
+            }
+            var result = services.verify(pending.get(), attempt.token(), attempt.observer());
             var validated = services.validateVerification(binding.captured(), result, attempt.token());
             if (validated.isEmpty()) {
                 postOwner(() -> verificationContextChanged(attempt));
                 return;
             }
-            String message = verificationMessage(result);
+            boolean hasCoverage = validated.get().hasVerifiedArea(binding.captured().display().viewport());
+            String message = verificationMessage(result, attempt.forScan(), hasCoverage);
+            boolean scan = attempt.forScan() && hasCoverage;
             postOwner(() -> {
                 if (verification == attempt && attempt.observer() != null) {
                     var reasons = Json.createArrayBuilder();
@@ -583,10 +614,10 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
                     recorder.event("osm-verification-result", Json.createObjectBuilder()
                             .add("issues", reasons).add("verifiedLonLatRings", ReviewDebugSession.rings(result.verified())));
                 }
-                finishVerification(attempt, validated.get(), message);
+                finishVerification(attempt, validated.get(), message, scan);
             });
         } catch (CancellationException ignored) {
-            // The replacement action or closed panel owns the state.
+            if (!attempt.token().isCancelled()) postOwner(() -> verificationFailed(attempt));
         } catch (RuntimeException unavailable) {
             postOwner(() -> {
                 if (verification == attempt) recordException("osm-verification-exception", unavailable);
@@ -605,11 +636,12 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
     private void verificationFailed(Verification attempt) {
         if (verification != attempt || attempt.token().isCancelled()) return;
         verification = null;
+        attempt.finishWithoutScan(false);
         liveNotice = tr("OSM verification failed. Check the connection and try verification again.");
         updateLiveControls();
     }
 
-    private void finishVerification(Verification attempt, ReviewOsmCoverage.ValidatedReceipt receipt, String message) {
+    private void finishVerification(Verification attempt, ReviewOsmCoverage.ValidatedReceipt receipt, String message, boolean scan) {
         if (verification != attempt || attempt.token().isCancelled()) return;
         var binding = attempt.binding();
         try {
@@ -618,20 +650,26 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
                 verificationContextChanged(attempt);
                 return;
             }
-            verification = null;
-            liveNotice = message;
             controller.invalidateLiveCoverage(binding.captured().display().viewport());
         } catch (RuntimeException unavailable) {
-            verification = null;
-            liveNotice = tr("OSM verification could not be saved for this session. Try verification again.");
+            recordException("osm-verification-publication", unavailable);
+            verificationFailed(attempt);
+            return;
         }
-        updateLiveControls();
+        verification = null;
+        if (scan) {
+            startVerifiedScan(attempt, message);
+        } else {
+            attempt.finishWithoutScan(false);
+            liveNotice = message;
+            updateLiveControls();
+        }
     }
 
-    private static String verificationMessage(ReviewOsmCoverage.Result result) {
-        if (result.issues().isEmpty() && !result.verified().area().isEmpty())
-            return tr("OSM coverage verified for this view. Click Scan this view.");
-        String prefix = result.verified().area().isEmpty() ? tr("OSM coverage unverified.") : tr("OSM coverage partly verified.");
+    private static String verificationMessage(ReviewOsmCoverage.Result result, boolean forScan, boolean hasCoverage) {
+        if (result.issues().isEmpty() && hasCoverage)
+            return forScan ? "" : tr("OSM coverage verified for this view. Click Scan this view.");
+        String prefix = hasCoverage ? tr("OSM coverage partly verified.") : tr("OSM coverage unverified.");
         String steps = result.issues().stream().map(ReviewOsmCoverage.Issue::reason).distinct().map(reason -> switch (reason) {
             case NO_RECORDED_COVERAGE, UNEXPLAINED_HIGHWAY ->
                 tr("Download the visible area from the active OSM API and verify again.");
@@ -643,7 +681,7 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
             case UNRESOLVED_CONFLICT -> tr("Resolve the OSM conflicts and verify again.");
             case VERIFICATION_REQUIRED -> tr("Verify OSM coverage for this view again.");
         }).distinct().collect(java.util.stream.Collectors.joining(" "));
-        if (!result.verified().area().isEmpty()) steps += " " + tr("Click Scan this view to assess verified areas.");
+        if (!forScan && hasCoverage) steps += " " + tr("Click Scan this view to assess verified areas.");
         return prefix + " " + steps.strip();
     }
 
@@ -651,6 +689,7 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
         if (verification != null) {
             if (recorder != null) recorder.event("osm-verification-cancelled", Json.createObjectBuilder());
             verification.token().cancel();
+            verification.finishWithoutScan(true);
             verification = null;
         }
     }
@@ -658,7 +697,7 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
     @Override public void cancelScan() {
         if (verification != null) {
             cancelVerification();
-            liveNotice = tr("OSM verification cancelled. Click Verify OSM coverage for this view to retry.");
+            liveNotice = tr("OSM verification cancelled. Click Scan this view to retry.");
             updateLiveControls();
         }
         controller.cancelScan();
@@ -803,7 +842,14 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
     private record LiveBinding(ReviewHostServices.LiveView captured, DataWatch watch, DataStamp stamp, long layerEvent,
                                long apiEvent, ReviewOsmCoverage.ApiIdentity api) { }
 
-    private record Verification(LiveBinding binding, CancellationToken token, ReviewOsmCoverage.ReadObserver observer) { }
+    private record Verification(LiveBinding binding, CancellationToken token, ReviewOsmCoverage.ReadObserver observer,
+                                boolean forScan, ReviewScanEvidence.Recording evidence) {
+        void finishWithoutScan(boolean cancelled) {
+            if (evidence != null) evidence.finished(new ReviewScanEvidence.Outcome(
+                    cancelled ? HighwayReviewController.ScanState.CANCELLED : HighwayReviewController.ScanState.FAILED,
+                    cancelled ? Failure.NONE : Failure.SNAPSHOT_FAILED, false, false));
+        }
+    }
 
     private record HostScope(Footprint downloaded, Set<ManagedTileAddress> eligibleAddresses) {
         private HostScope(Scope scope) {

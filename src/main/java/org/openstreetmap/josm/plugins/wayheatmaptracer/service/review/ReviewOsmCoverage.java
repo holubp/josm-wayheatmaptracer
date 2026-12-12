@@ -148,19 +148,57 @@ public final class ReviewOsmCoverage {
 
     /** Prepare a bounded action without network I/O or access to the open layer on the download worker. */
     public Plan plan(OsmDataLayer layer, Footprint viewport, CancellationToken token) {
+        return plan(layer, viewport, token, false);
+    }
+
+    /** Empty only when the current receipt is sufficient to start scanning without any reads. */
+    public Optional<Plan> planForScan(OsmDataLayer layer, Footprint viewport, CancellationToken token) {
+        var plan = plan(layer, viewport, token, true);
+        return plan.requests.isEmpty() && plan.issues.isEmpty() ? Optional.empty() : Optional.of(plan);
+    }
+
+    private Plan plan(OsmDataLayer layer, Footprint viewport, CancellationToken token, boolean forScan) {
         Snapshot local = snapshot(layer.getDataSet(), token);
         String server = currentServer();
+        Receipt previous;
+        synchronized (receipts) {
+            previous = receipts.get(layer.getDataSet());
+        }
+        Area verified = new Area();
+        var rejected = new LinkedHashMap<Rectangle2D, Issue>();
+        if (forScan && sameReceipt(previous, local, server)) {
+            verified = previous.coverage.verified().area();
+            verified.intersect(viewport.area());
+            // A failed comparison in a large box says nothing about a smaller box within it.
+            for (var issue : previous.coverage.issues()) {
+                check(token);
+                switch (issue.reason()) {
+                    case UNEXPLAINED_HIGHWAY, UNRESOLVED_CONFLICT, NO_MATCHING_OSM_EVIDENCE ->
+                        rejected.put(issue.footprint().bounds(), issue);
+                    default -> { } // A failed read or an oversized view can succeed on the next click.
+                }
+            }
+        }
         var requests = new LinkedHashMap<Bounds, Boolean>();
         var issues = new ArrayList<Issue>();
+        var cachedIssues = new ArrayList<Issue>();
         for (var source : local.sources()) {
             check(token);
             for (var bounds : ReviewScanSnapshot.clipBounds(List.of(source.bounds()), viewport)) {
+                if (verified.contains(bounds.asRect())) continue;
+                var previousIssue = rejected.get(bounds.asRect());
+                if (previousIssue != null) {
+                    cachedIssues.add(previousIssue);
+                    continue;
+                }
                 String recorded = normalizeServer(source.origin());
                 boolean generic = recorded == null && !looksLikeUrl(source.origin());
                 if (server == null || !generic && !server.equals(recorded)) {
                     issues.add(issue(Reason.WRONG_SERVER, bounds));
                 } else if (bounds.getArea() > MAX_AREA_SQUARE_DEGREES) {
-                    issues.add(issue(Reason.ZOOM_IN, bounds));
+                    var skipped = new Area(bounds.asRect());
+                    skipped.subtract(verified);
+                    issues.add(new Issue(Reason.ZOOM_IN, new Footprint(skipped)));
                 } else {
                     requests.merge(bounds, generic, (existing, incoming) -> existing && incoming);
                 }
@@ -168,9 +206,14 @@ public final class ReviewOsmCoverage {
         }
         if (requests.size() > MAX_REQUESTS) {
             requests.clear();
-            issues.add(new Issue(Reason.ZOOM_IN, viewport));
+            Area skipped = viewport.area();
+            skipped.subtract(verified);
+            issues.add(new Issue(Reason.ZOOM_IN, new Footprint(skipped)));
         }
-        if (requests.isEmpty() && issues.isEmpty()) issues.add(new Issue(Reason.NO_RECORDED_COVERAGE, viewport));
+        if (verified.isEmpty() && requests.isEmpty() && issues.isEmpty()) {
+            issues.addAll(cachedIssues);
+            if (issues.isEmpty()) issues.add(new Issue(Reason.NO_RECORDED_COVERAGE, viewport));
+        }
         var bounded = requests.entrySet().stream().map(entry -> new Request(entry.getKey(), entry.getValue())).toList();
         return new Plan(local, server, bounded, issues);
     }
@@ -230,6 +273,13 @@ public final class ReviewOsmCoverage {
             this.previous = previous;
             this.next = next;
         }
+
+        /** Includes coverage retained from earlier, still current checks. */
+        public boolean hasVerifiedArea(Footprint viewport) {
+            Area area = next.coverage.verified().area();
+            area.intersect(viewport.area());
+            return !area.isEmpty();
+        }
     }
 
     /** Rechecks the complete content revision and composes the receipt on a worker. */
@@ -247,13 +297,12 @@ public final class ReviewOsmCoverage {
         var verified = result.coverage.verified().area();
         var issues = new ArrayList<Issue>();
         if (sameReceipt(old, current, result.plan.server)) {
-            Area next = verified;
-            verified = old.coverage.verified().area();
-            verified.add(next);
+            Area rechecked = new Area(verified);
+            for (var issue : result.issues()) rechecked.add(issue.footprint().area());
+            verified.add(old.coverage.verified().area());
             for (var issue : old.coverage.issues()) {
-                var unresolved = issue.footprint().area();
-                unresolved.subtract(next);
-                if (!unresolved.isEmpty()) issues.add(new Issue(issue.reason(), new Footprint(unresolved)));
+                // Never reuse a leftover fragment as if it were the original failed request.
+                if (!rechecked.intersects(issue.footprint().bounds())) issues.add(issue);
             }
         }
         issues.addAll(result.issues());
