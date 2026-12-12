@@ -52,10 +52,10 @@ Select only the way to align a closed ring such as a roundabout. The closing nod
 
 For longer ways, `Select Longest Junctionless Segment` uses endpoints and shared-way nodes to divide the way into maximal candidate ranges, then removes branching or uncertain junction nodes from each candidate's ends. It chooses the longest remaining range with at least two occurrences. A junction can remain an endpoint only when exactly two complete, non-degenerate ways in the active data layer meet there at their respective endpoints. With one node selected alone, the containing way is inferred only when exactly one live way in the active data layer refers to that node and the way has complete geometry. If the node belongs to multiple live ways, select the intended way too. With a way and one node selected, the selector considers the original adjacent ranges containing the hint, trims their junction endpoints, and chooses the longer eligible result. An unsafe junction hint is excluded from the returned range; a safe end-to-end continuation can remain an endpoint. The hint is replaced by the chosen range's two safe endpoints, ready for immediate alignment. Repeated-node ambiguity is rejected and may require splitting the way or choosing a simpler section.
 
-WayHeatmapTracer 0.23.0-rc.1 requires JOSM revision 19555 or newer. Install
+WayHeatmapTracer 0.23.0-rc.7 requires JOSM revision 19555 or newer. Install
 `wayheatmaptracer.jar` into the JOSM profile's plugin directory, restart JOSM,
-and confirm that the Plugins dialog reports `0.23.0-rc.1`. See the
-[release candidate notes](release-notes/0.23.0-rc.1.md) for test scope and limitations.
+and confirm that the Plugins dialog reports `0.23.0-rc.7`. See the
+[release candidate notes](release-notes/0.23.0-rc.7.md) for test scope and limitations.
 
 ## Current Capabilities
 
