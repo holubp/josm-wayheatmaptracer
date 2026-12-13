@@ -883,6 +883,72 @@ class HighwayGapDetectorTest {
         }
     }
 
+    @Test void shortStaircaseFollowsSplitRoadInEitherDirection() {
+        for (var options : List.of(CASE_OPTIONS, new ReviewScanOptions(5, 7))) {
+            for (double sign : new double[] {1, -1}) {
+                for (int split = 0; split < 4; split++) {
+                    Scene scene = staircaseAtJoin(sign);
+                    if (split == 0) scene.road(10, -15, .5, 15, .5);
+                    else {
+                        scene.road(10, -15, .5, .5, .5);
+                        if (split == 3) scene.road(20, 15, .9, .5, .5);
+                        else scene.road(split == 1 ? 10 : 20, .5, .5, 15, .5);
+                    }
+                    var seen = new ArrayList<ReviewScanEvidence.RidgeEdge>();
+                    var result = scene.scan(options, new HighwayGapDetector(), seen::add);
+                    assertTrue(portions(result).isEmpty(), seen::toString);
+                    assertEquals(4, seen.size());
+                    assertTrue(seen.stream().allMatch(e -> e.direct() && e.road() != null
+                            && e.decision().equals("MATCHED")));
+                    assertEquals(7.287449, seen.stream().mapToDouble(ReviewScanEvidence.RidgeEdge::edgeSupportedMetres)
+                            .sum(), .00001);
+                    assertEquals(split == 0 ? 1 : 2, seen.stream().map(e -> e.road().segmentIndex()).distinct().count());
+                }
+            }
+        }
+    }
+
+    @Test void ambiguousJoinCannotRescueShortStaircase() {
+        Scene gap = staircaseAtJoin(1);
+        gap.road(10, -15, .5, .5, .5);
+        gap.road(20, .54, .5, 15, .5);
+        assertUnmatchedStaircase(gap, CASE_OPTIONS);
+        Scene bend = staircaseAtJoin(1);
+        bend.road(10, -15, .5, .5, .5);
+        bend.road(20, .5, .5, .5, 15);
+        assertUnmatchedStaircase(bend, CASE_OPTIONS);
+        Scene branch = staircaseAtJoin(1);
+        branch.road(10, -15, .5, .5, .5);
+        branch.road(20, .5, .5, 15, .5);
+        branch.road(30, .5, .5, .5, 5);
+        assertUnmatchedStaircase(branch, CASE_OPTIONS);
+    }
+
+    @Test void shortJoinRequiresFiniteForwardSupport() {
+        Scene stub = staircaseAtJoin(1);
+        stub.road(10, -3.4, .5, .5, .5);
+        stub.road(20, .5, .5, 15, .5);
+        assertUnmatchedStaircase(stub, CASE_OPTIONS);
+        Scene distant = staircaseAtJoin(1);
+        distant.road(10, -15, .5, .5, .5);
+        distant.road(20, .5, .5, 15, .5);
+        assertUnmatchedStaircase(distant, new ReviewScanOptions(5, 1));
+    }
+
+    private static Scene staircaseAtJoin(double sign) {
+        Scene scene = new Scene(50, 0, 15);
+        scene.ridge(-3.5 * sign, 1.2, -2.2 * sign, 0, .95, 1.5);
+        scene.ridge(-2.2 * sign, 0, 3.5 * sign, 0, .95, 1.5);
+        return scene;
+    }
+
+    private static void assertUnmatchedStaircase(Scene scene, ReviewScanOptions options) {
+        var seen = new ArrayList<ReviewScanEvidence.RidgeEdge>();
+        var result = scene.scan(options, new HighwayGapDetector(), seen::add);
+        assertPortion(result, Reason.MISSING_WAY, 7, 7.5);
+        assertTrue(seen.stream().anyMatch(edge -> edge.road() == null && edge.decision().equals("MISSING")));
+    }
+
     @Test void shortTraceCanEndAcrossASharedRoadVertex() {
         for (double direction : new double[] {1, -1}) {
             Scene scene = new Scene(50, .5);
