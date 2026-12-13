@@ -31,6 +31,7 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScan
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.CancellationToken;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileAddress;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileGeneration;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.TileDecoderClassifier;
 
 class HighwayGapDetectorTest {
     private static final ReviewScanOptions CASE_OPTIONS = new ReviewScanOptions(5, 7,
@@ -930,6 +931,114 @@ class HighwayGapDetectorTest {
         assertFalse(HighwayGapDetector.sharedBandCore(.17, .18, 0, 0));
         assertFalse(HighwayGapDetector.sharedBandCore(.92, 1, .2, .8));
         assertFalse(HighwayGapDetector.sharedBandCore(.92, 1, Double.NaN, .2));
+    }
+
+    @Test void wholeMissingBandNeedsTwoOrderedDirectNativeWitnesses() throws Exception {
+        assertTrue(wholeBandWitness(2, false, false, false));
+        assertFalse(wholeBandWitness(1, false, false, false));
+        assertFalse(wholeBandWitness(2, true, false, false));
+        assertFalse(wholeBandWitness(2, false, true, false));
+        assertFalse(wholeBandWitness(2, false, false, true));
+    }
+
+    private static boolean wholeBandWitness(int hits, boolean reverseStations, boolean otherRoad,
+            boolean indirect) throws Exception {
+        Class<?> point = nestedType("RidgePoint"), roadType = nestedType("Road"), hitType = nestedType("RoadHit");
+        Object road = construct("Road", new Class<?>[] {double.class, double.class, double.class, double.class},
+                -10., 0., 20., 0.);
+        Object other = construct("Road", new Class<?>[] {double.class, double.class, double.class, double.class},
+                -10., 1., 20., 1.);
+        List<Object> edges = new ArrayList<>();
+        for (int i = 0; i < 3; i++) {
+            Object a = construct("RidgePoint", new Class<?>[] {nestedType("Pixel"), double.class, double.class,
+                    double.class, double.class, double.class}, null, (double) i, 1., 1., 0., 1.);
+            Object b = construct("RidgePoint", new Class<?>[] {nestedType("Pixel"), double.class, double.class,
+                    double.class, double.class, double.class}, null, (double) i + 1, 1., 1., 0., 1.);
+            Object hit = i < hits ? construct("RoadHit", new Class<?>[] {roadType, double.class, double.class,
+                    double.class, double.class, double.class}, otherRoad && i == 1 ? other : road,
+                    reverseStations ? 2.5 - i : i + .5, 0., 1., 0., 1.) : null;
+            edges.add(construct("RidgeEdge", new Class<?>[] {point, point, double.class, double.class,
+                    double.class, double.class, double.class, double.class, boolean.class, hitType, double.class},
+                    a, b, i + .5, 1., 1., 0., 1., 1., !(indirect && i == 2), hit, .5));
+        }
+        Object work = construct("ComparisonWork", new Class<?>[] {CancellationToken.class}, new CancellationToken());
+        var method = HighwayGapDetector.class.getDeclaredMethod("wholeBandWitness", List.class,
+                ReviewScanOptions.class, nestedType("ComparisonWork"));
+        method.setAccessible(true);
+        return method.invoke(null, edges, CASE_OPTIONS, work) != null;
+    }
+
+    @Test void wholeMissingDirectBandRequiresOneFlatMeasuredEnvelope() throws Exception {
+        assertEquals(List.of("EXPLAINED", "EXPLAINED", "EXPLAINED"), recoverWholeBand(false, false));
+        assertEquals(List.of("MISSING", "MISSING", "MISSING"), recoverWholeBand(true, false));
+        assertEquals(List.of("MISSING", "MISSING", "MISSING"), recoverWholeBand(false, true));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<String> recoverWholeBand(boolean separated, boolean competingRoad) throws Exception {
+        Class<?> point = nestedType("RidgePoint"), roadType = nestedType("Road"), hitType = nestedType("RoadHit");
+        Object road = construct("Road", new Class<?>[] {double.class, double.class, double.class, double.class},
+                90., 100.5, 120., 100.5);
+        List<Object> roads = new ArrayList<>();
+        roads.add(road);
+        if (competingRoad) roads.add(construct("Road", new Class<?>[] {double.class, double.class,
+                double.class, double.class}, 90., 103.5, 120., 103.5));
+        var token = new CancellationToken();
+        Object work = construct("ComparisonWork", new Class<?>[] {CancellationToken.class}, token);
+        Object index = construct("RoadIndex", new Class<?>[] {List.class, nestedType("ComparisonWork")}, roads, work);
+        List<Object> edges = new ArrayList<>();
+        for (int i = 0; i < 3; i++) {
+            double x = 100.5 + i;
+            Object a = construct("RidgePoint", new Class<?>[] {nestedType("Pixel"), double.class, double.class,
+                    double.class, double.class, double.class}, null, x, 102.5, 1., 0., 1.);
+            Object b = construct("RidgePoint", new Class<?>[] {nestedType("Pixel"), double.class, double.class,
+                    double.class, double.class, double.class}, null, x + 1, 102.5, 1., 0., 1.);
+            Object hit = i == 2 ? null : construct("RoadHit", new Class<?>[] {roadType, double.class, double.class,
+                    double.class, double.class, double.class}, road, x + .5, 100.5, 1., 0., 2.);
+            edges.add(construct("RidgeEdge", new Class<?>[] {point, point, double.class, double.class,
+                    double.class, double.class, double.class, double.class, boolean.class, hitType, double.class},
+                    a, b, x + .5, 102.5, 1., 0., 1., 1., true, hit, .5));
+        }
+        Object frame = construct("Frame", new Class<?>[] {int.class}, 0);
+        Area area = new Area(new Rectangle2D.Double(-180, -85, 360, 170));
+        Object raster = construct("Raster", new Class<?>[] {nestedType("Frame"), Area.class, ScanSource.class,
+                PreparedRasterReader.class, CancellationToken.class, int.class, ReviewScanOptions.TraceSensitivity.class},
+                frame, area, null, null, token, 1, ReviewScanOptions.TraceSensitivity.FAINT_CONTINUOUS);
+        int tileSize = TileDecoderClassifier.TILE_SIZE;
+        byte[] values = new byte[tileSize * tileSize];
+        for (int y = 99; y <= 103; y++) for (int x = 0; x < tileSize; x++) {
+            values[y * tileSize + x] = (byte) (separated && y == 101 ? 30 : 255);
+        }
+        var field = nestedType("Raster").getDeclaredField("tiles");
+        field.setAccessible(true);
+        ((Map<Object, Object>) field.get(raster)).put(construct("Pixel", new Class<?>[] {long.class, long.class}, 0L, 0L),
+                construct("ScalarTile", new Class<?>[] {byte[].class, boolean.class}, values, true));
+        if (!separated && !competingRoad) {
+            var band = HighwayGapDetector.class.getDeclaredMethod("sharedBandEdge", nestedType("RidgeEdge"),
+                    roadType, nestedType("Raster"), Area.class, nestedType("ComparisonWork"));
+            band.setAccessible(true);
+            assertTrue((boolean) band.invoke(null, edges.get(0), road, raster, area, work), "flat band evidence");
+        }
+        Class<?> evidence = nestedType("Evidence");
+        Object labels = java.lang.reflect.Array.newInstance(evidence, 3);
+        for (int i = 0; i < 3; i++) java.lang.reflect.Array.set(labels, i, evidence.getEnumConstants()[1]);
+        var method = HighwayGapDetector.class.getDeclaredMethod("recoverSharedBand", List.class, labels.getClass(),
+                nestedType("RoadIndex"), nestedType("Raster"), Area.class, ReviewScanOptions.class);
+        method.setAccessible(true);
+        method.invoke(null, edges, labels, index, raster, area, CASE_OPTIONS);
+        List<String> result = new ArrayList<>();
+        for (int i = 0; i < 3; i++) result.add(java.lang.reflect.Array.get(labels, i).toString());
+        return result;
+    }
+
+    private static Class<?> nestedType(String name) throws Exception {
+        return Class.forName(HighwayGapDetector.class.getName() + "$" + name);
+    }
+
+    private static Object construct(String name, Class<?>[] types, Object... args) throws Exception {
+        var constructor = nestedType(name).getDeclaredConstructor(types);
+        constructor.setAccessible(true);
+        return constructor.newInstance(args);
     }
 
     @Test void broadMappedBandWithSmallStaircaseRemainsExplained() {

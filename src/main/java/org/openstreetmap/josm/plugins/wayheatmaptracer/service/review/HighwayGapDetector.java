@@ -1659,8 +1659,8 @@ public final class HighwayGapDetector {
         Arrays.fill(labels, start, end, Evidence.EXPLAINED);
     }
 
-    // Recover an entire bounded missing run only when its adjacent original road
-    // explanation and every native sample prove the same finite, flat band.
+    // Recover a bounded missing run only when road witnesses and every native
+    // sample prove the same finite, flat band.
     private static void recoverSharedBand(List<RidgeEdge> edges, Evidence[] labels, RoadIndex roads,
             Raster raster, Area assessed, ReviewScanOptions options) {
         if (edges.isEmpty() || edges.get(0).a == edges.get(edges.size() - 1).b) return;
@@ -1679,6 +1679,9 @@ public final class HighwayGapDetector {
             RidgeEdge right = end < edges.size() ? edges.get(end) : null;
             RidgeEdge anchor = left != null && original[start - 1] == Evidence.EXPLAINED ? left
                     : right != null && original[end] == Evidence.EXPLAINED ? right : null;
+            if (anchor == null && start == 0 && end == edges.size()) {
+                anchor = wholeBandWitness(edges, options, roads.work);
+            }
             if (anchor == null || (left != null && original[start - 1] != Evidence.EXPLAINED)
                     || (right != null && original[end] != Evidence.EXPLAINED)
                     || !anchor.direct || anchor.road == null || !finiteRoadMidpoint(anchor)
@@ -1730,6 +1733,40 @@ public final class HighwayGapDetector {
             }
             start = end;
         }
+    }
+
+    // A wholly missing open path has no explained neighbour. Its own native
+    // road hits can supply the anchor only when at least two agree in order.
+    private static RidgeEdge wholeBandWitness(List<RidgeEdge> edges, ReviewScanOptions options,
+            ComparisonWork work) {
+        RidgeEdge first = null;
+        double previous = Double.NaN, direction = 0;
+        int witnesses = 0;
+        for (RidgeEdge edge : edges) {
+            work.visit();
+            if (!edge.direct || !Double.isFinite(edge.a.x) || !Double.isFinite(edge.a.y)
+                    || !Double.isFinite(edge.b.x) || !Double.isFinite(edge.b.y)
+                    || !Double.isFinite(edge.x) || !Double.isFinite(edge.y)
+                    || !Double.isFinite(edge.dx) || !Double.isFinite(edge.dy)
+                    || !Double.isFinite(edge.pixels) || edge.pixels <= 0
+                    || !Double.isFinite(edge.pitch) || edge.pitch <= 0) return null;
+            if (edge.road == null) continue;
+            RoadHit hit = edge.road;
+            if (hit.road == null || !edge.withinTolerance(options)
+                    || !Double.isFinite(hit.x) || !Double.isFinite(hit.y) || !Double.isFinite(hit.distance)
+                    || !Double.isFinite(hit.tx) || !Double.isFinite(hit.ty) || !finiteRoadMidpoint(edge)) return null;
+            if (first == null) {
+                first = edge;
+                direction = Math.signum(edge.dx * hit.road.dx + edge.dy * hit.road.dy);
+                if (!Double.isFinite(direction) || direction == 0) return null;
+            } else if (hit.road != first.road.road) return null;
+            double station = hit.road.position(hit.x, hit.y);
+            if (!Double.isFinite(station) || station < 0 || station > 1
+                    || (witnesses > 0 && direction * (station - previous) <= 0)) return null;
+            previous = station;
+            witnesses++;
+        }
+        return witnesses >= 2 ? first : null;
     }
 
     private static boolean sharedBandEdge(RidgeEdge edge, Road road, Raster raster, Area assessed, ComparisonWork work) {
