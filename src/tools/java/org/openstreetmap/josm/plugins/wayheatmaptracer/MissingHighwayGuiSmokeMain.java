@@ -537,6 +537,7 @@ public final class MissingHighwayGuiSmokeMain {
                         return null;
                     });
                     saveFieldRecording(run, panel);
+                    verifyReviewWindowPreferences();
                 }
             } finally {
                 var loaded = plugin;
@@ -998,7 +999,8 @@ public final class MissingHighwayGuiSmokeMain {
     }
 
     private static void saveFieldRecording(Path run, HighwayReviewDialog panel) throws Exception {
-        Path target = run.resolve("generated-review-session.zip").toAbsolutePath();
+        Path directory = Files.createDirectory(run.resolve("review-export")).toAbsolutePath();
+        Path target = directory.resolve("generated-review-session.zip");
         click(panel, "Settings & details");
         SwingUtilities.invokeLater(() -> button(panel, "Save review ZIP…").doClick(0));
         String title = "Save private missing-highway review ZIP";
@@ -1035,6 +1037,66 @@ public final class MissingHighwayGuiSmokeMain {
                     java.nio.charset.StandardCharsets.UTF_8);
             require(delta.contains("local_addition"), "Missing mapper edit");
         }
+        await("recording can export again", () -> button(panel, "Save review ZIP…").isEnabled());
+        SwingUtilities.invokeLater(() -> button(panel, "Save review ZIP…").doClick(0));
+        await("second review ZIP chooser", () -> showingDialog(title).isPresent());
+        edt(() -> {
+            var chooser = descendants(showingDialog(title).orElseThrow(), javax.swing.JFileChooser.class).get(0);
+            require(directory.equals(chooser.getCurrentDirectory().toPath()), "ZIP directory did not persist");
+            require(directory.equals(chooser.getSelectedFile().toPath().getParent()), "Filename is outside saved directory");
+            chooser.cancelSelection();
+            return null;
+        });
+    }
+
+    private static void verifyReviewWindowPreferences() throws Exception {
+        edt(() -> {
+            var frame = MainApplication.getMap();
+            var review = frame.getToggleDialog(HighwayReviewDialog.class);
+            var nativeDetach = org.openstreetmap.josm.gui.dialogs.ToggleDialog.class.getDeclaredMethod("detach");
+            nativeDetach.setAccessible(true);
+            review.collapse();
+            nativeDetach.invoke(review);
+            var window = javax.swing.SwingUtilities.getWindowAncestor(review);
+            require(window instanceof JDialog && window.isShowing(), "Review did not detach");
+            window.dispatchEvent(new java.awt.event.WindowEvent(window, java.awt.event.WindowEvent.WINDOW_CLOSING));
+            require(!review.isDialogShowing(), "Closing floating review should hide it");
+            review.unfurlDialog();
+            require(javax.swing.SwingUtilities.getWindowAncestor(review) instanceof JDialog,
+                    "Reopening review should restore floating layout");
+
+            var prefs = org.openstreetmap.josm.spi.preferences.Config.getPref();
+            String key = review.getPreferencePrefix();
+            require(prefs.getBoolean(key + ".visible", false) && !prefs.getBoolean(key + ".docked", true),
+                    "Floating and open state was not saved");
+            // Recreate a panel with the same preference identity, as JOSM does on startup.
+            var restored = new HighwayReviewDialog(new HighwayReviewDialog.Operations() { },
+                    new org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanOptions(25, 7),
+                    frame.mapView);
+            frame.addToggleDialog(restored);
+            try {
+                require(restored.isDialogShowing()
+                        && javax.swing.SwingUtilities.getWindowAncestor(restored) instanceof JDialog,
+                        "New review panel did not restore floating and open state");
+            } finally {
+                frame.removeToggleDialog(restored);
+                restored.destroy();
+            }
+            button(review, "Dock in sidebar").doClick(0);
+            require(review.isDialogInDefaultView() && review.isShowing(), "Dock button did not restore sidebar");
+            review.getToggleAction().actionPerformed(null);
+            var closed = new HighwayReviewDialog(new HighwayReviewDialog.Operations() { },
+                    new org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanOptions(25, 7),
+                    frame.mapView);
+            try {
+                require(!closed.isDialogShowing() && prefs.getBoolean(key + ".docked", false),
+                        "New review panel did not restore the closed, docked state");
+            } finally {
+                closed.destroy();
+                review.unfurlDialog();
+            }
+            return null;
+        });
     }
 
     private static void setCoverageOverlay(HighwayReviewDialog panel, String mode) {

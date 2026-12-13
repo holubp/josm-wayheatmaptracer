@@ -17,6 +17,7 @@ import jakarta.json.Json;
 import org.openstreetmap.josm.data.Bounds;
 import org.openstreetmap.josm.data.osm.DataSet;
 import org.openstreetmap.josm.gui.layer.OsmDataLayer;
+import org.openstreetmap.josm.spi.preferences.Config;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.*;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.CancellationToken;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.ui.HighwayReviewDialog;
@@ -37,6 +38,7 @@ final class ReviewFieldRecorder {
         t.setDaemon(true);
         return t;
     });
+    private static final String EXPORT_DIRECTORY = "wayheatmaptracer.missingHighway.exportDirectory";
     private static final String INTRO = "Records the active OSM layer, your edits and local imagery. Start before scanning or editing.";
     private String notice = INTRO;
     private boolean closed, writing;
@@ -177,8 +179,11 @@ final class ReviewFieldRecorder {
     void chooseSave() {
         if (active == null || !active.ready || writing) return;
         var chooser = new JFileChooser();
+        var lastDirectory = new java.io.File(Config.getPref().get(EXPORT_DIRECTORY, ""));
+        if (lastDirectory.isDirectory()) chooser.setCurrentDirectory(lastDirectory);
         chooser.setDialogTitle("Save private missing-highway review ZIP");
-        chooser.setSelectedFile(new java.io.File("missing-highway-review-" + System.currentTimeMillis() + ".zip"));
+        chooser.setSelectedFile(new java.io.File(chooser.getCurrentDirectory(),
+                "missing-highway-review-" + System.currentTimeMillis() + ".zip"));
         if (chooser.showSaveDialog(parent) == JFileChooser.APPROVE_OPTION) save(chooser.getSelectedFile().toPath());
     }
     void save(Path target) {
@@ -196,6 +201,7 @@ final class ReviewFieldRecorder {
         r.session.event("save-request", savedState);
         files.execute(() -> {
             String result;
+            boolean saved = false;
             try {
                 var incomplete = new java.util.concurrent.atomic.AtomicBoolean();
                 r.session.save(target, scanThread.get(), dir -> {
@@ -218,6 +224,7 @@ final class ReviewFieldRecorder {
                     Files.writeString(edited.resolve("snapshot-status.json"), osmStatus.build().toString());
                     r.imagery.write(dir, bounds, new CancellationToken());
                 });
+                saved = true;
                 result = "Saved " + target.getFileName() + (incomplete.get()
                         ? ". The OSM layer was busy. Save again later to include its edits."
                         : ". Recording continues until you end it.");
@@ -228,7 +235,9 @@ final class ReviewFieldRecorder {
                 result = "ZIP could not be saved (" + error.getClass().getSimpleName() + "). Check space and retry. Recording is retained.";
             }
             String message = result;
+            Path savedDirectory = saved ? target.toAbsolutePath().normalize().getParent() : null;
             SwingUtilities.invokeLater(() -> {
+                if (savedDirectory != null) Config.getPref().put(EXPORT_DIRECTORY, savedDirectory.toString());
                 if (r == active && !closed) { writing = false; notice = message; refresh(); }
             });
         });

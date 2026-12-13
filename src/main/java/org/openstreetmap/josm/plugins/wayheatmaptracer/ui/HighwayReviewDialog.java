@@ -10,6 +10,7 @@ import java.util.Optional;
 import java.util.Set;
 import javax.swing.*;
 import javax.swing.text.JTextComponent;
+import org.openstreetmap.josm.gui.dialogs.DialogsPanel;
 import org.openstreetmap.josm.gui.dialogs.ToggleDialog;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.HighwayReviewController.*;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewArea.Reason;
@@ -60,6 +61,7 @@ public final class HighwayReviewDialog extends ToggleDialog {
     }
 
     private final Panel panel;
+    private final JButton dockInSidebar = new JButton("Dock in sidebar");
     private final Operations operations;
     private final Component map;
     private boolean disposed;
@@ -75,7 +77,18 @@ public final class HighwayReviewDialog extends ToggleDialog {
         this.operations = operations;
         this.map = map;
         panel = new Panel(operations, options);
-        createLayout(panel, false, java.util.List.of());
+        var content = new JPanel(new BorderLayout());
+        content.add(panel, BorderLayout.CENTER);
+        content.add(dockInSidebar, BorderLayout.NORTH);
+        dockInSidebar.setVisible(!isDocked);
+        dockInSidebar.addActionListener(event -> {
+            closeDetachedDialog();
+            dock();
+            if (isDialogInCollapsedView()) expand();
+            setVisible(true);
+            dialogsPanel.reconstruct(DialogsPanel.Action.INVISIBLE_TO_DEFAULT, this);
+        });
+        createLayout(content, false, List.of());
     }
 
     /** Publish the latest immutable owner view on the EDT. */
@@ -140,6 +153,15 @@ public final class HighwayReviewDialog extends ToggleDialog {
         if (!panelFocused && !mapFocused) return false;
         action.accept(shortcut);
         return true;
+    }
+
+    @Override protected boolean dockWhenClosingDetachedDlg() {
+        return false;
+    }
+
+    @Override protected void setIsDocked(boolean docked) {
+        super.setIsDocked(docked);
+        if (dockInSidebar != null) dockInSidebar.setVisible(!docked);
     }
 
     @Override public void hideDialog() {
