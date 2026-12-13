@@ -35,19 +35,19 @@ class DirectTerminalSpanTest {
         Object index = make("RoadIndex", new Class<?>[] {List.class, nested("ComparisonWork")}, roads, work);
         List<Object> points = new ArrayList<>();
         for (int i = 0; i <= 5; i++) {
-            double x = reverse ? 6.2 - i * 1.24 : i * 1.24;
+            double x = reverse ? 7.75 - i * 1.55 : i * 1.55;
             points.add(make("RidgePoint", new Class<?>[] {nested("Pixel"), double.class, double.class,
                     double.class, double.class, double.class}, null, x, 1., reverse ? -1. : 1., 0., 1.));
         }
         List<Object> edges = new ArrayList<>();
         for (int i = 0; i < 5; i++) {
-            double x = reverse ? 6.2 - (i + .5) * 1.24 : (i + .5) * 1.24;
-            boolean direct = allDirect || (interiorGap ? i != 2 : reverse ? i != 0 : i != 4);
+            double x = reverse ? 7.75 - (i + .5) * 1.55 : (i + .5) * 1.55;
+            boolean direct = allDirect || (i != (reverse ? 0 : 4) && (!interiorGap || i != 2));
             Object match = make("RoadHit", new Class<?>[] {roadType, double.class, double.class,
                     double.class, double.class, double.class}, road, x, 0., 1., 0., 1.);
             edges.add(make("RidgeEdge", new Class<?>[] {point, point, double.class, double.class, double.class,
                     double.class, double.class, double.class, boolean.class, hit, double.class},
-                    points.get(i), points.get(i + 1), x, 1., reverse ? -1. : 1., 0., 1.24, 1., direct, match, .5));
+                    points.get(i), points.get(i + 1), x, 1., reverse ? -1. : 1., 0., 1.55, 1., direct, match, .5));
         }
         Class<?> evidence = nested("Evidence");
         Object labels = Array.newInstance(evidence, 5);
