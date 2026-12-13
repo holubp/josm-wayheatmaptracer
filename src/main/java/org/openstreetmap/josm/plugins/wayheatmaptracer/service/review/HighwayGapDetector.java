@@ -1393,6 +1393,7 @@ public final class HighwayGapDetector {
             Evidence[] labels = classify(edges, raster, options, roads, token);
             recoverContinuousRoads(edges, labels, roads, options);
             recoverJoinedShortEnd(edges, labels, roads, options, token);
+            recoverDirectTerminalSpan(edges, labels, roads, options);
             recoverSharedBand(edges, labels, roads, raster, coverage.assessed, options);
             MeasuredPath measured = refineRoadEnds(edges, labels, options, roads, token);
             markUnknownComparison(measured, raster.frame, coverage, token);
@@ -1610,6 +1611,52 @@ public final class HighwayGapDetector {
             }
             i = end;
         }
+    }
+
+    // A linked terminal edge is not observed support and must not prevent a
+    // separately complete, short direct span from using the finite-road rule.
+    private static void recoverDirectTerminalSpan(List<RidgeEdge> edges, Evidence[] labels,
+            RoadIndex roads, ReviewScanOptions options) {
+        int size = edges.size();
+        if (size < 2 || edges.get(0).a == edges.get(size - 1).b) return;
+        int start = 0, end = size;
+        while (start < end && !edges.get(start).direct) start++;
+        while (end > start && !edges.get(end - 1).direct) end--;
+        if (start == end || (start == 0 && end == size)) return;
+        RidgeEdge first = edges.get(start), last = edges.get(end - 1);
+        if (first.road == null) return;
+        Road road = first.road.road;
+        double direction = Math.signum(road.position(last.b.x, last.b.y) - road.position(first.a.x, first.a.y));
+        if (!Double.isFinite(direction) || direction == 0) return;
+        double length = 0, overlap = 0;
+        for (int i = start; i < end; i++) {
+            length += edges.get(i).supportedLength();
+        }
+        if (!Double.isFinite(length) || length > 2 * MIN_COMPARISON_OVERLAP_METRES) return;
+        for (int i = start; i < end; i++) {
+            roads.work.visit();
+            RidgeEdge edge = edges.get(i);
+            if (!edge.direct || !Double.isFinite(edge.a.x) || !Double.isFinite(edge.a.y)
+                    || !Double.isFinite(edge.b.x) || !Double.isFinite(edge.b.y)
+                    || !Double.isFinite(edge.pitch) || edge.pitch <= 0
+                    || (labels[i] != Evidence.MISSING && labels[i] != Evidence.EXPLAINED)
+                    || edge.road == null || edge.road.road != road || !edge.withinTolerance(options)
+                    || !Double.isFinite(edge.road.x) || !Double.isFinite(edge.road.y)
+                    || !Double.isFinite(edge.road.distance) || !Double.isFinite(edge.road.tx)
+                    || !Double.isFinite(edge.road.ty) || !finiteRoadMidpoint(edge)
+                    || !finiteRoadAt(edge, edge.a, options) || !finiteRoadAt(edge, edge.b, options)
+                    || !(direction * (road.position(edge.b.x, edge.b.y) - road.position(edge.a.x, edge.a.y)) > 0)
+                    || (i > start && (!coherentRoad(edges.get(i - 1), edge, options, true)
+                            || supportedRoadAdvance(edges.get(i - 1), edge) <= 0))) return;
+            if (i > start) overlap += supportedRoadAdvance(edges.get(i - 1), edge);
+        }
+        overlap += terminalRoadAdvance(first, first.a, options) + terminalRoadAdvance(last, last.b, options);
+        if (!Double.isFinite(overlap) || overlap < length * ROAD_DIRECTION * ROAD_DIRECTION) return;
+        for (int i = start; i < end; i++) {
+            RidgeEdge edge = edges.get(i);
+            if (roads.hasNearbyAlternative(edge, road, options.highwayToleranceMetres() / edge.pitch)) return;
+        }
+        Arrays.fill(labels, start, end, Evidence.EXPLAINED);
     }
 
     // Recover an entire bounded missing run only when its adjacent original road
