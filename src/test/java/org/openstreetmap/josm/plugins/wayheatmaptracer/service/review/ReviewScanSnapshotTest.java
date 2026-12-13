@@ -73,15 +73,15 @@ class ReviewScanSnapshotTest {
         assertTrue(old.endpoints().isEmpty());
 
         var data = new org.openstreetmap.josm.data.osm.DataSet(); addBounds(data, 0, 0, .02, .02);
-        var a = new org.openstreetmap.josm.data.osm.Node(-101, 1);
-        a.setCoor(new org.openstreetmap.josm.data.coor.LatLon(.005, .005));
+        var a = new org.openstreetmap.josm.data.osm.Node(new org.openstreetmap.josm.data.coor.LatLon(.005, .005));
+        assertTrue(a.getUniqueId() < 0);
         var b = new org.openstreetmap.josm.data.osm.Node(102, 1);
         b.setCoor(new org.openstreetmap.josm.data.coor.LatLon(.006, .006));
         data.addPrimitive(a); data.addPrimitive(b);
         var way = new org.openstreetmap.josm.data.osm.Way(103, 1);
         way.put("highway", "path"); way.setNodes(java.util.List.of(a, b)); data.addPrimitive(way);
         var result = capture(data, new BlankReader(), ReviewScanSnapshot.OsmProvenance.COMPLETE_DOWNLOAD);
-        assertEquals(java.util.Optional.of(new ReviewScanInput.EndpointIds(-101, 102)),
+        assertEquals(java.util.Optional.of(new ReviewScanInput.EndpointIds(a.getUniqueId(), 102)),
                 result.highways().get(0).endpoints());
     }
     @Test void readsOnlyTheBoundTileContent() {
