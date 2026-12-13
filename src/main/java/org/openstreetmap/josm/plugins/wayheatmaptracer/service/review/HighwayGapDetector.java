@@ -25,6 +25,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.concurrent.CancellationException;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
@@ -903,6 +905,12 @@ public final class HighwayGapDetector {
             return (x == ax && y == ay) || (x == bx && y == by);
         }
 
+        private OptionalLong endpointId(RoadVertex vertex) {
+            if (source == null || source.endpoints().isEmpty()) return OptionalLong.empty();
+            var endpoints = source.endpoints().get();
+            return OptionalLong.of(vertex.x == ax && vertex.y == ay ? endpoints.from() : endpoints.to());
+        }
+
         private boolean nearestIsVertex(RoadVertex vertex, RidgeEdge edge) {
             return nearestIsVertex(vertex, edge.x, edge.y);
         }
@@ -1084,7 +1092,8 @@ public final class HighwayGapDetector {
             double directionFrom = road.directionFrom(vertex, tx, ty);
             for (Road other : incident) {
                 work.visit();
-                if (other != road && other.directionFrom(vertex, tx, ty) * Math.signum(directionFrom) <= -direction
+                if (other != road && !distinctEndpointIds(road, other, vertex)
+                        && other.directionFrom(vertex, tx, ty) * Math.signum(directionFrom) <= -direction
                         && other.nearestIsVertex(vertex, x, y)) {
                     return new RoadHit(road, vertex.x, vertex.y, road.dx / road.length, road.dy / road.length, distance);
                 }
@@ -1366,7 +1375,13 @@ public final class HighwayGapDetector {
     private static RoadVertex sharedVertex(Road first, Road second) {
         boolean atStart = second.endsAt(first.ax, first.ay), atEnd = second.endsAt(first.bx, first.by);
         if (atStart == atEnd) return null;
-        return atStart ? new RoadVertex(first.ax, first.ay) : new RoadVertex(first.bx, first.by);
+        RoadVertex vertex = atStart ? new RoadVertex(first.ax, first.ay) : new RoadVertex(first.bx, first.by);
+        return distinctEndpointIds(first, second, vertex) ? null : vertex;
+    }
+
+    private static boolean distinctEndpointIds(Road first, Road second, RoadVertex vertex) {
+        OptionalLong a = first.endpointId(vertex), b = second.endpointId(vertex);
+        return a.isPresent() && b.isPresent() && a.getAsLong() != b.getAsLong();
     }
 
     private static boolean passesThroughVertex(RidgeEdge before, RidgeEdge after, RoadVertex vertex) {
@@ -1916,7 +1931,7 @@ public final class HighwayGapDetector {
     }
 
     // A native pixel step can miss the local direction test even on a mapped
-    // road. Recover it only if the entire short trace follows a simple join.
+    // road. Recover it only if the entire short trace follows a unique through pair.
     private static void recoverJoinedShortEnd(List<RidgeEdge> edges, Evidence[] labels, RoadIndex roads,
             ReviewScanOptions options, CancellationToken token) {
         int count = edges.size();
@@ -1927,12 +1942,6 @@ public final class HighwayGapDetector {
         RidgeEdge last = edges.get(missing == 0 ? count - 1 : count - 2);
         if (first.road == null || last.road == null) return;
         Road incoming = first.road.road, outgoing = last.road.road;
-        RoadVertex join = sharedVertex(incoming, outgoing);
-        if (join == null || roads.joins.getOrDefault(join, List.of()).size() != 2) return;
-        double ix = -incoming.directionFrom(join, 1, 0), iy = -incoming.directionFrom(join, 0, 1);
-        double ox = outgoing.directionFrom(join, 1, 0), oy = outgoing.directionFrom(join, 0, 1);
-        if (ix * ox + iy * oy < ROAD_DIRECTION) return;
-
         double length = 0;
         RidgeEdge previous = null;
         for (int i = 0; i < count; i++) {
@@ -1948,42 +1957,9 @@ public final class HighwayGapDetector {
             previous = edge;
         }
 
-        RidgePoint start = edges.get(0).a, finish = edges.get(count - 1).b;
-        double firstStation = Double.NaN, station = Double.NEGATIVE_INFINITY;
-        for (int i = 0; i <= count; i++) {
-            roads.work.visit();
-            RidgeEdge edge = edges.get(Math.max(0, i - 1));
-            RidgePoint point = i == 0 ? start : edge.b;
-            double margin = Math.min(1.5, Math.min(2, options.highwayToleranceMetres()) / edge.pitch);
-            double a = joinedStation(point, incoming, join, true, margin);
-            double b = joinedStation(point, outgoing, join, false, margin);
-            if ((missing == 0 && i <= 1 && !Double.isFinite(a))
-                    || (missing != 0 && i >= count - 1 && !Double.isFinite(b))) return;
-            boolean both = Double.isFinite(a) && Double.isFinite(b);
-            double lateralA = Math.abs(incoming.lateralDistance(point.x, point.y));
-            double lateralB = Math.abs(outgoing.lateralDistance(point.x, point.y));
-            if (both && Math.abs(lateralA - lateralB) < 1e-7 && Math.abs(a - b) >= 1e-7) return;
-            double next = Double.isFinite(a) && (!both || lateralA <= lateralB) ? a : b;
-            if (!(next > station)) return;
-            if (station < 0 && next >= 0 && i > 0) {
-                double advance = (join.x - edge.a.x) * edge.dx + (join.y - edge.a.y) * edge.dy;
-                advance = Math.max(0, Math.min(edge.pixels, advance));
-                if (Math.hypot(join.x - edge.a.x - advance * edge.dx,
-                        join.y - edge.a.y - advance * edge.dy) > margin) return;
-            }
-            if (i == 0) firstStation = next;
-            station = next;
-        }
-        RidgeEdge end = edges.get(missing);
-        if (firstStation >= 0 || station <= 0
-                || (station - firstStation) * end.pitch < ROAD_DIRECTION * length) return;
-        double dx = finish.x - start.x, dy = finish.y - start.y;
-        double chord = Math.hypot(dx, dy);
-        if (!(chord > 0) || end.dx * dx + end.dy * dy < CONNECTION_DIRECTION * chord) return;
-        Road road = missing == 0 ? incoming : outgoing;
-        RoadHit hit = road.hit(end.x, end.y, dx / chord, dy / chord, ROAD_DIRECTION);
-        if (hit == null || hit.distance * end.pitch > options.highwayToleranceMetres()) return;
-        RidgeEdge recovered = end.withRoad(hit);
+        Optional<RoadHit> hit = joinedEndHit(edges, missing, incoming, outgoing, roads, options);
+        if (hit.isEmpty()) return;
+        RidgeEdge recovered = edges.get(missing).withRoad(hit.get());
         RidgeEdge before = missing == 0 ? recovered : edges.get(count - 2);
         RidgeEdge after = missing == 0 ? edges.get(1) : recovered;
         if (!coherentRoad(before, after, options, true) || supportedRoadAdvance(before, after) <= 0) return;
@@ -1996,6 +1972,86 @@ public final class HighwayGapDetector {
             edges.set(missing, recovered);
             Arrays.fill(labels, Evidence.EXPLAINED);
         }
+    }
+
+    private static Optional<RoadHit> joinedEndHit(List<RidgeEdge> edges, int missing, Road incoming, Road outgoing,
+            RoadIndex roads, ReviewScanOptions options) {
+        RoadVertex join = sharedVertex(incoming, outgoing);
+        if (join == null) return Optional.empty();
+        List<Road> incident = roads.joins.get(join);
+        if (incident == null) return Optional.empty();
+        RoadHit selected = advancingJoinedEndHit(edges, missing, incoming, outgoing, join, options, roads.work);
+        if (selected == null) return Optional.empty();
+        // Keep the existing two-arm behaviour for snapshots without node identities.
+        if (incident.size() == 2) return Optional.of(selected);
+
+        OptionalLong node = incoming.endpointId(join);
+        if (node.isEmpty() || outgoing.endpointId(join).isEmpty()) return Optional.empty();
+        List<Road> approaches = new ArrayList<>(), departures = new ArrayList<>();
+        int count = edges.size();
+        RidgeEdge before = edges.get(missing == 0 ? 1 : 0);
+        RidgeEdge after = edges.get(missing == count - 1 ? count - 2 : count - 1);
+        for (Road arm : incident) {
+            roads.work.visit();
+            OptionalLong armNode = arm.endpointId(join);
+            if (armNode.isEmpty()) return Optional.empty();
+            if (armNode.getAsLong() != node.getAsLong()) continue;
+            if (arm.directionFrom(join, -before.dx, -before.dy) >= ROAD_DIRECTION) approaches.add(arm);
+            if (arm.directionFrom(join, after.dx, after.dy) >= ROAD_DIRECTION) departures.add(arm);
+        }
+        if (!approaches.contains(incoming) || !departures.contains(outgoing)) return Optional.empty();
+        for (Road approach : approaches) {
+            for (Road departure : departures) {
+                roads.work.visit();
+                if (approach == departure || (approach == incoming && departure == outgoing)) continue;
+                if (advancingJoinedEndHit(edges, missing, approach, departure, join, options, roads.work) != null)
+                    return Optional.empty();
+            }
+        }
+        return Optional.of(selected);
+    }
+
+    private static RoadHit advancingJoinedEndHit(List<RidgeEdge> edges, int missing, Road incoming, Road outgoing,
+            RoadVertex join, ReviewScanOptions options, ComparisonWork work) {
+        double ix = -incoming.directionFrom(join, 1, 0), iy = -incoming.directionFrom(join, 0, 1);
+        if (outgoing.directionFrom(join, ix, iy) < ROAD_DIRECTION) return null;
+        int count = edges.size();
+        RidgePoint start = edges.get(0).a, finish = edges.get(count - 1).b;
+        double firstStation = Double.NaN, station = Double.NEGATIVE_INFINITY, length = 0;
+        for (int i = 0; i <= count; i++) {
+            work.visit();
+            RidgeEdge edge = edges.get(Math.max(0, i - 1));
+            if (i > 0) length += edge.length();
+            RidgePoint point = i == 0 ? start : edge.b;
+            double margin = Math.min(1.5, Math.min(2, options.highwayToleranceMetres()) / edge.pitch);
+            double a = joinedStation(point, incoming, join, true, margin);
+            double b = joinedStation(point, outgoing, join, false, margin);
+            if ((missing == 0 && i <= 1 && !Double.isFinite(a))
+                    || (missing != 0 && i >= count - 1 && !Double.isFinite(b))) return null;
+            boolean both = Double.isFinite(a) && Double.isFinite(b);
+            double lateralA = Math.abs(incoming.lateralDistance(point.x, point.y));
+            double lateralB = Math.abs(outgoing.lateralDistance(point.x, point.y));
+            if (both && Math.abs(lateralA - lateralB) < 1e-7 && Math.abs(a - b) >= 1e-7) return null;
+            double next = Double.isFinite(a) && (!both || lateralA <= lateralB) ? a : b;
+            if (!(next > station)) return null;
+            if (station < 0 && next >= 0 && i > 0) {
+                double advance = (join.x - edge.a.x) * edge.dx + (join.y - edge.a.y) * edge.dy;
+                advance = Math.max(0, Math.min(edge.pixels, advance));
+                if (Math.hypot(join.x - edge.a.x - advance * edge.dx,
+                        join.y - edge.a.y - advance * edge.dy) > margin) return null;
+            }
+            if (i == 0) firstStation = next;
+            station = next;
+        }
+        RidgeEdge end = edges.get(missing);
+        if (firstStation >= 0 || station <= 0
+                || (station - firstStation) * end.pitch < ROAD_DIRECTION * length) return null;
+        double dx = finish.x - start.x, dy = finish.y - start.y;
+        double chord = Math.hypot(dx, dy);
+        if (!(chord > 0) || end.dx * dx + end.dy * dy < CONNECTION_DIRECTION * chord) return null;
+        Road road = missing == 0 ? incoming : outgoing;
+        RoadHit hit = road.hit(end.x, end.y, dx / chord, dy / chord, ROAD_DIRECTION);
+        return hit != null && hit.distance * end.pitch <= options.highwayToleranceMetres() ? hit : null;
     }
 
     private static double joinedStation(RidgePoint point, Road road, RoadVertex join, boolean incoming, double margin) {
@@ -2084,7 +2140,8 @@ public final class HighwayGapDetector {
         RoadHit best = null;
         for (Road continuation : incident) {
             roads.work.visit();
-            if (continuation == road || continuation.directionFrom(vertex, tx, ty) < ROAD_DIRECTION
+            if (continuation == road || distinctEndpointIds(road, continuation, vertex)
+                    || continuation.directionFrom(vertex, tx, ty) < ROAD_DIRECTION
                     || continuation.directionFrom(vertex, direction * edge.dx, direction * edge.dy) < ROAD_DIRECTION) {
                 continue;
             }

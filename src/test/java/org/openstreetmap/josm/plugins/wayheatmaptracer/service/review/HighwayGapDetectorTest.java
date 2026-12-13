@@ -22,6 +22,7 @@ import org.junit.jupiter.api.Test;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewArea.Reason;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewArea.SupportedPortion;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanInput.ComparisonSupport;
+import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanInput.EndpointIds;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanInput.Footprint;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanInput.HighwaySegment;
 import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.ReviewScanInput.ScanSource;
@@ -925,6 +926,62 @@ class HighwayGapDetectorTest {
         assertUnmatchedStaircase(branch, CASE_OPTIONS);
     }
 
+    @Test void branchDoesNotBreakUniqueThroughMatch() {
+        for (double direction : new double[] {1, -1}) {
+            for (int arms : new int[] {1, 2, 3}) {
+                Scene scene = staircaseAtJoin(direction);
+                double junction = direction * .5;
+                scene.road(10, -15 * direction, .5, junction, .5, 1, -2);
+                // Reverse the other road's source order. The shared node has a local ID.
+                scene.road(20, 15 * direction, .5, junction, .5, 3, -2);
+                if ((arms & 1) != 0) scene.road(30, junction, .5, junction, 15, -2, 4);
+                if ((arms & 2) != 0) scene.road(40, junction, -15, junction, .5, 5, -2);
+                assertMatchedShortTrace(scene, 7.287449);
+            }
+        }
+    }
+
+    @Test void separateNodesCannotAuthoriseAJunction() {
+        for (double direction : new double[] {1, -1}) {
+            Scene scene = staircaseAtJoin(direction);
+            double junction = direction * .5;
+            scene.road(10, -15 * direction, .5, junction, .5, 1, 2);
+            scene.road(20, junction, .5, 15 * direction, .5, 3, 4);
+            assertUnmatchedStaircase(scene, CASE_OPTIONS);
+
+            Scene terminal = new Scene(50, .5);
+            paintShortTrace(terminal, -3.2, 3.2);
+            terminal.road(10, -18 * direction, .2, 2.55 * direction, .15, 1, 2);
+            terminal.road(20, 20 * direction, 1.6, 2.55 * direction, .15, 3, 4);
+            assertPortion(terminal.scan(CASE_OPTIONS), Reason.MISSING_WAY, 5, 7);
+        }
+    }
+
+    @Test void knownForkAndSharpBendCannotRescueShortStaircase() {
+        Scene fork = staircaseAtJoin(1);
+        fork.road(10, -15, .5, .5, .5, 1, 2);
+        fork.road(20, .5, .5, 15, 1.5, 2, 3);
+        assertMatchedShortTrace(fork, 7.287449);
+        HighwaySegment firstDeparture = fork.roads.remove(1);
+        fork.road(30, .5, .5, 15, -.5, 2, 4);
+        assertMatchedShortTrace(fork, 7.287449);
+        fork.roads.add(firstDeparture);
+        assertUnmatchedStaircase(fork, CASE_OPTIONS);
+
+        Scene bend = staircaseAtJoin(1);
+        bend.road(10, -15, .5, .5, .5, 1, 2);
+        bend.road(20, .5, .5, .5, 15, 2, 3);
+        assertUnmatchedStaircase(bend, CASE_OPTIONS);
+    }
+
+    @Test void crossingWithoutSharedNodeLeavesAUniqueThroughMatch() {
+        Scene scene = staircaseAtJoin(1);
+        scene.road(10, -15, .5, .5, .5, 1, 2);
+        scene.road(20, .5, .5, 15, .5, 2, 3);
+        scene.road(30, .5, -15, .5, 15, 4, 5);
+        assertMatchedShortTrace(scene, 7.287449);
+    }
+
     @Test void sharedBandRequiresFlatStrongCoreAndBothObservedFlanks() {
         assertTrue(HighwayGapDetector.sharedBandCore(.92, 1, .2, .3));
         assertFalse(HighwayGapDetector.sharedBandCore(.89, 1, .2, .3));
@@ -1116,6 +1173,17 @@ class HighwayGapDetectorTest {
         scene.ridge(0, 0, 25, 20, .95, 1.5);
         assertTrue(requireSupportedRidge(scene, Reason.MISSING_WAY, x -> .8 * x, 12,
                 "independent branch at mapped T junction") >= 12);
+    }
+
+    @Test void knownJunctionPreservesDepartingSpur() {
+        Scene scene = new Scene(50, .5, 16);
+        scene.broadRidge(-35, 35, 3, 5);
+        scene.road(1, -40, 0, 0, 0, 1, 2);
+        scene.road(1, 0, 0, 40, 0, 2, 3);
+        scene.road(2, 0, 0, 0, -20, 2, 4);
+        scene.ridge(0, 0, 25, 20, .95, 1.5);
+        assertTrue(requireSupportedRidge(scene, Reason.MISSING_WAY, x -> .8 * x, 12,
+                "independent branch at a known three-arm junction") >= 12);
     }
 
     @Test void shortJoinRequiresFiniteForwardSupport() {
@@ -1845,8 +1913,16 @@ class HighwayGapDetectorTest {
         }
 
         void road(long id, double x0, double y0, double x1, double y1) {
+            road(id, x0, y0, x1, y1, Optional.empty());
+        }
+
+        void road(long id, double x0, double y0, double x1, double y1, long from, long to) {
+            road(id, x0, y0, x1, y1, Optional.of(new EndpointIds(from, to)));
+        }
+
+        private void road(long id, double x0, double y0, double x1, double y1, Optional<EndpointIds> endpoints) {
             roads.add(new HighwaySegment(id, roads.size(), lon(originX + x0 / pitch), lat(originY - y0 / pitch),
-                    lon(originX + x1 / pitch), lat(originY - y1 / pitch)));
+                    lon(originX + x1 / pitch), lat(originY - y1 / pitch), endpoints));
         }
 
         void ridge(double x0, double y0, double x1, double y1, double strength, double width) {
