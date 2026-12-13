@@ -1768,9 +1768,11 @@ public final class HighwayGapDetector {
                     || roads.hasNearbyAlternative(e, road, options.highwayToleranceMetres() / e.pitch)
                     || !sharedBandEdge(e, road, raster, assessed, roads.work)) valid = false;
         }
+        double advance = direction * (road.position(last.x, last.y) - road.position(first.x, first.y))
+                * road.length * anchor.pitch;
         if (valid && length <= 2 * MIN_COMPARISON_OVERLAP_METRES
-                && direction * (road.position(last.x, last.y) - road.position(first.x, first.y))
-                * road.length * anchor.pitch >= ROAD_DIRECTION * length) {
+                && (advance >= ROAD_DIRECTION * length || (start == 0 && end == edges.size()
+                    && followsExtendedRoadCore(edges, anchor, direction, raster, assessed, roads.work)))) {
             for (int i = start; i < end; i++) {
                 RidgeEdge e = edges.get(i);
                 double t = road.position(e.x, e.y);
@@ -1780,6 +1782,62 @@ public final class HighwayGapDetector {
                 labels[i] = Evidence.EXPLAINED;
             }
         }
+    }
+
+    // A pixel stair can inflate the measured length of an otherwise road-aligned trace.
+    // Require measured mapped-core continuity past both ends before using its chord.
+    private static boolean followsExtendedRoadCore(List<RidgeEdge> edges, RidgeEdge anchor, double direction,
+            Raster raster, Area assessed, ComparisonWork work) {
+        Road road = anchor.road.road;
+        RidgePoint first = edges.get(0).a, last = edges.get(edges.size() - 1).b;
+        double chord = Math.hypot(last.x - first.x, last.y - first.y);
+        double start = road.position(first.x, first.y), end = road.position(last.x, last.y);
+        if (direction * (end - start) * road.length < GROUP_DIRECTION * chord) return false;
+
+        double minimum = 1;
+        for (RidgeEdge edge : edges) {
+            work.visit();
+            double margin = Math.min(1.5, 2 / edge.pitch);
+            if (Math.max(Math.abs(road.lateralDistance(edge.a.x, edge.a.y)),
+                    Math.abs(road.lateralDistance(edge.b.x, edge.b.y))) > margin) return false;
+            minimum = Math.min(minimum, Math.min(edge.a.strength, edge.b.strength));
+        }
+        double extension = MIN_COMPARISON_OVERLAP_METRES / anchor.pitch;
+        double left = Math.min(start, end), right = Math.max(start, end);
+        double low = left - extension / road.length, high = right + extension / road.length;
+        int stations = (int) Math.ceil(extension * 2);
+        if (low <= 0 || high >= 1 || stations < 1 || stations > MAX_SEPARATION_PROBES) return false;
+        double halfProfile = PROFILE_METRES / anchor.pitch;
+        double minimumCore = minimum * BROAD_CORE_FLAT_FRACTION;
+        return measuredRoadCore(road, low, left, stations, halfProfile, minimumCore, raster, assessed, work)
+                && measuredRoadCore(road, right, high, stations, halfProfile, minimumCore, raster, assessed, work);
+    }
+
+    private static boolean measuredRoadCore(Road road, double from, double to, int stations, double halfProfile,
+            double minimumCore, Raster raster, Area assessed, ComparisonWork work) {
+        double crossX = -road.dy / road.length * halfProfile, crossY = road.dx / road.length * halfProfile;
+        double firstX = road.ax + from * road.dx, lastX = road.ax + to * road.dx;
+        double firstY = road.ay + from * road.dy, lastY = road.ay + to * road.dy;
+        // Bound the entire strip so a coverage gap between stations cannot act as continuity.
+        double minX = Math.min(firstX, lastX) - Math.abs(crossX);
+        double maxX = Math.max(firstX, lastX) + Math.abs(crossX);
+        double minY = Math.min(firstY, lastY) - Math.abs(crossY);
+        double maxY = Math.max(firstY, lastY) + Math.abs(crossY);
+        if (!raster.frame.containsSegment(raster.available, minX, minY, maxX, maxY)
+                || !raster.frame.containsSegment(assessed, minX, minY, maxX, maxY)) return false;
+        for (int i = 0; i <= stations; i++) {
+            double t = from + (to - from) * i / stations;
+            double x = road.ax + t * road.dx, y = road.ay + t * road.dy;
+            work.visit();
+            double core = raster.sample(x, y);
+            if (!Double.isFinite(core) || core < minimumCore) return false;
+            work.visit();
+            double flankA = raster.sample(x - crossX, y - crossY);
+            work.visit();
+            double flankB = raster.sample(x + crossX, y + crossY);
+            if (!sharedBandCore(core, core, flankA, flankB)) return false;
+        }
+        return true;
     }
 
     // A wholly missing open path has no explained neighbour. Its own native

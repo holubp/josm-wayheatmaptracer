@@ -987,6 +987,18 @@ class HighwayGapDetectorTest {
                 recoverBand(false, false, 6, true, true));
     }
 
+    @Test void roadAlignedStaircaseNeedsMeasuredCorePastBothEnds() throws Exception {
+        List<String> matched = java.util.Collections.nCopies(6, "EXPLAINED");
+        List<String> missing = java.util.Collections.nCopies(6, "MISSING");
+        assertEquals(matched, recoverBand(false, false, 6, false, false, Staircase.FULL_CORE));
+        assertEquals(missing, recoverBand(false, false, 6, false, false, Staircase.ROAD_END));
+        assertEquals(missing, recoverBand(false, false, 6, false, false, Staircase.MISSING_CORE));
+        assertEquals(missing, recoverBand(false, false, 6, false, false, Staircase.UNASSESSED));
+        assertEquals(missing, recoverBand(false, true, 6, false, false, Staircase.FULL_CORE));
+    }
+
+    private enum Staircase { FULL_CORE, ROAD_END, MISSING_CORE, UNASSESSED }
+
     private static List<String> recoverWholeBand(boolean separated, boolean competingRoad) throws Exception {
         return recoverBand(separated, competingRoad, 3, false);
     }
@@ -995,12 +1007,17 @@ class HighwayGapDetectorTest {
         return recoverBand(separated, competingRoad, count, island, false);
     }
 
-    @SuppressWarnings("unchecked")
     private static List<String> recoverBand(boolean separated, boolean competingRoad, int count, boolean island,
             boolean directClassBoundary) throws Exception {
+        return recoverBand(separated, competingRoad, count, island, directClassBoundary, null);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<String> recoverBand(boolean separated, boolean competingRoad, int count, boolean island,
+            boolean directClassBoundary, Staircase staircase) throws Exception {
         Class<?> point = nestedType("RidgePoint"), roadType = nestedType("Road"), hitType = nestedType("RoadHit");
         Object road = construct("Road", new Class<?>[] {double.class, double.class, double.class, double.class},
-                90., 100.5, 120., 100.5);
+                staircase == Staircase.ROAD_END ? 100.25 : 90., 100.5, 120., 100.5);
         List<Object> roads = new ArrayList<>();
         roads.add(road);
         if (competingRoad) roads.add(construct("Road", new Class<?>[] {double.class, double.class,
@@ -1013,15 +1030,19 @@ class HighwayGapDetectorTest {
         double ridgeY = island ? 101.5 : 102.5;
         for (int i = 0; i < total; i++) {
             double x = 100.5 + i;
+            double ay = staircase == null ? ridgeY : 100.5 + (i % 2) * .7;
+            double by = staircase == null ? ridgeY : 100.5 + ((i + 1) % 2) * .7;
+            double middleY = (ay + by) / 2;
+            double dy = by - ay, pixels = Math.hypot(1, dy);
             Object a = construct("RidgePoint", new Class<?>[] {nestedType("Pixel"), double.class, double.class,
-                    double.class, double.class, double.class}, null, x, ridgeY, 1., 0., 1.);
+                    double.class, double.class, double.class}, null, x, ay, 1., 0., 1.);
             Object b = construct("RidgePoint", new Class<?>[] {nestedType("Pixel"), double.class, double.class,
-                    double.class, double.class, double.class}, null, x + 1, ridgeY, 1., 0., 1.);
+                    double.class, double.class, double.class}, null, x + 1, by, 1., 0., 1.);
             Object hit = i < 2 && !island || island && (i == 1 || i == 2) ? construct("RoadHit", new Class<?>[] {roadType, double.class, double.class,
-                    double.class, double.class, double.class}, road, x + .5, 100.5, 1., 0., ridgeY - 100.5) : null;
+                    double.class, double.class, double.class}, road, x + .5, 100.5, 1., 0., middleY - 100.5) : null;
             edges.add(construct("RidgeEdge", new Class<?>[] {point, point, double.class, double.class,
                     double.class, double.class, double.class, double.class, boolean.class, hitType, double.class},
-                    a, b, x + .5, ridgeY, 1., 0., 1., 1., !island || i != 0, hit, .5));
+                    a, b, x + .5, middleY, 1. / pixels, dy / pixels, pixels, 1., !island || i != 0, hit, .5));
         }
         Object frame = construct("Frame", new Class<?>[] {int.class}, 0);
         Area area = new Area(new Rectangle2D.Double(-180, -85, 360, 170));
@@ -1030,7 +1051,8 @@ class HighwayGapDetectorTest {
                 frame, area, null, null, token, 1, ReviewScanOptions.TraceSensitivity.FAINT_CONTINUOUS);
         int tileSize = TileDecoderClassifier.TILE_SIZE;
         byte[] values = new byte[tileSize * tileSize];
-        for (int y = 99; y <= 103; y++) for (int x = 0; x < tileSize; x++) {
+        int left = staircase == Staircase.MISSING_CORE ? 98 : 0;
+        for (int y = 99; y <= 103; y++) for (int x = left; x < tileSize; x++) {
             values[y * tileSize + x] = (byte) (separated && y == 101 ? 30 : 255);
         }
         var field = nestedType("Raster").getDeclaredField("tiles");
@@ -1050,7 +1072,13 @@ class HighwayGapDetectorTest {
         var method = HighwayGapDetector.class.getDeclaredMethod("recoverSharedBand", List.class, labels.getClass(),
                 nestedType("RoadIndex"), nestedType("Raster"), Area.class, ReviewScanOptions.class);
         method.setAccessible(true);
-        method.invoke(null, edges, labels, index, raster, area, CASE_OPTIONS);
+        Area assessed = new Area(area);
+        if (staircase == Staircase.UNASSESSED) {
+            double degreesPerPixel = 360. / tileSize;
+            assessed.subtract(new Area(new Rectangle2D.Double(95.1 * degreesPerPixel - 180, -85,
+                    .3 * degreesPerPixel, 170)));
+        }
+        method.invoke(null, edges, labels, index, raster, assessed, CASE_OPTIONS);
         List<String> result = new ArrayList<>();
         for (int i = 0; i < total; i++) result.add(java.lang.reflect.Array.get(labels, i).toString());
         return result;
