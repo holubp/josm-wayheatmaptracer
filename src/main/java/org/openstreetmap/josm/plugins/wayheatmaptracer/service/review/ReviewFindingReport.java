@@ -8,14 +8,18 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.service.review.HighwayRev
 
 /** Bounded plain text from the selected finding and its frozen scan, with no live map or network reads. */
 final class ReviewFindingReport {
-    private static final int MAX_PARTS = 12;
 
     private ReviewFindingReport() { }
 
     static String format(Row row, Context context, ScanState state) {
+        return format(row, context, state, false);
+    }
+
+    static String format(Row row, Context context, ScanState state, boolean stale) {
         try (var out = new Formatter(Locale.ROOT)) {
             var options = context.options();
             out.format("Missing Highway Review | scan=%s status=%s%n", state, row.status());
+            if (stale) out.format("Original scan: result is stale after changes.%n");
             context.source().ifPresent(source -> out.format("activity=%s palette=%s zoom=%d%n",
                     source.scope().activity(), source.palette(), source.zoom()));
             out.format("profile=%s minimum=%s m tolerance=%s m%n", options.traceSensitivity().policyId(),
@@ -24,10 +28,6 @@ final class ReviewFindingReport {
                     row.portions().size());
             int count = 0;
             for (var part : row.portions()) {
-                if (count == MAX_PARTS) {
-                    out.format("%d more parts omitted.%n", row.portions().size() - count);
-                    break;
-                }
                 var points = part.points();
                 out.format("%d. %s (%d points)%n", ++count, part.reason(), points.size());
                 if (!points.isEmpty()) {
@@ -38,6 +38,8 @@ final class ReviewFindingReport {
                             first.lat(), first.lon(), middle.lat(), middle.lon(), last.lat(), last.lon());
                 }
                 part.comparison().ifPresentOrElse(run -> {
+                    run.decision().ifPresent(d -> out.format("Original scan row %d part %d | decision=%s%n",
+                            d.originalRow(), d.originalPart(), d.rule()));
                     out.format("Supported %.1f m | direct edges=%d with road candidate=%d within tolerance=%d%n",
                             run.supportedMetres(), run.direct(), run.compared(), run.withinTolerance());
                     run.closest().ifPresentOrElse(hit -> out.format(
@@ -46,7 +48,7 @@ final class ReviewFindingReport {
                             () -> out.format("No road candidate recorded on direct edges.%n"));
                 }, () -> out.format("Road measurements unavailable.%n"));
             }
-            return out.toString();
+            return out.toString().stripTrailing();
         }
     }
 }

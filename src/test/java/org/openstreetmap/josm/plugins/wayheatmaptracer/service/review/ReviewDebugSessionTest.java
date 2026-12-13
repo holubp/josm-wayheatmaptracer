@@ -30,9 +30,13 @@ class ReviewDebugSessionTest {
                         java.util.List.of(new ReviewArea.GeographicPoint(14.001, 50.002),
                                 new ReviewArea.GeographicPoint(14.002, 50.003)))));
         session.label(java.util.List.of(row), ReviewDebugSession.Label.EXISTING_HIGHWAY_CLOSE_ENOUGH, 37L);
+        Path early = temp.resolve("early.zip");
+        session.save(early, null, dir -> {});
+        session.label(java.util.List.of(row), ReviewDebugSession.Label.MISSING_WAY, null);
         var second = session.scan(otherArea, opts);
         assertFalse(session.canLabel());
         second.finished(committed);
+        session.label(java.util.List.of(row), ReviewDebugSession.Label.OTHER_FALSE_DETECTION, null);
         var oldMark = new HighwayReviewController.Row(row.key(), scope, ReviewStatus.IGNORED, firstArea,
                 java.util.Set.of(), java.util.List.of());
         assertThrows(IllegalStateException.class, () -> session.label(java.util.List.of(oldMark),
@@ -47,7 +51,8 @@ class ReviewDebugSessionTest {
             assertNotEquals(scans.getJsonObject(0).get("requestedViewportLonLatRings"),
                     scans.getJsonObject(1).get("requestedViewportLonLatRings"));
             var annotations = manifest.getJsonArray("annotations");
-            assertEquals(1, annotations.size());
+            assertEquals(3, annotations.size());
+            assertEquals(java.util.List.of(1, 1, 2), annotations.stream().map(v -> v.asJsonObject().getInt("scan")).toList());
             assertEquals(1, annotations.getJsonObject(0).getInt("scan"));
             assertEquals(37, annotations.getJsonObject(0).getInt("mapperSelectedWayId"));
             assertFalse(manifest.getBoolean("groundTruthExhaustive"));

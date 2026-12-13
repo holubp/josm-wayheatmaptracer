@@ -167,9 +167,11 @@ final class ReviewFieldRecorder {
         link.setEnabled(id != null);
         var r = active;
         var selected = view.selectedRows();
+        int scanId = r.session.publishedScanId();
         if (JOptionPane.showConfirmDialog(parent, new Object[]{"Your assessment of the selected findings", choices, link},
                 "Label finding for debug ZIP", JOptionPane.OK_CANCEL_OPTION) != JOptionPane.OK_OPTION) return;
-        if (r != active || !sameLayer() || state.get().stale() || !selected.equals(state.get().selectedRows())) return;
+        if (r != active || !sameLayer() || view != state.get() || r.session.publishedScanId() != scanId
+                || state.get().stale() || !selected.equals(state.get().selectedRows())) return;
         try {
             r.session.label(selected, ReviewDebugSession.Label.values()[choices.getSelectedIndex()], link.isSelected() ? id : null);
             notice = "Assessment recorded for " + selected.size() + " selected finding(s).";

@@ -279,6 +279,30 @@ class HighwayReviewControllerTest {
         assertTrue(controller.findingReport(key).isEmpty());
     }
 
+    @Test void reportUsesFrozenRunAfterEdit() throws Exception {
+        open(ALLOWED);
+        controller.requestScan();
+        runWorker();
+        var row = controller.view().rows().get(0);
+        String report = ReviewFindingReport.format(row, context(layer, SOURCE, DOWNLOAD, 1), ScanState.COMPLETE, true);
+        assertTrue(report.contains("Original scan"));
+        assertTrue(report.contains("tolerance=8.0 m"));
+        assertFalse(report.contains("\\"));
+    }
+
+    @Test void copyAllPartsBeyondTwelve() throws Exception {
+        open(ALLOWED);
+        controller.requestScan();
+        runWorker();
+        var row = controller.view().rows().get(0);
+        var parts = java.util.stream.IntStream.range(0, 13).mapToObj(i -> row.portions().get(0)).toList();
+        var many = new HighwayReviewController.Row(row.key(), row.scope(), row.status(), row.footprint(), row.reasons(), parts);
+        String report = ReviewFindingReport.format(many, context(layer, SOURCE, DOWNLOAD, 1), ScanState.COMPLETE);
+        assertTrue(report.contains("13. MISSING_WAY"), report);
+        assertFalse(report.contains("omitted"));
+        assertEquals(report.stripTrailing(), report);
+    }
+
     @Test void mixedFindingInViewMustHaveMatchingLineInView() throws Exception {
         open(ALLOWED);
         controller.requestScan();

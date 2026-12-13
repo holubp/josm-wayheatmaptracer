@@ -185,7 +185,7 @@ public final class HighwayGapDetector {
             List<ReviewArea> results = compare(paths, roads, raster, coverage, input.options(), token, progress,
                     maximumPortions, work, view);
             progress.update(95, 95, 0, 1);
-            results = groupAreas(results, frame, coverage.assessed, work);
+            results = numberAreas(groupAreas(results, frame, coverage.assessed, work));
             if (coverage.notes.capacityExcluded != null) {
                 coverage.exclude(CAPACITY, coverage.notes.capacityExcluded);
             }
@@ -2613,6 +2613,26 @@ public final class HighwayGapDetector {
         Area footprint = new Area();
         for (SupportedPortion portion : portions) footprint.add(portion.footprint().area());
         return new ReviewArea(new Footprint(footprint), portions);
+    }
+
+    private static List<ReviewArea> numberAreas(List<ReviewArea> areas) {
+        List<ReviewArea> numbered = new ArrayList<>();
+        for (int row = 0; row < areas.size(); row++) {
+            ReviewArea area = areas.get(row);
+            List<SupportedPortion> portions = new ArrayList<>();
+            for (int part = 0; part < area.portions().size(); part++) {
+                SupportedPortion source = area.portions().get(part);
+                var decision = new ReviewArea.DecisionSummary(row + 1, part + 1, "UNAVAILABLE",
+                        java.util.OptionalLong.empty(), java.util.OptionalDouble.empty(), java.util.OptionalDouble.empty(),
+                        java.util.OptionalDouble.empty(), java.util.OptionalDouble.empty());
+                var comparison = source.comparison().map(c -> new ReviewArea.RoadComparison(c.supportedMetres(),
+                        c.direct(), c.compared(), c.withinTolerance(), c.closest(), java.util.Optional.of(decision)));
+                portions.add(new SupportedPortion(source.reason(), source.supportedLengthMetres(), source.points(),
+                        source.footprint(), comparison));
+            }
+            numbered.add(new ReviewArea(area.footprint(), portions));
+        }
+        return numbered;
     }
 
     private static List<ReviewArea> groupAreas(List<ReviewArea> areas, Frame frame, Area assessed, ComparisonWork work) {

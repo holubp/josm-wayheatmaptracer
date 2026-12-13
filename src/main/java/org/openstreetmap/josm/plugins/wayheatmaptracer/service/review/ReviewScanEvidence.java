@@ -264,6 +264,9 @@ public final class ReviewScanEvidence implements AutoCloseable {
                             .write("supportedLengthMetres", portion.supportedLengthMetres()).writeStartArray("points");
                     for (var point : portion.points()) json.writeStartArray().write(point.lon()).write(point.lat()).writeEnd();
                     json.writeEnd();
+                    portion.comparison().flatMap(ReviewArea.RoadComparison::decision).ifPresent(decision ->
+                            json.writeStartObject("originalReference").write("row", decision.originalRow())
+                                    .write("part", decision.originalPart()).writeEnd());
                     footprint(json, "footprint", portion.footprint());
                     json.writeEnd();
                 }

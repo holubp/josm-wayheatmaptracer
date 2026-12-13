@@ -57,6 +57,7 @@ public final class ReviewDebugSession {
     }
 
     public synchronized boolean canLabel() { return published > 0; }
+    public synchronized int publishedScanId() { return published; }
     public synchronized List<org.openstreetmap.josm.data.Bounds> labelBounds() { return List.copyOf(labelBounds); }
 
     /** Unlabelled findings and unchanged map areas carry no implied annotation. */
@@ -71,6 +72,12 @@ public final class ReviewDebugSession {
             var reasons = Json.createArrayBuilder();
             row.reasons().stream().sorted().forEach(x -> reasons.add(x.name()));
             a.add("detectedReasons", reasons);
+            var references = Json.createArrayBuilder();
+            row.portions().stream().flatMap(part -> part.comparison().stream())
+                    .flatMap(comparison -> comparison.decision().stream())
+                    .map(d -> d.originalRow() + ":" + d.originalPart()).distinct()
+                    .forEach(references::add);
+            a.add("originalPortions", references);
             if (existingWayId != null) a.add("mapperSelectedWayId", existingWayId);
             annotations.add(a.build());
             var b = row.footprint().area().getBounds2D();

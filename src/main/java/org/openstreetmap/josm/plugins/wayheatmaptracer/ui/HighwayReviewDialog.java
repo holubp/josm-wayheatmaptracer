@@ -795,7 +795,7 @@ public final class HighwayReviewDialog extends ToggleDialog {
                             || view.scanState() == ScanState.FAILED));
             reasonFilter.setVisible(view.scanState() != ScanState.SCANNING || view.totalFindings() > 0);
             inspect.setEnabled(inspectable);
-            debug.setEnabled(inspectable && view.selectedRows().size() == 1
+            debug.setEnabled(view.scanState() != ScanState.SCANNING && view.selectedRows().size() == 1
                     && !view.selectedRows().get(0).portions().isEmpty());
             if (!inspectable) inspection.setVisible(false);
             if (view.scanState() != ScanState.SCANNING) progress.setVisible(false);

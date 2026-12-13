@@ -140,9 +140,17 @@ after. Unmarked areas are unknown, and the examples need not be exhaustive.
 
 If a **Missing way** finding follows an existing highway, select the finding
 and open **Settings & details → Label selected finding…**. Choose **Existing
-highway is close enough** or **Existing highway needs moving**. You can also
-select the OSM way and tick the box to link its ID. Labelling works without
-changing the map. **Ignore** and **Done** are progress marks for your own review.
+highway is close enough**, **Existing highway needs moving**, **A way is missing**,
+or **Other false detection**. Label findings one at a time, or select several
+and apply the same verdict. You can also select an OSM way and tick the optional
+box to link its ID. Labelling works without changing the map. Labels accumulate
+across selection changes and repeated saves. **Ignore** and **Done** are progress
+marks, not assessments.
+
+To reconstruct a partial review, use the saved label events and explicit mapper
+feedback, including their scan and original portion references. The last label
+does not establish that earlier findings were assessed. Unlabelled findings
+remain unknown; JOSM does not restore the review session after restart.
 
 Click **Save review ZIP…** before closing JOSM. The export
 runs on a separate worker. It records the scan's last observed phase, progress,
