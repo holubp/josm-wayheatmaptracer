@@ -215,7 +215,7 @@ trace, offset from the mapped road. The road may be misplaced.
 **What to click.** Filter for **Suspicious deviations** and select a row.
 Tick **Keep zoom** to centre the next result without changing scale.
 Hide the heatmap to check other imagery. Select one finding and use
-**Debug info** if you want to see the distance to the nearest road considered.
+**Copy debug info** if you want to see the distance to the nearest road considered.
 
 ![Example review panel. Use All types to filter, Keep zoom to preserve scale and Fit selection to see the selected findings together.](docs/guide/review.png)
 
@@ -239,7 +239,7 @@ nearby features before moving a single road. The heatmap itself may be offset.
   or `Enter` with the list focused shows the whole selection.
   [See how the two zoom options interact](SETTINGS.md#map-navigation).
 - In 0.23.2 you can keep reviewing after edits, Undo, Redo or hiding the
-  heatmap. Highlights and **Debug info** still describe the original scan.
+  heatmap. Highlights and **Copy debug info** still describe the original scan.
   When **OSM data changed** appears, show the heatmap and rescan.
   Changing the data layer, heatmap source or scan settings needs a new scan.
 

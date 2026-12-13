@@ -801,7 +801,7 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
     @Override public void debugFinding(AreaKey key) {
         if (closed || !currentSelectionUnchanged()) return;
         controller.findingReport(key).ifPresent(report ->
-                dialog.showFindingReport("WayHeatmapTracer " + pluginVersion + "\n" + report));
+                dialog.copyFindingReport("WayHeatmapTracer " + pluginVersion + "\n" + report));
     }
     @Override public void refreshHighlightRows(List<Row> rows) { highlight.refreshRows(rows); }
     @Override public void clearHighlight() { highlight.clear(); }

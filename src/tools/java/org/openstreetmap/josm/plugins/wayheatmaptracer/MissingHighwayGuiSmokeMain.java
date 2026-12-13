@@ -670,7 +670,7 @@ public final class MissingHighwayGuiSmokeMain {
                 && !button(panel, "Cancel scan").isEnabled() && hasLabel(panel, "Scan cancelled")
                 && hasLabel(panel, "OSM data changed") && rowTexts(panel).equals(marked));
         edt(() -> { rows(panel).setSelectedIndex(0); return null; });
-        await("cancelled rescan retains inspection and marking", () -> button(panel, "Debug info").isEnabled()
+        await("cancelled rescan retains inspection and marking", () -> button(panel, "Copy debug info").isEnabled()
                 && button(panel, "Ignore").isEnabled());
         edt(() -> { imagery.setVisible(true); return null; });
         settleLiveDisplay(imagery, map);
@@ -890,7 +890,7 @@ public final class MissingHighwayGuiSmokeMain {
                 && originalView.equals(map.getRealBounds()));
         edt(() -> { rows(panel).setSelectionInterval(0, 1); return null; });
         await("multi-selection leaves this view in place", () -> rows(panel).getSelectedIndices().length == 2
-                && button(panel, "Fit selection").isEnabled() && !button(panel, "Debug info").isEnabled()
+                && button(panel, "Fit selection").isEnabled() && !button(panel, "Copy debug info").isEnabled()
                 && originalView.equals(map.getRealBounds()));
         click(panel, "Fit selection");
         await("explicit fit brings both selected findings into a closer view", () -> !originalView.equals(map.getRealBounds())
@@ -910,24 +910,23 @@ public final class MissingHighwayGuiSmokeMain {
                     + ", enabled=" + keep.isSelected() + ", visible=" + visible(map, LiveScene.MISSING));
             return null;
         });
-        click(panel, "Debug info");
-        var report = edt(() -> showingDialog("Finding debug info").orElseThrow());
         edt(() -> {
-            var text = descendants(report, javax.swing.JTextArea.class).get(0);
-            require(!report.isModal() && !text.isEditable() && text.getText().contains("MISSING_WAY")
-                    && text.getText().contains("direct edges=") && !text.getText().contains("SUSPICIOUS_DEVIATION"),
-                    "Debug must show measurements for only the selected finding");
+            panel.getToolkit().getSystemClipboard().setContents(
+                    new java.awt.datatransfer.StringSelection("clipboard before copy"), null);
             return null;
         });
-        click(report, "Copy");
+        click(panel, "Copy debug info");
         edt(() -> {
-            var text = descendants(report, javax.swing.JTextArea.class).get(0);
-            var clipboard = text.getToolkit().getSystemClipboard();
-            require(text.getText().equals(clipboard.getData(java.awt.datatransfer.DataFlavor.stringFlavor)),
-                    "Copy must put the entire finding report on the clipboard");
+            var clipboard = panel.getToolkit().getSystemClipboard();
+            String report = (String) clipboard.getData(java.awt.datatransfer.DataFlavor.stringFlavor);
+            require(showingDialog("Finding debug info").isEmpty(), "Copy debug info opened a dialog");
+            require(report.startsWith("WayHeatmapTracer ") && report.contains("MISSING_WAY")
+                    && report.contains("direct edges=") && !report.contains("SUSPICIOUS_DEVIATION"),
+                    "Clipboard must contain measurements for only the selected finding");
+            require(report.equals(report.stripTrailing()) && !report.contains("\\"),
+                    "Finding report must contain plain text without trailing whitespace or backslashes");
             return null;
         });
-        click(report, "Close");
         edt(() -> { keep.doClick(0); return null; });
         edt(() -> { map.zoomTo(LiveScene.bounds(130, 148, 252, 263)); return null; });
         await("pan limits rows to the missing way", () -> matches(rowTexts(panel), "To review", "Missing way"));

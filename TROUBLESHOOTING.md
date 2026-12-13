@@ -111,12 +111,11 @@ have formed a continuous line. [Compare the scan thresholds](SETTINGS.md#scan-th
 
 ### A mapped road appears as a missing way
 
-Select **one** finding and click **Debug info** beside **To review**.
-Check the measurements and the way ID. A nearby road may only cross
+Select **one** finding and click **Copy debug info** beside **To review**.
+Paste the report into a private note to check the measurements and the way ID. A nearby road may only cross
 the trace briefly. A second parallel strip may also exist. If a single
 strip closely follows the mapped road throughout, treat it as a possible
-false alarm. Use **Copy** to save the report privately. It includes
-coordinates and can include OSM identifiers.
+false alarm. The report includes coordinates and can include OSM identifiers.
 
 ## Report a problem
 

@@ -5,6 +5,7 @@ import java.awt.CardLayout;
 import java.awt.Component;
 import java.awt.Dimension;
 import java.awt.FlowLayout;
+import java.awt.datatransfer.StringSelection;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
@@ -65,7 +66,6 @@ public final class HighwayReviewDialog extends ToggleDialog {
     private final Operations operations;
     private final Component map;
     private boolean disposed;
-    private JDialog reportWindow;
 
     public HighwayReviewDialog(Operations operations, ReviewScanOptions options, Component map) {
         this(operations, options, map, false);
@@ -94,37 +94,16 @@ public final class HighwayReviewDialog extends ToggleDialog {
     /** Publish the latest immutable owner view on the EDT. */
     public void update(View view) { panel.update(view); }
 
-    public void showFindingReport(String report) {
+    public void copyFindingReport(String report) {
         if (disposed) return;
-        if (reportWindow != null) reportWindow.dispose();
-        var window = new JDialog(SwingUtilities.getWindowAncestor(this), "Finding debug info",
-                java.awt.Dialog.ModalityType.MODELESS);
-        reportWindow = window;
-        window.setDefaultCloseOperation(WindowConstants.DISPOSE_ON_CLOSE);
-        var text = new JTextArea(report, 16, 64);
-        text.setEditable(false);
-        text.setLineWrap(true);
-        text.setWrapStyleWord(true);
-        text.setCaretPosition(0);
-        text.getAccessibleContext().setAccessibleName("Finding debug info");
-        window.add(new JLabel("Contains map coordinates and may include OSM way IDs. Share privately."), BorderLayout.NORTH);
-        window.add(new JScrollPane(text), BorderLayout.CENTER);
-        var buttons = new JPanel(new FlowLayout(FlowLayout.TRAILING));
-        var copy = new JButton("Copy");
-        copy.addActionListener(e -> { text.selectAll(); text.copy(); });
-        var close = new JButton("Close");
-        close.addActionListener(e -> window.dispose());
-        buttons.add(copy);
-        buttons.add(close);
-        window.add(buttons, BorderLayout.SOUTH);
-        window.getRootPane().registerKeyboardAction(e -> window.dispose(),
-                KeyStroke.getKeyStroke(java.awt.event.KeyEvent.VK_ESCAPE, 0), JComponent.WHEN_IN_FOCUSED_WINDOW);
-        window.pack();
-        window.setLocationRelativeTo(window.getOwner());
-        window.setVisible(true);
+        try {
+            getToolkit().getSystemClipboard().setContents(new StringSelection(report.stripTrailing()), null);
+        } catch (IllegalStateException unavailable) {
+            JOptionPane.showMessageDialog(this, "The clipboard is busy. Try Copy debug info again.",
+                    "Could not copy debug info", JOptionPane.WARNING_MESSAGE);
+        }
     }
 
-    /** Publish scan progress for the current scan. */
     public void scanProgress(int percent) { panel.scanProgress(percent); }
 
     public void recordingControls(boolean canStart, boolean canSave, boolean canLabel, String notice) {
@@ -172,7 +151,6 @@ public final class HighwayReviewDialog extends ToggleDialog {
     @Override public void destroy() {
         if (!disposed) {
             disposed = true;
-            if (reportWindow != null) reportWindow.dispose();
             operations.hidden();
             operations.clearHighlight();
             operations.coverage(null);
@@ -263,7 +241,7 @@ public final class HighwayReviewDialog extends ToggleDialog {
         private final JButton ignored = new JButton("Ignore");
         private final JButton done = new JButton("Done");
         private final JButton reopen = new JButton("To review");
-        private final JButton debug = new JButton("Debug info");
+        private final JButton debug = new JButton("Copy debug info");
         private final JButton clearArea = new JButton("Clear area marks");
         private final JButton clearAll = new JButton("Clear all marks");
         private final JSpinner minimum;
@@ -433,7 +411,7 @@ public final class HighwayReviewDialog extends ToggleDialog {
             add(cardPanel, BorderLayout.CENTER);
             JButton previous = new JButton("Previous"), next = new JButton("Next");
             debug.setEnabled(false);
-            debug.setToolTipText("Select one finding to view and copy its scan measurements.");
+            debug.setToolTipText("Copy the selected finding’s scan measurements and coordinates. Share privately.");
             debug.addActionListener(e -> {
                 if (currentView != null && debug.isEnabled()) operations.debugFinding(currentView.selectedRows().get(0).key());
             });
