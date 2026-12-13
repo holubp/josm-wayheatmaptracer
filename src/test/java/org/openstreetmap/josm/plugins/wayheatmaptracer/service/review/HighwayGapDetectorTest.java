@@ -962,7 +962,7 @@ class HighwayGapDetectorTest {
                     a, b, i + .5, 1., 1., 0., 1., 1., !(indirect && i == 2), hit, .5));
         }
         Object work = construct("ComparisonWork", new Class<?>[] {CancellationToken.class}, new CancellationToken());
-        var method = HighwayGapDetector.class.getDeclaredMethod("wholeBandWitness", List.class,
+        var method = HighwayGapDetector.class.getDeclaredMethod("standaloneBandWitness", List.class,
                 ReviewScanOptions.class, nestedType("ComparisonWork"));
         method.setAccessible(true);
         return method.invoke(null, edges, CASE_OPTIONS, work) != null;
@@ -974,8 +974,30 @@ class HighwayGapDetectorTest {
         assertEquals(List.of("MISSING", "MISSING", "MISSING"), recoverWholeBand(false, true));
     }
 
-    @SuppressWarnings("unchecked")
+    @Test void boundedDirectIslandRequiresEnoughSupportedLengthAndOneRoad() throws Exception {
+        assertEquals(List.of("MISSING", "EXPLAINED", "EXPLAINED", "EXPLAINED", "EXPLAINED", "EXPLAINED", "EXPLAINED"),
+                recoverBand(false, false, 6, true));
+        assertEquals(List.of("MISSING", "MISSING", "MISSING", "MISSING", "MISSING"),
+                recoverBand(false, false, 4, true));
+        assertEquals(List.of("MISSING", "MISSING", "MISSING", "MISSING", "MISSING", "MISSING", "MISSING"),
+                recoverBand(false, true, 6, true));
+        assertEquals(List.of("MISSING", "MISSING", "MISSING", "MISSING", "MISSING", "MISSING", "MISSING"),
+                recoverBand(true, false, 6, true));
+        assertEquals(List.of("MISSING", "MISSING", "MISSING", "MISSING", "MISSING", "MISSING", "MISSING", "DEVIATION"),
+                recoverBand(false, false, 6, true, true));
+    }
+
     private static List<String> recoverWholeBand(boolean separated, boolean competingRoad) throws Exception {
+        return recoverBand(separated, competingRoad, 3, false);
+    }
+
+    private static List<String> recoverBand(boolean separated, boolean competingRoad, int count, boolean island) throws Exception {
+        return recoverBand(separated, competingRoad, count, island, false);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<String> recoverBand(boolean separated, boolean competingRoad, int count, boolean island,
+            boolean directClassBoundary) throws Exception {
         Class<?> point = nestedType("RidgePoint"), roadType = nestedType("Road"), hitType = nestedType("RoadHit");
         Object road = construct("Road", new Class<?>[] {double.class, double.class, double.class, double.class},
                 90., 100.5, 120., 100.5);
@@ -987,17 +1009,19 @@ class HighwayGapDetectorTest {
         Object work = construct("ComparisonWork", new Class<?>[] {CancellationToken.class}, token);
         Object index = construct("RoadIndex", new Class<?>[] {List.class, nestedType("ComparisonWork")}, roads, work);
         List<Object> edges = new ArrayList<>();
-        for (int i = 0; i < 3; i++) {
+        int total = count + (island ? 1 : 0) + (directClassBoundary ? 1 : 0);
+        double ridgeY = island ? 101.5 : 102.5;
+        for (int i = 0; i < total; i++) {
             double x = 100.5 + i;
             Object a = construct("RidgePoint", new Class<?>[] {nestedType("Pixel"), double.class, double.class,
-                    double.class, double.class, double.class}, null, x, 102.5, 1., 0., 1.);
+                    double.class, double.class, double.class}, null, x, ridgeY, 1., 0., 1.);
             Object b = construct("RidgePoint", new Class<?>[] {nestedType("Pixel"), double.class, double.class,
-                    double.class, double.class, double.class}, null, x + 1, 102.5, 1., 0., 1.);
-            Object hit = i == 2 ? null : construct("RoadHit", new Class<?>[] {roadType, double.class, double.class,
-                    double.class, double.class, double.class}, road, x + .5, 100.5, 1., 0., 2.);
+                    double.class, double.class, double.class}, null, x + 1, ridgeY, 1., 0., 1.);
+            Object hit = i < 2 && !island || island && (i == 1 || i == 2) ? construct("RoadHit", new Class<?>[] {roadType, double.class, double.class,
+                    double.class, double.class, double.class}, road, x + .5, 100.5, 1., 0., ridgeY - 100.5) : null;
             edges.add(construct("RidgeEdge", new Class<?>[] {point, point, double.class, double.class,
                     double.class, double.class, double.class, double.class, boolean.class, hitType, double.class},
-                    a, b, x + .5, 102.5, 1., 0., 1., 1., true, hit, .5));
+                    a, b, x + .5, ridgeY, 1., 0., 1., 1., !island || i != 0, hit, .5));
         }
         Object frame = construct("Frame", new Class<?>[] {int.class}, 0);
         Area area = new Area(new Rectangle2D.Double(-180, -85, 360, 170));
@@ -1013,21 +1037,22 @@ class HighwayGapDetectorTest {
         field.setAccessible(true);
         ((Map<Object, Object>) field.get(raster)).put(construct("Pixel", new Class<?>[] {long.class, long.class}, 0L, 0L),
                 construct("ScalarTile", new Class<?>[] {byte[].class, boolean.class}, values, true));
-        if (!separated && !competingRoad) {
+        if (!separated && !competingRoad && !island) {
             var band = HighwayGapDetector.class.getDeclaredMethod("sharedBandEdge", nestedType("RidgeEdge"),
                     roadType, nestedType("Raster"), Area.class, nestedType("ComparisonWork"));
             band.setAccessible(true);
             assertTrue((boolean) band.invoke(null, edges.get(0), road, raster, area, work), "flat band evidence");
         }
         Class<?> evidence = nestedType("Evidence");
-        Object labels = java.lang.reflect.Array.newInstance(evidence, 3);
-        for (int i = 0; i < 3; i++) java.lang.reflect.Array.set(labels, i, evidence.getEnumConstants()[1]);
+        Object labels = java.lang.reflect.Array.newInstance(evidence, total);
+        for (int i = 0; i < total; i++) java.lang.reflect.Array.set(labels, i, evidence.getEnumConstants()[1]);
+        if (directClassBoundary) java.lang.reflect.Array.set(labels, total - 1, evidence.getEnumConstants()[2]);
         var method = HighwayGapDetector.class.getDeclaredMethod("recoverSharedBand", List.class, labels.getClass(),
                 nestedType("RoadIndex"), nestedType("Raster"), Area.class, ReviewScanOptions.class);
         method.setAccessible(true);
         method.invoke(null, edges, labels, index, raster, area, CASE_OPTIONS);
         List<String> result = new ArrayList<>();
-        for (int i = 0; i < 3; i++) result.add(java.lang.reflect.Array.get(labels, i).toString());
+        for (int i = 0; i < total; i++) result.add(java.lang.reflect.Array.get(labels, i).toString());
         return result;
     }
 

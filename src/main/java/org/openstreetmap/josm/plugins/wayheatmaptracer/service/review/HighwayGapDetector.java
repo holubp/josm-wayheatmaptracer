@@ -1670,17 +1670,26 @@ public final class HighwayGapDetector {
             if (original[start] != Evidence.MISSING) { start++; continue; }
             int end = start;
             double runLength = 0;
+            boolean hasGap = false;
             while (end < edges.size() && original[end] == Evidence.MISSING) {
                 check(roads.work.token);
-                runLength += edges.get(end++).length();
+                RidgeEdge edge = edges.get(end++);
+                runLength += edge.length();
+                hasGap |= !edge.direct;
             }
-            if (runLength > 2 * MIN_COMPARISON_OVERLAP_METRES) { start = end; continue; }
+            if (!Double.isFinite(runLength) || runLength > 2 * MIN_COMPARISON_OVERLAP_METRES) {
+                start = end; continue;
+            }
+            if (hasGap) {
+                recoverSharedBandIslands(edges, labels, start, end, roads, raster, assessed, options);
+                start = end; continue;
+            }
             RidgeEdge left = start > 0 ? edges.get(start - 1) : null;
             RidgeEdge right = end < edges.size() ? edges.get(end) : null;
             RidgeEdge anchor = left != null && original[start - 1] == Evidence.EXPLAINED ? left
                     : right != null && original[end] == Evidence.EXPLAINED ? right : null;
             if (anchor == null && start == 0 && end == edges.size()) {
-                anchor = wholeBandWitness(edges, options, roads.work);
+                anchor = standaloneBandWitness(edges, options, roads.work);
             }
             if (anchor == null || (left != null && original[start - 1] != Evidence.EXPLAINED)
                     || (right != null && original[end] != Evidence.EXPLAINED)
@@ -1692,52 +1701,90 @@ public final class HighwayGapDetector {
                         || right.road.road != anchor.road.road || !right.withinTolerance(options) || !finiteRoadMidpoint(right)))) {
                 start = end; continue;
             }
-            Road road = anchor.road.road;
-            double direction = Math.signum(anchor.dx * road.dx + anchor.dy * road.dy);
-            boolean valid = direction != 0
-                    && (left == null || original[start - 1] != Evidence.EXPLAINED
-                        || direction * (left.dx * road.dx + left.dy * road.dy) > 0)
-                    && (right == null || original[end] != Evidence.EXPLAINED
-                        || direction * (right.dx * road.dx + right.dy * road.dy) > 0);
-            double length = 0;
-            RidgePoint first = edges.get(start).a, last = edges.get(end - 1).b;
-            for (int i = start; valid && i < end; i++) {
-                roads.work.visit();
-                RidgeEdge e = edges.get(i);
-                double a = road.position(e.a.x, e.a.y), b = road.position(e.b.x, e.b.y);
-                length += e.length();
-                if (!e.direct || (e.road != null && e.road.road != road)
-                        || a <= 0 || a >= 1 || b <= 0 || b >= 1 || direction * (b - a) <= 0
-                        || Math.max(Math.abs(road.lateralDistance(e.a.x, e.a.y)),
-                                Math.abs(road.lateralDistance(e.b.x, e.b.y))) * e.pitch > options.highwayToleranceMetres()) {
-                    valid = false; break;
-                }
-                RidgeEdge along = new RidgeEdge(e.a, e.b, e.x, e.y, direction * road.dx / road.length,
-                        direction * road.dy / road.length, e.pixels, e.pitch, e.direct, e.road, e.inspectionFraction);
-                List<RoadHit> matches = roads.finiteMatches(along, options);
-                if (matches.size() != 1 || matches.get(0).road != road
-                        || roads.hasNearbyAlternative(e, road, options.highwayToleranceMetres() / e.pitch)
-                        || !sharedBandEdge(e, road, raster, assessed, roads.work)) valid = false;
-            }
-            if (valid && length <= 2 * MIN_COMPARISON_OVERLAP_METRES
-                    && direction * (road.position(last.x, last.y) - road.position(first.x, first.y))
-                    * road.length * anchor.pitch >= ROAD_DIRECTION * length) {
-                for (int i = start; i < end; i++) {
-                    RidgeEdge e = edges.get(i);
-                    double t = road.position(e.x, e.y);
-                    double x = road.ax + t * road.dx, y = road.ay + t * road.dy;
-                    edges.set(i, e.withRoad(new RoadHit(road, x, y, road.dx / road.length,
-                            road.dy / road.length, Math.hypot(e.x - x, e.y - y))));
-                    labels[i] = Evidence.EXPLAINED;
-                }
+            double direction = Math.signum(anchor.dx * anchor.road.road.dx + anchor.dy * anchor.road.road.dy);
+            if ((left == null || direction * (left.dx * anchor.road.road.dx + left.dy * anchor.road.road.dy) > 0)
+                    && (right == null || direction * (right.dx * anchor.road.road.dx + right.dy * anchor.road.road.dy) > 0)) {
+                applySharedBandProof(edges, labels, start, end, anchor, roads, raster, assessed, options);
             }
             start = end;
         }
     }
 
+    private static void recoverSharedBandIslands(List<RidgeEdge> edges, Evidence[] labels, int start, int end,
+            RoadIndex roads, Raster raster, Area assessed, ReviewScanOptions options) {
+        for (int first = start; first < end;) {
+            roads.work.visit();
+            if (!edges.get(first).direct) { first++; continue; }
+            int limit = first;
+            double length = 0;
+            while (limit < end && edges.get(limit).direct) {
+                roads.work.visit();
+                length += edges.get(limit++).length();
+            }
+            boolean leftGap = first > 0 && !edges.get(first - 1).direct;
+            boolean rightGap = limit < edges.size() && !edges.get(limit).direct;
+            boolean bounded = (first == 0 || leftGap) && (limit == edges.size() || rightGap)
+                    && (leftGap || rightGap);
+            RidgeEdge witness = bounded && Double.isFinite(length) && length >= options.minimumOutsideLengthMetres()
+                    ? standaloneBandWitness(edges.subList(first, limit), options, roads.work) : null;
+            if (witness != null) {
+                Road road = witness.road.road;
+                boolean close = true;
+                for (int i = first; close && i < limit; i++) {
+                    roads.work.visit();
+                    RidgeEdge edge = edges.get(i);
+                    double margin = Math.min(1.5, Math.min(2, options.highwayToleranceMetres()) / edge.pitch);
+                    close = Math.max(Math.abs(road.lateralDistance(edge.a.x, edge.a.y)),
+                            Math.abs(road.lateralDistance(edge.b.x, edge.b.y))) <= margin;
+                }
+                if (close) applySharedBandProof(edges, labels, first, limit, witness, roads, raster, assessed, options);
+            }
+            first = limit;
+        }
+    }
+
+    private static void applySharedBandProof(List<RidgeEdge> edges, Evidence[] labels, int start, int end,
+            RidgeEdge anchor, RoadIndex roads, Raster raster, Area assessed, ReviewScanOptions options) {
+        Road road = anchor.road.road;
+        double direction = Math.signum(anchor.dx * road.dx + anchor.dy * road.dy);
+        boolean valid = Double.isFinite(direction) && direction != 0;
+        double length = 0;
+        RidgePoint first = edges.get(start).a, last = edges.get(end - 1).b;
+        for (int i = start; valid && i < end; i++) {
+            roads.work.visit();
+            RidgeEdge e = edges.get(i);
+            double a = road.position(e.a.x, e.a.y), b = road.position(e.b.x, e.b.y);
+            length += e.length();
+            if (!e.direct || (e.road != null && e.road.road != road)
+                    || a <= 0 || a >= 1 || b <= 0 || b >= 1 || direction * (b - a) <= 0
+                    || Math.max(Math.abs(road.lateralDistance(e.a.x, e.a.y)),
+                            Math.abs(road.lateralDistance(e.b.x, e.b.y))) * e.pitch > options.highwayToleranceMetres()) {
+                valid = false; break;
+            }
+            RidgeEdge along = new RidgeEdge(e.a, e.b, e.x, e.y, direction * road.dx / road.length,
+                    direction * road.dy / road.length, e.pixels, e.pitch, e.direct, e.road, e.inspectionFraction);
+            List<RoadHit> matches = roads.finiteMatches(along, options);
+            if (matches.size() != 1 || matches.get(0).road != road
+                    || roads.hasNearbyAlternative(e, road, options.highwayToleranceMetres() / e.pitch)
+                    || !sharedBandEdge(e, road, raster, assessed, roads.work)) valid = false;
+        }
+        if (valid && length <= 2 * MIN_COMPARISON_OVERLAP_METRES
+                && direction * (road.position(last.x, last.y) - road.position(first.x, first.y))
+                * road.length * anchor.pitch >= ROAD_DIRECTION * length) {
+            for (int i = start; i < end; i++) {
+                RidgeEdge e = edges.get(i);
+                double t = road.position(e.x, e.y);
+                double x = road.ax + t * road.dx, y = road.ay + t * road.dy;
+                edges.set(i, e.withRoad(new RoadHit(road, x, y, road.dx / road.length,
+                        road.dy / road.length, Math.hypot(e.x - x, e.y - y))));
+                labels[i] = Evidence.EXPLAINED;
+            }
+        }
+    }
+
     // A wholly missing open path has no explained neighbour. Its own native
     // road hits can supply the anchor only when at least two agree in order.
-    private static RidgeEdge wholeBandWitness(List<RidgeEdge> edges, ReviewScanOptions options,
+    private static RidgeEdge standaloneBandWitness(List<RidgeEdge> edges, ReviewScanOptions options,
             ComparisonWork work) {
         RidgeEdge first = null;
         double previous = Double.NaN, direction = 0;
