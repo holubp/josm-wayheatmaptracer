@@ -62,7 +62,8 @@ For a visible layer without managed access, check its exact title and
   you can verify a change. Try a simpler section with unique endpoints.
 - **The existing nodes cannot follow the proposed shape.** Use **Retry A
   in Precise Shape** or **Retry B in Precise Shape** when offered. If the
-  first alignment itself fails, select the way again and press `Ctrl+Alt+Shift+S`.
+  first alignment itself fails, select the way again and use the shortcut for
+  **WayHeatmapTracer: Align Way to Heatmap Precisely**. [Find the active shortcut](USER-GUIDE.md#keyboard-shortcuts).
 - **Read-only preview.** Some A/B results covering several stretches on
   a rendered layer cannot be applied safely. Try one stretch or configured
   managed imagery.

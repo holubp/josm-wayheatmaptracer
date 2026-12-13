@@ -4,7 +4,7 @@
 
 | I want to… | Where to go |
 | --- | --- |
-| Connect a heatmap or replace expired cookies | [Heatmap Layer Settings](#copy-the-four-values) |
+| Connect a heatmap or replace expired cookies | [Paste a cookie header](#paste-from-the-josm-strava-heatmap-extension) |
 | Keep the same nodes or follow a tighter bend | [Starting alignment](#starting-alignment) |
 | Stop following a neighbouring path | [Search distance](#search-distance) |
 | Compare proposals from different colours | [Colour choices](#colour-choices) |
@@ -14,12 +14,33 @@
 Alignment changes one selected way after your approval. Missing Highway
 Review looks for areas to inspect. Their distance settings are independent.
 
-## Copy the four values
+## Paste from the JOSM Strava Heatmap extension
 
 For **alignment with an existing visible heatmap**, leave the four access
 fields empty. For the **managed layer** and Missing Highway Review, use your
-own signed-in Strava session for OpenStreetMap editing. The plugin does
-not need your Strava password.
+own signed-in Strava session for OpenStreetMap editing. The plugin needs four
+access values. Read how JOSM stores and removes them before you paste. [Credential storage and removal](README.md#credential-storage-and-removal)
+
+1. Install the **JOSM Strava Heatmap** browser extension in Firefox or a
+   Chromium browser. [Extension and installation links](https://github.com/zekefarwell/josm-strava-heatmap#installation)
+2. Sign in to Strava, open the [Global Heatmap](https://www.strava.com/maps/global-heatmap),
+   and click the orange grid on the right side of the map.
+
+   ![Orange grid button that opens the extension panel.](docs/guide/strava-extension-button.png)
+
+3. In the extension panel, click the copy icon beside **Cookie Header**.
+
+   ![Cookie Header and its copy button, with all cookie values hidden.](docs/guide/strava-copy-cookie-header.png)
+
+4. In JOSM, open **More tools → Heatmap Layer Settings**. Click
+   **Paste cookie header...**, press `Ctrl+V` and then `Enter`.
+   Confirm all four access fields are filled.
+5. [Choose the activity and colour and save](#save-and-check-access).
+   WayHeatmapTracer uses its own activity and colour settings for the
+   managed layer. The extension’s **Open in JOSM** button serves a different
+   workflow that adds the imagery directly.
+
+## Copy the four values
 
 1. Open the Global Heatmap in your browser and sign in to Strava. In the
    browser’s developer tools, open **Network**, reload the heatmap and
@@ -34,21 +55,21 @@ not need your Strava password.
    | `CloudFront-Signature` | Signature |
    | `_strava_idcf` | Session value |
 
-   If your browser helper supplies these four cookies together, click
-   **Paste cookie header…**, paste the semicolon-separated `name=value`
-   pairs and press **Enter**. Omit the `Cookie:` label. Never copy a
-   request URL, all browser headers or unrelated session cookies.
-3. Check all four fields. Choose the activity and colour, leave **Intensity
-   source** at **Color mapping** and press **OK** to save. On first use,
-   **Continue** records your acknowledgement of the [OSM editing purpose](docs/strava-imagery-use.md).
-   **Cancel** stops activation and its network check. The values were
-   already saved when you pressed **OK**.
-4. With a map open, the plugin checks up to five visible tile locations.
-   Success is silent. If it reports an authentication error, replace all
-   four values from a fresh session. An area with no tiles cannot establish
-   whether your session works. Try a view with known activity.
+If you assemble a header manually, use semicolon-separated `name=value`
+pairs without the `Cookie:` prefix. Copy only the four cookie values above.
 
-In the paste box, use `Ctrl+V` then **OK**, or press `Escape` to cancel. [How to remove saved values](README.md#credential-storage-and-removal).
+### Save and check access
+
+Choose the activity and colour, leave **Intensity source** at
+**Color mapping** and press **OK** to save. On first use, **Continue**
+records your acknowledgement of the [OSM editing purpose](docs/strava-imagery-use.md).
+**Cancel** stops activation and its network check. The values were already
+saved when you pressed **OK**.
+
+With a map open, the plugin checks up to five visible tile locations.
+Success is silent. If it reports an authentication error, replace all
+four values from a fresh session. An area with no tiles cannot establish
+whether your session works. Try a view with known activity.
 
 **Strava activity** selects `all`, `ride`, `run`, `water` or `winter`.
 For example, try `run` to help distinguish a footpath beside a popular cycle

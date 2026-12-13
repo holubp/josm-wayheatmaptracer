@@ -7,7 +7,7 @@ or [look for missing paths](#missing-highway-review). You decide what to
 change. The plugin never uploads edits.
 
 **0.23.2** is the first release intended for general distribution.
-[Eight illustrated examples](USER-GUIDE.md) · [Settings](SETTINGS.md) · [Troubleshooting](TROUBLESHOOTING.md)
+[Eight illustrated examples](USER-GUIDE.md) · [Settings](SETTINGS.md) · [Troubleshooting](TROUBLESHOOTING.md) · [Keyboard shortcuts](USER-GUIDE.md#keyboard-shortcuts)
 
 ## Install or update
 
@@ -41,9 +41,10 @@ in plain text.** [Check storage and removal](#credential-storage-and-removal) fi
 
 ![Paste cookie header above the four empty fields in Heatmap Layer Settings.](docs/guide/access.png)
 
-1. If your browser helper supplies the four cookies shown above, click
-   **Paste cookie header...**, press `Ctrl+V`, then `Enter`. Without a helper,
-   [copy the four values individually](SETTINGS.md#copy-the-four-values).
+1. Use the **JOSM Strava Heatmap** browser extension to copy **Cookie Header**.
+   In JOSM, click **Paste cookie header...**, press `Ctrl+V`, then `Enter` to
+   fill the four fields. [See the illustrated steps](SETTINGS.md#paste-from-the-josm-strava-heatmap-extension)
+   or [copy the four values individually](SETTINGS.md#copy-the-four-values).
 2. Check that all four fields are filled. Start with **all** activities,
    **hot** and **Color mapping**. Press **OK** to save.
 3. On first use, read the [OSM editing purpose](docs/strava-imagery-use.md).

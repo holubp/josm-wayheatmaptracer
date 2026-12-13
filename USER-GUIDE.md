@@ -42,7 +42,8 @@ three nodes. However far you move the middle one, the way still has only
 two straight sections.
 
 **What to click.** Draw a rough way close to the path, including the main
-turns. Select it and press `Ctrl+Alt+Shift+S` to run **Precise Shape** once.
+turns. Select it and use **WayHeatmapTracer: Align Way to Heatmap Precisely**
+to run **Precise Shape** once. [Find its active keyboard shortcut](#keyboard-shortcuts).
 Alternatively, set **Alignment mode** in settings and align normally.
 
 ![With only three existing nodes the preview misses two bends. Precise Shape can add points to follow both.](docs/guide/shape.svg)
@@ -244,7 +245,7 @@ nearby features before moving a single road. The heatmap itself may be offset.
 
 ## Keyboard shortcuts
 
-| Action | Default shortcut |
+| Action | Shortcut requested by the plugin |
 | --- | --- |
 | Heatmap Layer Settings | `Ctrl+Shift+U` |
 | Align Way to Heatmap using saved settings | `Ctrl+Shift+Y` |
@@ -256,7 +257,15 @@ nearby features before moving a single road. The heatmap itself may be offset.
 | Export Last Alignment Diagnostics | `Ctrl+Alt+Shift+D` |
 | Export Heatmap Calibration Tiles | `Ctrl+Alt+Shift+P` |
 
-Review shortcuts work with focus on the map or the review panel.
-The two one-time modes are shortcut-only. Both exports are under
-**More tools → Diagnostics**. For conflicts or saved assignments,
-check JOSM’s **Preferences → Keyboard Shortcuts**.
+JOSM can assign a different key when a shortcut conflicts. For example, on a
+clean JOSM 19555 profile, **Save Session As** used `Ctrl+Alt+Shift+S` and JOSM
+assigned `Alt+Shift+F1` to **WayHeatmapTracer: Align Way to Heatmap Precisely**.
+To find or change your current binding, search for **WayHeatmapTracer** or
+**Missing highway review** in **Preferences → Keyboard Shortcuts**.
+[JOSM keyboard shortcut settings](https://josm.openstreetmap.de/wiki/Help/Preferences/Shortcuts)
+
+The two one-time alignment commands are shortcut-only. Both exports are
+under **More tools → Diagnostics**. Review shortcuts work while the sidebar
+is open and focus is on the map or in the panel, outside text fields. If a
+review key is already taken, assign a free key in preferences or use the
+sidebar button.
