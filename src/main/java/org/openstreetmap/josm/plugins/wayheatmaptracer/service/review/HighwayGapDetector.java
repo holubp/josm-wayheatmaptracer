@@ -1041,6 +1041,37 @@ public final class HighwayGapDetector {
             }
         }
 
+        // Include oblique and endpoint-only alternatives: a directional match alone
+        // cannot establish that the broad band contains no branch.
+        boolean hasNearbyAlternative(RidgeEdge edge, Road witness, double radius) {
+            return hasNearbyAlternative(root, edge, witness, radius + edge.pixels / 2);
+        }
+
+        private boolean hasNearbyAlternative(RoadNode node, RidgeEdge edge, Road witness, double radius) {
+            if (node == null) return false;
+            work.visit();
+            if (edge.x + radius < node.left || edge.x - radius > node.right
+                    || edge.y + radius < node.top || edge.y - radius > node.bottom) return false;
+            if (node.first != null) return hasNearbyAlternative(node.first, edge, witness, radius)
+                    || hasNearbyAlternative(node.second, edge, witness, radius);
+            for (int i = node.start; i < node.end; i++) {
+                work.visit();
+                Road other = roads[i];
+                if (other == witness) continue;
+                double position = other.position(edge.x, edge.y);
+                RoadVertex join = sharedVertex(witness, other);
+                if (join != null && joins.getOrDefault(join, List.of()).size() == 2
+                        && other.nearestIsVertex(join, edge)
+                        && witness.directionFrom(join, other.dx / other.length, other.dy / other.length)
+                            * other.directionFrom(join, other.dx / other.length, other.dy / other.length)
+                            <= -ROAD_DIRECTION) continue;
+                double t = Math.max(0, Math.min(1, position));
+                if (Math.hypot(edge.x - other.ax - t * other.dx,
+                        edge.y - other.ay - t * other.dy) <= radius) return true;
+            }
+            return false;
+        }
+
         private RoadHit vertexHit(Road road, double x, double y, double tx, double ty, double direction, double limit) {
             double alignment = (tx * road.dx + ty * road.dy) / road.length;
             if (Math.abs(alignment) < direction) return null;
@@ -1362,6 +1393,7 @@ public final class HighwayGapDetector {
             Evidence[] labels = classify(edges, raster, options, roads, token);
             recoverContinuousRoads(edges, labels, roads, options);
             recoverJoinedShortEnd(edges, labels, roads, options, token);
+            recoverSharedBand(edges, labels, roads, raster, coverage.assessed, options);
             MeasuredPath measured = refineRoadEnds(edges, labels, options, roads, token);
             markUnknownComparison(measured, raster.frame, coverage, token);
             measuredPaths.add(measured);
@@ -1578,6 +1610,120 @@ public final class HighwayGapDetector {
             }
             i = end;
         }
+    }
+
+    // Recover an entire bounded missing run only when its adjacent original road
+    // explanation and every native sample prove the same finite, flat band.
+    private static void recoverSharedBand(List<RidgeEdge> edges, Evidence[] labels, RoadIndex roads,
+            Raster raster, Area assessed, ReviewScanOptions options) {
+        if (edges.isEmpty() || edges.get(0).a == edges.get(edges.size() - 1).b) return;
+        Evidence[] original = labels.clone();
+        for (int start = 0; start < edges.size();) {
+            check(roads.work.token);
+            if (original[start] != Evidence.MISSING) { start++; continue; }
+            int end = start;
+            double runLength = 0;
+            while (end < edges.size() && original[end] == Evidence.MISSING) {
+                check(roads.work.token);
+                runLength += edges.get(end++).length();
+            }
+            if (runLength > 2 * MIN_COMPARISON_OVERLAP_METRES) { start = end; continue; }
+            RidgeEdge left = start > 0 ? edges.get(start - 1) : null;
+            RidgeEdge right = end < edges.size() ? edges.get(end) : null;
+            RidgeEdge anchor = left != null && original[start - 1] == Evidence.EXPLAINED ? left
+                    : right != null && original[end] == Evidence.EXPLAINED ? right : null;
+            if (anchor == null || (left != null && original[start - 1] != Evidence.EXPLAINED)
+                    || (right != null && original[end] != Evidence.EXPLAINED)
+                    || !anchor.direct || anchor.road == null || !finiteRoadMidpoint(anchor)
+                    || !anchor.withinTolerance(options)
+                    || (left != null && original[start - 1] == Evidence.EXPLAINED && (!left.direct || left.road == null
+                        || left.road.road != anchor.road.road || !left.withinTolerance(options) || !finiteRoadMidpoint(left)))
+                    || (right != null && original[end] == Evidence.EXPLAINED && (!right.direct || right.road == null
+                        || right.road.road != anchor.road.road || !right.withinTolerance(options) || !finiteRoadMidpoint(right)))) {
+                start = end; continue;
+            }
+            Road road = anchor.road.road;
+            double direction = Math.signum(anchor.dx * road.dx + anchor.dy * road.dy);
+            boolean valid = direction != 0
+                    && (left == null || original[start - 1] != Evidence.EXPLAINED
+                        || direction * (left.dx * road.dx + left.dy * road.dy) > 0)
+                    && (right == null || original[end] != Evidence.EXPLAINED
+                        || direction * (right.dx * road.dx + right.dy * road.dy) > 0);
+            double length = 0;
+            RidgePoint first = edges.get(start).a, last = edges.get(end - 1).b;
+            for (int i = start; valid && i < end; i++) {
+                roads.work.visit();
+                RidgeEdge e = edges.get(i);
+                double a = road.position(e.a.x, e.a.y), b = road.position(e.b.x, e.b.y);
+                length += e.length();
+                if (!e.direct || (e.road != null && e.road.road != road)
+                        || a <= 0 || a >= 1 || b <= 0 || b >= 1 || direction * (b - a) <= 0
+                        || Math.max(Math.abs(road.lateralDistance(e.a.x, e.a.y)),
+                                Math.abs(road.lateralDistance(e.b.x, e.b.y))) * e.pitch > options.highwayToleranceMetres()) {
+                    valid = false; break;
+                }
+                RidgeEdge along = new RidgeEdge(e.a, e.b, e.x, e.y, direction * road.dx / road.length,
+                        direction * road.dy / road.length, e.pixels, e.pitch, e.direct, e.road, e.inspectionFraction);
+                List<RoadHit> matches = roads.finiteMatches(along, options);
+                if (matches.size() != 1 || matches.get(0).road != road
+                        || roads.hasNearbyAlternative(e, road, options.highwayToleranceMetres() / e.pitch)
+                        || !sharedBandEdge(e, road, raster, assessed, roads.work)) valid = false;
+            }
+            if (valid && length <= 2 * MIN_COMPARISON_OVERLAP_METRES
+                    && direction * (road.position(last.x, last.y) - road.position(first.x, first.y))
+                    * road.length * anchor.pitch >= ROAD_DIRECTION * length) {
+                for (int i = start; i < end; i++) {
+                    RidgeEdge e = edges.get(i);
+                    double t = road.position(e.x, e.y);
+                    double x = road.ax + t * road.dx, y = road.ay + t * road.dy;
+                    edges.set(i, e.withRoad(new RoadHit(road, x, y, road.dx / road.length,
+                            road.dy / road.length, Math.hypot(e.x - x, e.y - y))));
+                    labels[i] = Evidence.EXPLAINED;
+                }
+            }
+            start = end;
+        }
+    }
+
+    private static boolean sharedBandEdge(RidgeEdge edge, Road road, Raster raster, Area assessed, ComparisonWork work) {
+        int stations = (int) Math.ceil(edge.pixels * 2);
+        if (stations < 1 || stations > MAX_SEPARATION_PROBES) return false;
+        double nx = -road.dy / road.length, ny = road.dx / road.length;
+        for (int i = 0; i <= stations; i++) {
+            work.visit();
+            double f = (double) i / stations;
+            double x = edge.a.x + f * (edge.b.x - edge.a.x), y = edge.a.y + f * (edge.b.y - edge.a.y);
+            double t = road.position(x, y), rx = road.ax + t * road.dx, ry = road.ay + t * road.dy;
+            double offset = (x - rx) * nx + (y - ry) * ny;
+            double outside = PROFILE_METRES / edge.pitch;
+            double low = Math.min(0, offset), high = Math.max(0, offset);
+            double sx = rx + (low - outside) * nx, sy = ry + (low - outside) * ny;
+            double ex = rx + (high + outside) * nx, ey = ry + (high + outside) * ny;
+            if (!raster.frame.containsSegment(raster.available, sx, sy, ex, ey)
+                    || !raster.frame.containsSegment(assessed, sx, sy, ex, ey)) return false;
+            int cross = Math.max(1, (int) Math.ceil((high - low) * 2));
+            if (cross > MAX_SEPARATION_PROBES) return false;
+            double min = Double.POSITIVE_INFINITY, max = 0;
+            for (int j = 0; j <= cross; j++) {
+                work.visit();
+                double d = low + (high - low) * j / cross;
+                double v = raster.sample(rx + d * nx, ry + d * ny);
+                if (!Double.isFinite(v)) return false;
+                min = Math.min(min, v); max = Math.max(max, v);
+            }
+            work.visit(); double a = raster.sample(sx, sy);
+            work.visit(); double b = raster.sample(ex, ey);
+            if (!sharedBandCore(min, max, a, b)) return false;
+        }
+        return true;
+    }
+
+    // Package-visible so native profile evidence can be checked independently of
+    // graph extraction; callers still must supply every sampled core point and flank.
+    static boolean sharedBandCore(double min, double max, double firstFlank, double secondFlank) {
+        return Double.isFinite(min) && Double.isFinite(max) && Double.isFinite(firstFlank)
+                && Double.isFinite(secondFlank) && min >= MIN_PEAK && min >= max * BROAD_CORE_FLAT_FRACTION
+                && min - Math.max(firstFlank, secondFlank) >= Math.max(MIN_DIP, max * .24);
     }
 
     // A native pixel step can miss the local direction test even on a mapped

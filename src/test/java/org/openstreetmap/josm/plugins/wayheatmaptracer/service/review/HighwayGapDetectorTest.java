@@ -924,6 +924,38 @@ class HighwayGapDetectorTest {
         assertUnmatchedStaircase(branch, CASE_OPTIONS);
     }
 
+    @Test void sharedBandRequiresFlatStrongCoreAndBothObservedFlanks() {
+        assertTrue(HighwayGapDetector.sharedBandCore(.92, 1, .2, .3));
+        assertFalse(HighwayGapDetector.sharedBandCore(.89, 1, .2, .3));
+        assertFalse(HighwayGapDetector.sharedBandCore(.17, .18, 0, 0));
+        assertFalse(HighwayGapDetector.sharedBandCore(.92, 1, .2, .8));
+        assertFalse(HighwayGapDetector.sharedBandCore(.92, 1, Double.NaN, .2));
+    }
+
+    @Test void broadMappedBandWithSmallStaircaseRemainsExplained() {
+        Scene scene = new Scene(50, .5, 16);
+        scene.road(1, -40, 0, 40, 0);
+        scene.paint(-30, -7, 30, 7, (x, y) -> {
+            double centre = x > 0 && x < 5 ? .7 : 0;
+            double core = Math.max(0, Math.min(1, (6 - Math.abs(y)) / 3));
+            return Math.min(1, .94 * core + .06 * Math.max(0, 1 - Math.abs(y - centre) / 1.5));
+        });
+        var recorded = new ArrayList<ReviewScanEvidence.RidgeEdge>();
+        var result = scene.scan(CASE_OPTIONS, new HighwayGapDetector(), recorded::add);
+        assertTrue(portions(result).isEmpty(), recorded::toString);
+        assertTrue(recorded.stream().anyMatch(edge -> edge.decision().equals("MATCHED")), recorded::toString);
+    }
+
+    @Test void broadMappedBandAtTJunctionKeepsIndependentBranch() {
+        Scene scene = new Scene(50, .5, 16);
+        scene.broadRidge(-35, 35, 3, 5);
+        scene.road(1, -40, 0, 40, 0);
+        scene.road(2, 0, 0, 0, -20);
+        scene.ridge(0, 0, 25, 20, .95, 1.5);
+        assertTrue(requireSupportedRidge(scene, Reason.MISSING_WAY, x -> .8 * x, 12,
+                "independent branch at mapped T junction") >= 12);
+    }
+
     @Test void shortJoinRequiresFiniteForwardSupport() {
         Scene stub = staircaseAtJoin(1);
         stub.road(10, -3.4, .5, .5, .5);
