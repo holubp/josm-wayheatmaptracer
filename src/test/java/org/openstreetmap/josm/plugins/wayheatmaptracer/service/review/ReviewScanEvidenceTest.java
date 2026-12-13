@@ -31,6 +31,27 @@ import org.openstreetmap.josm.plugins.wayheatmaptracer.tile.ManagedTileGeneratio
 class ReviewScanEvidenceTest {
     @TempDir Path directory;
 
+    @Test void comparisonHighwaysRecordPairedEndpointIdentity() throws Exception {
+        Path published = directory.resolve("topology-scan");
+        var source = new ScanSource(new FeatureScope("fixture", "heatmap", "ride"),
+                new ManagedTileGeneration(1), "hot", 15);
+        var empty = new Footprint(new Area());
+        var tile = new ManagedTileAddress("ride", "hot", 15, 16384, 16384);
+        var input = new ReviewScanInput(source, new ReviewScanOptions(20, 6), empty, empty, empty, empty,
+                empty, empty, Optional.empty(),
+                List.of(new HighwaySegment(431, 0, .001, .002, .003, .004,
+                        Optional.of(new ReviewScanInput.EndpointIds(-11, 12)))),
+                Set.of(tile), Map.of(), "synthetic");
+        try (var evidence = new ReviewScanEvidence(published, new CancellationToken())) {
+            evidence.input(input);
+        }
+        try (var reader = Json.createReader(Files.newInputStream(published.resolve("comparison-highways.json")))) {
+            var segment = reader.readArray().getJsonObject(0);
+            assertEquals(-11, segment.getJsonNumber("fromNodeId").longValue());
+            assertEquals(12, segment.getJsonNumber("toNodeId").longValue());
+        }
+    }
+
     @Test void detailLimitsLeaveCompleteUnfilteredResultAndImageryManifest() throws Exception {
         Path published = directory.resolve("scan");
         var tile = new ManagedTileAddress("ride", "hot", 15, 16384, 16384);

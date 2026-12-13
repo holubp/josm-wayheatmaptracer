@@ -55,7 +55,11 @@ public final class ReviewScanSnapshot {
             ReviewScanOptions options, PreparedRasterReader reader, CancellationToken token, OsmProvenance provenance,
             ReviewScanInput.ComparisonSupport support) {
         check(token);
-        OsmCopy copy = copyOsm(layer, provenance, token);
+        OsmCopy copy;
+        Lock lock = layer.getDataSet().getReadLock();
+        lock.lock();
+        try { copy = copyOsm(layer, provenance, token); }
+        finally { lock.unlock(); }
         check(token);
         List<Bounds> bounds = copy.bounds();
         List<ReviewScanInput.HighwaySegment> highways = copy.highways();
@@ -205,7 +209,7 @@ public final class ReviewScanSnapshot {
                 var first = registration.toRaster(new LatLon(segment.lat1(), segment.lon1()));
                 var second = registration.toRaster(new LatLon(segment.lat2(), segment.lon2()));
                 context.add(new ReviewScanInput.HighwaySegment(segment.wayId(), segment.index(),
-                        first.lon(), first.lat(), second.lon(), second.lat()));
+                        first.lon(), first.lat(), second.lon(), second.lat(), segment.endpoints()));
             }
         }
         var centre = registration.rasterViewCentre(viewport.area().getBounds2D());
@@ -335,14 +339,20 @@ public final class ReviewScanSnapshot {
                                 && Math.abs(a.lat()) <= MAX_LAT && Math.abs(b.lat()) <= MAX_LAT
                                 && Math.abs(a.lon()) <= 180 && Math.abs(b.lon()) <= 180
                                 && Math.abs(a.lon() - b.lon()) <= 180) {
-                            locatedIncomplete.add(new ReviewScanInput.HighwaySegment(way.getUniqueId(), i, a.lon(), a.lat(), b.lon(), b.lat()));
+                            locatedIncomplete.add(new ReviewScanInput.HighwaySegment(way.getUniqueId(), i,
+                                    a.lon(), a.lat(), b.lon(), b.lat(), java.util.Optional.of(
+                                            new ReviewScanInput.EndpointIds(nodes.get(i).getUniqueId(),
+                                                    nodes.get(i + 1).getUniqueId()))));
                         } else incomplete = true;
                         incompleteWitness.append("segment:").append(way.getUniqueId()).append(':').append(i)
                                 .append(':').append(nodes.get(i).getUniqueId()).append(':').append(nodes.get(i + 1).getUniqueId())
                                 .append(':').append(a).append(':').append(b).append(';');
                         continue;
                     }
-                    highways.add(new ReviewScanInput.HighwaySegment(way.getUniqueId(), i, a.lon(), a.lat(), b.lon(), b.lat()));
+                    highways.add(new ReviewScanInput.HighwaySegment(way.getUniqueId(), i,
+                            a.lon(), a.lat(), b.lon(), b.lat(), java.util.Optional.of(
+                                    new ReviewScanInput.EndpointIds(nodes.get(i).getUniqueId(),
+                                            nodes.get(i + 1).getUniqueId()))));
                 }
             }
         } finally { lock.unlock(); }
@@ -350,8 +360,12 @@ public final class ReviewScanSnapshot {
     }
     /** Recomputes the OSM/provenance fingerprint without accessing imagery. */
     public static String revision(OsmDataLayer layer, OsmProvenance provenance) {
-        OsmCopy copy = copyOsm(layer, provenance, new CancellationToken());
-        return revision(layer, copy.bounds(), copy.highways(), copy.incompleteWitness(), provenance);
+        Lock lock = layer.getDataSet().getReadLock();
+        lock.lock();
+        try {
+            OsmCopy copy = copyOsm(layer, provenance, new CancellationToken());
+            return revision(layer, copy.bounds(), copy.highways(), copy.incompleteWitness(), provenance);
+        } finally { lock.unlock(); }
     }
     private static void check(CancellationToken token) { if (token.isCancelled()) throw new CancellationException(); }
     private static int tileX(double lon, int zoom) {

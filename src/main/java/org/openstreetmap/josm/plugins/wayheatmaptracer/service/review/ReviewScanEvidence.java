@@ -229,6 +229,8 @@ public final class ReviewScanEvidence implements AutoCloseable {
                 json.writeStartObject().write("wayId", segment.wayId()).write("segmentIndex", segment.index());
                 point(json, "from", new GeographicPoint(segment.lon1(), segment.lat1()));
                 point(json, "to", new GeographicPoint(segment.lon2(), segment.lat2()));
+                segment.endpoints().ifPresent(endpoints -> json.write("fromNodeId", endpoints.from())
+                        .write("toNodeId", endpoints.to()));
                 json.writeEnd();
             }
             json.writeEnd();

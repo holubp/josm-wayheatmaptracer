@@ -67,7 +67,18 @@ public record ReviewScanInput(ScanSource source, ReviewScanOptions options, Foot
         }
     }
     /** Detached segment, including local edits and presentation-filtered ways. */
-    public record HighwaySegment(long wayId, int index, double lon1, double lat1, double lon2, double lat2) { }
+    public record HighwaySegment(long wayId, int index, double lon1, double lat1, double lon2, double lat2,
+            Optional<EndpointIds> endpoints) {
+        /** Backward-compatible constructor for callers without captured OSM topology. */
+        public HighwaySegment(long wayId, int index, double lon1, double lat1, double lon2, double lat2) {
+            this(wayId, index, lon1, lat1, lon2, lat2, Optional.empty());
+        }
+        public HighwaySegment {
+            Objects.requireNonNull(endpoints);
+        }
+    }
+    /** OSM node identities at a detached highway segment's from and to coordinates. */
+    public record EndpointIds(long from, long to) { }
     /** Geographic footprint with defensive copies and disjoint components and holes intact. */
     public static final class Footprint {
         private final Area geometry;

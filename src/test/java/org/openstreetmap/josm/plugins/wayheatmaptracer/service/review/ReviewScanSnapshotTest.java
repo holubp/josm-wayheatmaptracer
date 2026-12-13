@@ -68,6 +68,22 @@ class ReviewScanSnapshotTest {
         a.setCoor(new org.openstreetmap.josm.data.coor.LatLon(.007,.007));
         assertEquals(.005, result.highways().get(0).lat1());
     }
+    @Test void recordsEndpointIdentityAndLegacyConstructorMeansUnknown() {
+        var old = new ReviewScanInput.HighwaySegment(1, 0, 0, 0, 1, 1);
+        assertTrue(old.endpoints().isEmpty());
+
+        var data = new org.openstreetmap.josm.data.osm.DataSet(); addBounds(data, 0, 0, .02, .02);
+        var a = new org.openstreetmap.josm.data.osm.Node(-101, 1);
+        a.setCoor(new org.openstreetmap.josm.data.coor.LatLon(.005, .005));
+        var b = new org.openstreetmap.josm.data.osm.Node(102, 1);
+        b.setCoor(new org.openstreetmap.josm.data.coor.LatLon(.006, .006));
+        data.addPrimitive(a); data.addPrimitive(b);
+        var way = new org.openstreetmap.josm.data.osm.Way(103, 1);
+        way.put("highway", "path"); way.setNodes(java.util.List.of(a, b)); data.addPrimitive(way);
+        var result = capture(data, new BlankReader(), ReviewScanSnapshot.OsmProvenance.COMPLETE_DOWNLOAD);
+        assertEquals(java.util.Optional.of(new ReviewScanInput.EndpointIds(-101, 102)),
+                result.highways().get(0).endpoints());
+    }
     @Test void readsOnlyTheBoundTileContent() {
         var data = new org.openstreetmap.josm.data.osm.DataSet(); addBounds(data, 0, 0, .002, .002);
         var reader = new BlankReader(); var result = capture(data, reader, ReviewScanSnapshot.OsmProvenance.COMPLETE_DOWNLOAD);
@@ -227,6 +243,13 @@ class ReviewScanSnapshotTest {
         assertTrue(coverage.accept(layer, coverage.verify(coverage.plan(layer, view, token), token), token));
         var rescanned = ReviewScanSnapshot.captureLive(layer, source, view, registration, java.util.List.of(tile),
                 options, coverage.coverage(layer, token), reader, token, support);
+        var registeredTrack = rescanned.highways().stream().filter(segment -> segment.wayId() == track.getUniqueId())
+                .findFirst().orElseThrow();
+        assertEquals(java.util.Optional.of(new ReviewScanInput.EndpointIds(start.getUniqueId(), end.getUniqueId())),
+                registeredTrack.endpoints());
+        var registeredStart = registration.toRaster(start.getCoor());
+        assertEquals(registeredStart.lon(), registeredTrack.lon1(), 1e-12);
+        assertEquals(registeredStart.lat(), registeredTrack.lat1(), 1e-12);
         assertEquals(java.util.List.of(track.getUniqueId()),
                 rescanned.highways().stream().map(ReviewScanInput.HighwaySegment::wayId).toList());
         assertTrue(registration.toMap(rescanned.unknownOsm().area()).contains(.0016, .006));
@@ -326,6 +349,22 @@ class ReviewScanSnapshotTest {
         String first = ReviewScanSnapshot.revision(layer, ReviewScanSnapshot.OsmProvenance.COMPLETE_DOWNLOAD);
         data.addPrimitive(new org.openstreetmap.josm.data.osm.Way(124));
         assertNotEquals(first, ReviewScanSnapshot.revision(layer, ReviewScanSnapshot.OsmProvenance.COMPLETE_DOWNLOAD));
+    }
+    @Test void topologyOnlyNodeReplacementChangesRevision() {
+        var data = new org.openstreetmap.josm.data.osm.DataSet(); addBounds(data, 0, 0, .01, .01);
+        var first = new org.openstreetmap.josm.data.osm.Node(201, 1);
+        first.setCoor(new org.openstreetmap.josm.data.coor.LatLon(.002, .002));
+        var second = new org.openstreetmap.josm.data.osm.Node(202, 1);
+        second.setCoor(new org.openstreetmap.josm.data.coor.LatLon(.008, .008));
+        var replacement = new org.openstreetmap.josm.data.osm.Node(203, 1);
+        replacement.setCoor(second.getCoor());
+        data.addPrimitive(first); data.addPrimitive(second); data.addPrimitive(replacement);
+        var way = new org.openstreetmap.josm.data.osm.Way(204, 1);
+        way.put("highway", "path"); way.setNodes(java.util.List.of(first, second)); data.addPrimitive(way);
+        var layer = new org.openstreetmap.josm.gui.layer.OsmDataLayer(data, "test", null);
+        String before = ReviewScanSnapshot.revision(layer, ReviewScanSnapshot.OsmProvenance.COMPLETE_DOWNLOAD);
+        way.setNodes(java.util.List.of(first, replacement));
+        assertNotEquals(before, ReviewScanSnapshot.revision(layer, ReviewScanSnapshot.OsmProvenance.COMPLETE_DOWNLOAD));
     }
     @Test void cancelledEmptyScanDoesNotPublish() {
         var data = new org.openstreetmap.josm.data.osm.DataSet();
