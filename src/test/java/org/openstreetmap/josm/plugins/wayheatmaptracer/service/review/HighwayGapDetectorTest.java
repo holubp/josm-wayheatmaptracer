@@ -941,6 +941,28 @@ class HighwayGapDetectorTest {
         }
     }
 
+    @Test void shortTipLeavingTheConnectedJunctionRemainsMissing() {
+        for (double direction : new double[] {1, -1}) {
+            for (boolean fourArms : new boolean[] {false, true}) {
+                Scene scene = staircaseAtJoin(direction);
+                double junction = direction * .5;
+                scene.road(10, -15 * direction, 0, junction, 0, 1, 2);
+                scene.road(20, 15 * direction, 0, junction, 0, 3, 2);
+                scene.road(30, junction, 0, junction, 15, 2, 4);
+                if (fourArms) scene.road(40, junction, -15, junction, 0, 5, 2);
+                assertUnmatchedStaircase(scene, CASE_OPTIONS);
+            }
+        }
+    }
+
+    @Test void coincidentDisconnectedEndpointDoesNotDefeatASplitRoad() {
+        Scene scene = staircaseAtJoin(1);
+        scene.road(10, -15, .5, .5, .5, 1, 2);
+        scene.road(20, .5, .5, 15, .5, 2, 3);
+        scene.road(30, .5, .5, .5, 15, 4, 5);
+        assertMatchedShortTrace(scene, 7.287449);
+    }
+
     @Test void separateNodesCannotAuthoriseAJunction() {
         for (double direction : new double[] {1, -1}) {
             Scene scene = staircaseAtJoin(direction);

@@ -1988,7 +1988,7 @@ public final class HighwayGapDetector {
         OptionalLong node = incoming.endpointId(join);
         if (node.isEmpty() || outgoing.endpointId(join).isEmpty()) return Optional.empty();
         List<Road> approaches = new ArrayList<>(), departures = new ArrayList<>();
-        int count = edges.size();
+        int count = edges.size(), connectedArms = 0;
         RidgeEdge before = edges.get(missing == 0 ? 1 : 0);
         RidgeEdge after = edges.get(missing == count - 1 ? count - 2 : count - 1);
         for (Road arm : incident) {
@@ -1996,9 +1996,11 @@ public final class HighwayGapDetector {
             OptionalLong armNode = arm.endpointId(join);
             if (armNode.isEmpty()) return Optional.empty();
             if (armNode.getAsLong() != node.getAsLong()) continue;
+            connectedArms++;
             if (arm.directionFrom(join, -before.dx, -before.dy) >= ROAD_DIRECTION) approaches.add(arm);
             if (arm.directionFrom(join, after.dx, after.dy) >= ROAD_DIRECTION) departures.add(arm);
         }
+        if (connectedArms == 2) return Optional.of(selected);
         if (!approaches.contains(incoming) || !departures.contains(outgoing)) return Optional.empty();
         for (Road approach : approaches) {
             for (Road departure : departures) {
