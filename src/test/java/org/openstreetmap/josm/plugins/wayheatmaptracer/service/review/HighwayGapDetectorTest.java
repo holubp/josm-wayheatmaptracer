@@ -1223,47 +1223,51 @@ class HighwayGapDetectorTest {
     }
 
     @Test void mappedInteriorAndFiniteRoadEndLeaveAReportableExtensionInBothDirections() {
-        var options = new ReviewScanOptions(5, 7);
-        for (double direction : new double[] {1, -1}) {
-            Scene scene = new Scene(50, .5);
-            paintShortTrace(scene, -16, 16);
-            double observedEnd = 40 * scene.pitch;
-            double roadEnd = observedEnd - 5.05;
-            scene.road(1, direction * -17, .4, direction * roadEnd, .4);
-            var result = scene.scan(options);
-            assertEquals(Optional.of(RidgeDecision.MATCHED), scene.decision(result, 0, 0));
-            assertEquals(Optional.of(RidgeDecision.MISSING), scene.decision(result, direction * 14, 0));
-            assertPortion(result, Reason.MISSING_WAY, 5, 5.2);
+        for (var sensitivity : ReviewScanOptions.TraceSensitivity.values()) {
+            var options = new ReviewScanOptions(5, 7, sensitivity);
+            for (double direction : new double[] {1, -1}) {
+                Scene scene = new Scene(50, .5);
+                paintShortTrace(scene, -16, 16);
+                double observedEnd = 40 * scene.pitch;
+                double roadEnd = observedEnd - 5.05;
+                scene.road(1, direction * -17, .4, direction * roadEnd, .4);
+                var result = scene.scan(options);
+                assertEquals(Optional.of(RidgeDecision.MATCHED), scene.decision(result, 0, 0));
+                assertEquals(Optional.of(RidgeDecision.MISSING), scene.decision(result, direction * 14, 0));
+                assertPortion(result, Reason.MISSING_WAY, 5, 5.2);
+            }
         }
     }
 
     @Test void finiteRoadEndInsideTheTerminalObservedEdgeClipsItsGeometryAndSupport() {
-        var options = new ReviewScanOptions(.1, 7);
-        for (double direction : new double[] {1, -1}) {
-            Scene scene = new Scene(50, .5);
-            paintShortTrace(scene, -16, 16);
-            double observedEnd = 40 * scene.pitch;
-            double roadEnd = observedEnd - .15;
-            scene.road(1, direction * -17, .4, direction * roadEnd, .4);
-            double roadEndLon = scene.lon(scene.originX + direction * roadEnd / scene.pitch);
-            double observedEndLon = scene.lon(scene.originX + direction * 40);
-            var edges = new ArrayList<ReviewScanEvidence.RidgeEdge>();
-            var result = scene.scan(options, new HighwayGapDetector(), edges::add);
-            var ending = portions(result).stream().filter(portion -> portion.points().stream()
-                    .anyMatch(point -> Math.abs(point.lon() - roadEndLon) < 1e-10)).toList();
-            assertEquals(1, ending.size());
-            assertEquals(Reason.MISSING_WAY, ending.get(0).reason());
-            assertEquals(.15, ending.get(0).supportedLengthMetres(), 1e-5);
-            assertTrue(ending.get(0).points().stream().anyMatch(point -> Math.abs(point.lon() - observedEndLon) < 1e-10));
-            double centre = scene.lat(scene.originY);
-            var horizontal = edges.stream().filter(edge -> edge.direct()
-                    && Math.abs(edge.from().lat() - centre) < 1e-8 && Math.abs(edge.to().lat() - centre) < 1e-8).toList();
-            double explained = horizontal.stream().filter(edge -> "MATCHED".equals(edge.decision()))
-                    .mapToDouble(ReviewScanEvidence.RidgeEdge::edgeSupportedMetres).sum();
-            double missing = horizontal.stream().filter(edge -> "MISSING".equals(edge.decision()))
-                    .mapToDouble(ReviewScanEvidence.RidgeEdge::edgeSupportedMetres).sum();
-            assertEquals(.15, missing, 1e-5);
-            assertEquals(80 * scene.pitch, explained + missing, 1e-5);
+        for (var sensitivity : ReviewScanOptions.TraceSensitivity.values()) {
+            var options = new ReviewScanOptions(.1, 7, sensitivity);
+            for (double direction : new double[] {1, -1}) {
+                Scene scene = new Scene(50, .5);
+                paintShortTrace(scene, -16, 16);
+                double observedEnd = 40 * scene.pitch;
+                double roadEnd = observedEnd - .15;
+                scene.road(1, direction * -17, .4, direction * roadEnd, .4);
+                double roadEndLon = scene.lon(scene.originX + direction * roadEnd / scene.pitch);
+                double observedEndLon = scene.lon(scene.originX + direction * 40);
+                var edges = new ArrayList<ReviewScanEvidence.RidgeEdge>();
+                var result = scene.scan(options, new HighwayGapDetector(), edges::add);
+                var ending = portions(result).stream().filter(portion -> portion.points().stream()
+                        .anyMatch(point -> Math.abs(point.lon() - roadEndLon) < 1e-10)).toList();
+                assertEquals(1, ending.size());
+                assertEquals(Reason.MISSING_WAY, ending.get(0).reason());
+                assertEquals(.15, ending.get(0).supportedLengthMetres(), 1e-5);
+                assertTrue(ending.get(0).points().stream().anyMatch(point -> Math.abs(point.lon() - observedEndLon) < 1e-10));
+                double centre = scene.lat(scene.originY);
+                var horizontal = edges.stream().filter(edge -> edge.direct()
+                        && Math.abs(edge.from().lat() - centre) < 1e-8 && Math.abs(edge.to().lat() - centre) < 1e-8).toList();
+                double explained = horizontal.stream().filter(edge -> "MATCHED".equals(edge.decision()))
+                        .mapToDouble(ReviewScanEvidence.RidgeEdge::edgeSupportedMetres).sum();
+                double missing = horizontal.stream().filter(edge -> "MISSING".equals(edge.decision()))
+                        .mapToDouble(ReviewScanEvidence.RidgeEdge::edgeSupportedMetres).sum();
+                assertEquals(.15, missing, 1e-5);
+                assertEquals(80 * scene.pitch, explained + missing, 1e-5);
+            }
         }
     }
 
@@ -1311,31 +1315,33 @@ class HighwayGapDetectorTest {
     }
 
     @Test void lateralToleranceBoundaryRetainsTheSustainedDeviationAndRoadWitness() {
-        var options = new ReviewScanOptions(5, 7);
-        Scene scene = new Scene(50, .5);
-        paintShortTrace(scene, -25, 25);
-        double slope = .12;
-        double boundary = .08;
-        double intercept = 7 * Math.hypot(1, slope) - boundary * slope;
-        scene.road(5, -31, intercept - 31 * slope, 31, intercept + 31 * slope);
-        var edges = new ArrayList<ReviewScanEvidence.RidgeEdge>();
-        var result = scene.scan(options, new HighwayGapDetector(), edges::add);
-        assertPortion(result, Reason.SUSPICIOUS_DEVIATION, 24.3, 24.8);
-        var evidence = portions(result).get(0).comparison().orElseThrow();
-        assertEquals(5, evidence.closest().orElseThrow().wayId());
-        assertTrue(evidence.closest().orElseThrow().distanceMetres() >= 7);
-        assertTrue(evidence.compared() > 0);
-        assertEquals(0, evidence.withinTolerance());
-        assertEquals(portions(result).get(0).supportedLengthMetres(), evidence.supportedMetres());
-        double expectedLon = scene.lon(scene.originX + boundary / scene.pitch);
-        var transition = portions(result).get(0).points().stream().mapToDouble(p -> p.lon()).min().orElseThrow();
-        assertEquals(expectedLon, transition, 1e-9);
-        assertTrue(edges.stream().anyMatch(edge -> "MATCHED".equals(edge.decision()) && edge.road() != null
-                && edge.road().wayId() == 5 && (Math.abs(edge.from().lon() - transition) < 1e-10
-                || Math.abs(edge.to().lon() - transition) < 1e-10)));
-        assertTrue(edges.stream().anyMatch(edge -> "DEVIATION".equals(edge.decision()) && edge.road() != null
-                && edge.road().wayId() == 5 && (Math.abs(edge.from().lon() - transition) < 1e-10
-                || Math.abs(edge.to().lon() - transition) < 1e-10)));
+        for (var sensitivity : ReviewScanOptions.TraceSensitivity.values()) {
+            var options = new ReviewScanOptions(5, 7, sensitivity);
+            Scene scene = new Scene(50, .5);
+            paintShortTrace(scene, -25, 25);
+            double slope = .12;
+            double boundary = .08;
+            double intercept = 7 * Math.hypot(1, slope) - boundary * slope;
+            scene.road(5, -31, intercept - 31 * slope, 31, intercept + 31 * slope);
+            var edges = new ArrayList<ReviewScanEvidence.RidgeEdge>();
+            var result = scene.scan(options, new HighwayGapDetector(), edges::add);
+            assertPortion(result, Reason.SUSPICIOUS_DEVIATION, 24.3, 24.8);
+            var evidence = portions(result).get(0).comparison().orElseThrow();
+            assertEquals(5, evidence.closest().orElseThrow().wayId());
+            assertTrue(evidence.closest().orElseThrow().distanceMetres() >= 7);
+            assertTrue(evidence.compared() > 0);
+            assertEquals(0, evidence.withinTolerance());
+            assertEquals(portions(result).get(0).supportedLengthMetres(), evidence.supportedMetres());
+            double expectedLon = scene.lon(scene.originX + boundary / scene.pitch);
+            var transition = portions(result).get(0).points().stream().mapToDouble(p -> p.lon()).min().orElseThrow();
+            assertEquals(expectedLon, transition, 1e-9);
+            assertTrue(edges.stream().anyMatch(edge -> "MATCHED".equals(edge.decision()) && edge.road() != null
+                    && edge.road().wayId() == 5 && (Math.abs(edge.from().lon() - transition) < 1e-10
+                    || Math.abs(edge.to().lon() - transition) < 1e-10)));
+            assertTrue(edges.stream().anyMatch(edge -> "DEVIATION".equals(edge.decision()) && edge.road() != null
+                    && edge.road().wayId() == 5 && (Math.abs(edge.from().lon() - transition) < 1e-10
+                    || Math.abs(edge.to().lon() - transition) < 1e-10)));
+        }
     }
 
     @Test void finiteRoadSplitRetainsTheOriginalWitnessOnItsMissingSlice() {
