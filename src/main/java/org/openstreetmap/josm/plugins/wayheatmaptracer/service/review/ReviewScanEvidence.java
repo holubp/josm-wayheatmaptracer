@@ -16,6 +16,8 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.OptionalDouble;
+import java.util.OptionalLong;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
@@ -35,10 +37,12 @@ public final class ReviewScanEvidence implements AutoCloseable {
     private static final long MAX_TILE_BYTES = 8 * MIB;
     private static final String RIDGES = "ridges.csv";
     private static final String CATALOG = "artifact-status.json";
+    private static final String RIDGE_DETAILS = "ridge-details.json";
+    private static final int MAX_RIDGE_DETAILS = 4096;
     private static final Map<String, Long> FILE_LIMITS = Map.of(
             "tiles.json", 12 * MIB, "map-result.json", 12 * MIB, "detector-result.json", 12 * MIB,
             "input.json", 3 * MIB, "comparison-highways.json", 6 * MIB, RIDGES, 6 * MIB,
-            "scan.json", 128 * 1024L, CATALOG, 128 * 1024L);
+            "scan.json", 128 * 1024L, CATALOG, 128 * 1024L, RIDGE_DETAILS, 1024 * 1024L);
     private final Path directory;
     private final Path scratch;
     private final Path complete;
@@ -50,6 +54,9 @@ public final class ReviewScanEvidence implements AutoCloseable {
     private final Map<TileIdentity, TileCopy> copies = new HashMap<>();
     private final Map<String, String> statuses = new LinkedHashMap<>();
     private final ArrayList<Progress> progress = new ArrayList<>();
+    private final ArrayList<DetailRow> ridgeDetails = new ArrayList<>();
+    private boolean detailsTruncated;
+    private long ridgeRowNumber;
     private final OutputStream ridges;
     private long remainingTileBytes = MAX_TILE_BYTES;
     private long remainingRidgeBytes;
@@ -64,6 +71,7 @@ public final class ReviewScanEvidence implements AutoCloseable {
      * after the worker stops writing and the attempt has a terminal outcome. */
     public interface Recording {
         Path directory();
+        default void scanIdentity(String identity) { }
         void finished(Outcome outcome);
 
         /** The owner has accepted, refused or cancelled the scan. May precede quiescence. */
@@ -84,8 +92,16 @@ public final class ReviewScanEvidence implements AutoCloseable {
     public record Outcome(ScanState state, Failure failure, boolean committed, boolean evidenceWritten) { }
 
     record RoadMatch(long wayId, int segmentIndex, GeographicPoint point, double distanceMetres) { }
+    record RidgeDetail(int originalEdge, ReviewArea.DecisionRule rule, OptionalDouble observedOverlapMetres,
+                       OptionalLong explainingWay, RoadMatch candidate) { }
+    private record DetailRow(long csvRow, RidgeDetail detail) { }
     record RidgeEdge(GeographicPoint from, GeographicPoint to, boolean direct, double edgeSupportedMetres,
-                     String decision, double supportedMetres, RoadMatch road) { }
+                     String decision, double supportedMetres, RoadMatch road, RidgeDetail detail) {
+        RidgeEdge(GeographicPoint from, GeographicPoint to, boolean direct, double edgeSupportedMetres,
+                String decision, double supportedMetres, RoadMatch road) {
+            this(from, to, direct, edgeSupportedMetres, decision, supportedMetres, road, null);
+        }
+    }
     private record TileCopy(String status, String path) { }
     private record Progress(int percent, long elapsedMillis) { }
 
@@ -265,8 +281,7 @@ public final class ReviewScanEvidence implements AutoCloseable {
                     for (var point : portion.points()) json.writeStartArray().write(point.lon()).write(point.lat()).writeEnd();
                     json.writeEnd();
                     portion.comparison().flatMap(ReviewArea.RoadComparison::decision).ifPresent(decision ->
-                            json.writeStartObject("originalReference").write("row", decision.originalRow())
-                                    .write("part", decision.originalPart()).writeEnd());
+                            writeDecision(json, decision));
                     footprint(json, "footprint", portion.footprint());
                     json.writeEnd();
                 }
@@ -274,6 +289,18 @@ public final class ReviewScanEvidence implements AutoCloseable {
             }
             json.writeEnd().writeEnd();
         });
+    }
+
+    private static void writeDecision(JsonGenerator json, ReviewArea.DecisionSummary decision) {
+        json.writeStartObject("originalReference").write("row", decision.originalRow())
+                .write("part", decision.originalPart()).writeEnd();
+        json.writeStartObject("roadDecision").write("rule", decision.rule());
+        decision.explainingWay().ifPresent(value -> json.write("explainingWay", value));
+        decision.observedOverlapMetres().ifPresent(value -> json.write("observedOverlapMetres", value));
+        decision.outsideMetres().ifPresent(value -> json.write("outsideMetres", value));
+        decision.minOffsetMetres().ifPresent(value -> json.write("minOffsetMetres", value));
+        decision.maxOffsetMetres().ifPresent(value -> json.write("maxOffsetMetres", value));
+        json.writeEnd();
     }
 
     void progress(int percent) {
@@ -287,6 +314,12 @@ public final class ReviewScanEvidence implements AutoCloseable {
                 + edge.edgeSupportedMetres() + "," + edge.decision() + "," + edge.supportedMetres() + ","
                 + (road == null ? ",,,," : road.wayId() + "," + road.segmentIndex() + ","
                 + csv(road.point()) + "," + road.distanceMetres()));
+        if (ridgeTruncated || ridgeWriteFailed) return;
+        ridgeRowNumber++;
+        if (edge.detail() != null) {
+            if (ridgeDetails.size() < MAX_RIDGE_DETAILS) ridgeDetails.add(new DetailRow(ridgeRowNumber, edge.detail()));
+            else detailsTruncated = true;
+        }
     }
 
     private void ridgeRow(String row) {
@@ -474,6 +507,32 @@ public final class ReviewScanEvidence implements AutoCloseable {
         try {
             if (nativeResult != null) result("detector-result.json", nativeResult, null);
             finishRidges();
+            if (!ridgeDetails.isEmpty() || detailsTruncated) {
+                write(RIDGE_DETAILS, json -> {
+                    json.writeStartObject().write("schema", 1)
+                            .write("scope", "recorded-classification-checks")
+                            .write("truncated", detailsTruncated || ridgeTruncated || ridgeWriteFailed).writeStartArray("edges");
+                    for (DetailRow row : ridgeDetails) {
+                        RidgeDetail detail = row.detail();
+                        json.writeStartObject().write("csvDataRow", row.csvRow()).write("originalEdge", detail.originalEdge())
+                                .write("rule", detail.rule().name());
+                        detail.observedOverlapMetres().ifPresent(value -> json.write("observedOverlapMetres", value));
+                        detail.explainingWay().ifPresent(value -> json.write("explainingWay", value));
+                        if (detail.candidate() != null) {
+                            RoadMatch candidate = detail.candidate();
+                            json.writeStartObject("comparisonCandidate").write("way", candidate.wayId())
+                                    .write("segment", candidate.segmentIndex()).write("offsetMetres", candidate.distanceMetres())
+                                    .writeEnd();
+                        }
+                        json.writeEnd();
+                    }
+                    json.writeEnd().writeEnd();
+                });
+                if (detailsTruncated && "complete".equals(statuses.get(RIDGE_DETAILS)))
+                    statuses.put(RIDGE_DETAILS, "truncated-row-limit");
+                else if ((ridgeTruncated || ridgeWriteFailed) && "complete".equals(statuses.get(RIDGE_DETAILS)))
+                    statuses.put(RIDGE_DETAILS, "truncated-ridge-evidence");
+            }
             if (detachedInput != null) writeInputDetails(detachedInput);
             write(CATALOG, json -> {
                 json.writeStartObject().write("schema", 1)

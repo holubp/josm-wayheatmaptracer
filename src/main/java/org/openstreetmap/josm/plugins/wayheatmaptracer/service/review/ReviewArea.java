@@ -41,13 +41,21 @@ public record ReviewArea(Footprint footprint, List<SupportedPortion> portions) {
         public RoadComparison { Objects.requireNonNull(closest); Objects.requireNonNull(decision); }
     }
 
+    enum DecisionRule {
+        UNAVAILABLE, NO_COMPATIBLE_ROAD, INSUFFICIENT_ROAD_OVERLAP,
+        FINITE_ROAD_OVERLAP, FINITE_FULL_COVERAGE, CONTINUOUS_ROAD, DIRECT_TERMINAL_SPAN,
+        JOINED_SHORT_END, FINITE_ROAD_BOUNDARY, SHARED_BAND, SHORT_ROAD_SHADOW,
+        NO_ON_ROAD_RIDGE, INSUFFICIENT_ON_ROAD_OVERLAP, SEPARATE_ON_ROAD_RIDGE, BROAD_ROAD_CORE
+    }
+
     /** Scan-local references and measured facts; empty values were not measured. */
     public record DecisionSummary(int originalRow, int originalPart, String rule, OptionalLong explainingWay,
             OptionalDouble observedOverlapMetres, OptionalDouble outsideMetres,
             OptionalDouble minOffsetMetres, OptionalDouble maxOffsetMetres) {
         public DecisionSummary {
-            if (originalRow < 1 || originalPart < 1 || !Set.of("UNAVAILABLE").contains(rule))
+            if (originalRow < 1 || originalPart < 1)
                 throw new IllegalArgumentException("Invalid decision reference");
+            DecisionRule.valueOf(rule);
             Objects.requireNonNull(explainingWay); Objects.requireNonNull(observedOverlapMetres);
             Objects.requireNonNull(outsideMetres); Objects.requireNonNull(minOffsetMetres); Objects.requireNonNull(maxOffsetMetres);
         }

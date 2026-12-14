@@ -52,6 +52,33 @@ class ReviewScanEvidenceTest {
         }
     }
 
+    @Test void additiveDetailsAreBoundedAndLeaveLegacyCsvReadable() throws Exception {
+        Path published = directory.resolve("detail-scan");
+        var p = new GeographicPoint(.001, -.003);
+        var detail = new ReviewScanEvidence.RidgeDetail(17, ReviewArea.DecisionRule.FINITE_ROAD_OVERLAP,
+                java.util.OptionalDouble.of(12.5), java.util.OptionalLong.of(42), null);
+        try (var evidence = new ReviewScanEvidence(published, new CancellationToken())) {
+            for (int i = 0; i < 5000; i++) evidence.ridge(new ReviewScanEvidence.RidgeEdge(
+                    p, p, true, 1, "MATCHED", 1, null, detail));
+        }
+        try (var reader = Json.createReader(Files.newInputStream(published.resolve("ridge-details.json")))) {
+            var json = reader.readObject();
+            assertTrue(json.getBoolean("truncated"));
+            assertEquals(4096, json.getJsonArray("edges").size());
+            var first = json.getJsonArray("edges").getJsonObject(0);
+            assertEquals(1, first.getInt("csvDataRow"));
+            assertEquals(17, first.getInt("originalEdge"));
+            assertEquals("FINITE_ROAD_OVERLAP", first.getString("rule"));
+            assertEquals(42, first.getInt("explainingWay"));
+            assertFalse(first.containsKey("comparisonCandidate"));
+        }
+        assertTrue(Files.readAllLines(published.resolve("ridges.csv")).stream()
+                .allMatch(row -> row.split(",", -1).length == 13));
+        try (var reader = Json.createReader(Files.newInputStream(published.resolve("artifact-status.json")))) {
+            assertEquals("truncated-row-limit", reader.readObject().getJsonObject("artifacts").getString("ridge-details.json"));
+        }
+    }
+
     @Test void detailLimitsLeaveCompleteUnfilteredResultAndImageryManifest() throws Exception {
         Path published = directory.resolve("scan");
         var tile = new ManagedTileAddress("ride", "hot", 15, 16384, 16384);

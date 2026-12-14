@@ -309,7 +309,7 @@ public final class HighwayReviewController implements AutoCloseable {
         if (closed || current != null || published == null || view.selectedRows().size() != 1) return Optional.empty();
         Row selected = view.selectedRows().get(0);
         if (!selected.key().equals(key) || selected.portions().isEmpty()) return Optional.empty();
-        return Optional.of(ReviewFindingReport.format(selected, published.context(), published.state(), stale));
+        return Optional.of(ReviewFindingReport.format(selected, published.context(), published.state(), stale, published.attempt().identity()));
     }
 
     public String explainAt(double lon, double lat) {
@@ -423,7 +423,8 @@ public final class HighwayReviewController implements AutoCloseable {
     public void requestScan() {
         if (closed || !scanPermitted()) return;
         stopScan(ScanState.IDLE, Failure.NONE);
-        current = new Attempt(context, new CancellationToken(), reader.openScan(context.source().orElseThrow()), null);
+        current = new Attempt(context, new CancellationToken(), reader.openScan(context.source().orElseThrow()), null,
+                java.util.UUID.randomUUID().toString());
         startScan(current);
     }
 
@@ -450,7 +451,9 @@ public final class HighwayReviewController implements AutoCloseable {
             setContext(clicked, true, true);
             stopScan(ScanState.IDLE, Failure.NONE);
             if (recordingAttempt != null) recordingAttempt.phase("opening-local-raster-lease");
-            current = new Attempt(clicked, new CancellationToken(), reader.openScan(clicked.source().orElseThrow()), liveInput);
+            current = new Attempt(clicked, new CancellationToken(), reader.openScan(clicked.source().orElseThrow()), liveInput,
+                    java.util.UUID.randomUUID().toString());
+            if (recordingAttempt != null) recordingAttempt.scanIdentity(current.identity());
             startScan(current);
         } catch (RuntimeException unavailable) {
             if (recordingAttempt != null) recordingAttempt.problem("accepting-scan", unavailable);
@@ -1348,7 +1351,7 @@ public final class HighwayReviewController implements AutoCloseable {
     private record LiveInput(ReviewRasterRegistration registration, Snapshotter snapshotter, BooleanSupplier stillCurrent,
                              BooleanSupplier publicationCurrent, DataSet dataset, RecordingAttempt recording) { }
     private record Attempt(Context context, CancellationToken token,
-                           PreparedRasterReader.ScanLease lease, LiveInput live) {
+                           PreparedRasterReader.ScanLease lease, LiveInput live, String identity) {
         RecordingAttempt recording() { return live == null ? null : live.recording(); }
     }
 
@@ -1360,6 +1363,10 @@ public final class HighwayReviewController implements AutoCloseable {
         private ReviewScanEvidence.Outcome resolution;
 
         private RecordingAttempt(ReviewScanEvidence.Recording target) { this.target = target; }
+
+        void scanIdentity(String identity) {
+            try { target.scanIdentity(identity); } catch (RuntimeException unavailable) { /* recording is optional */ }
+        }
 
         void phase(String stage) {
             try {

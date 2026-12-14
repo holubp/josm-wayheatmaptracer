@@ -1037,8 +1037,9 @@ class HighwayGapDetectorTest {
                     double.class, double.class, double.class}, otherRoad && i == 1 ? other : road,
                     reverseStations ? 2.5 - i : i + .5, 0., 1., 0., 1.) : null;
             edges.add(construct("RidgeEdge", new Class<?>[] {point, point, double.class, double.class,
-                    double.class, double.class, double.class, double.class, boolean.class, hitType, double.class},
-                    a, b, i + .5, 1., 1., 0., 1., 1., !(indirect && i == 2), hit, .5));
+                    double.class, double.class, double.class, double.class, boolean.class, hitType, double.class,
+                    int.class, hitType, nestedType("RoadProof")},
+                    a, b, i + .5, 1., 1., 0., 1., 1., !(indirect && i == 2), hit, .5, i + 1, hit, null));
         }
         Object work = construct("ComparisonWork", new Class<?>[] {CancellationToken.class}, new CancellationToken());
         var method = HighwayGapDetector.class.getDeclaredMethod("standaloneBandWitness", List.class,
@@ -1120,8 +1121,9 @@ class HighwayGapDetectorTest {
             Object hit = i < 2 && !island || island && (i == 1 || i == 2) ? construct("RoadHit", new Class<?>[] {roadType, double.class, double.class,
                     double.class, double.class, double.class}, road, x + .5, 100.5, 1., 0., middleY - 100.5) : null;
             edges.add(construct("RidgeEdge", new Class<?>[] {point, point, double.class, double.class,
-                    double.class, double.class, double.class, double.class, boolean.class, hitType, double.class},
-                    a, b, x + .5, middleY, 1. / pixels, dy / pixels, pixels, 1., !island || i != 0, hit, .5));
+                    double.class, double.class, double.class, double.class, boolean.class, hitType, double.class,
+                    int.class, hitType, nestedType("RoadProof")},
+                    a, b, x + .5, middleY, 1. / pixels, dy / pixels, pixels, 1., !island || i != 0, hit, .5, i + 1, hit, null));
         }
         Object frame = construct("Frame", new Class<?>[] {int.class}, 0);
         Area area = new Area(new Rectangle2D.Double(-180, -85, 360, 170));
@@ -1389,6 +1391,34 @@ class HighwayGapDetectorTest {
             assertTrue(edges.stream().anyMatch(edge -> "MATCHED".equals(edge.decision()) && edge.road() != null
                     && edge.road().wayId() == 10));
         }
+    }
+
+    @Test void groupedFindingsReceiveStableOneBasedSourceOrdinals() {
+        var result = indexedTrace("hot", 50, false).scan(CASE_OPTIONS);
+        assertFalse(result.areas().isEmpty());
+        for (int row = 0; row < result.areas().size(); row++) {
+            var portions = result.areas().get(row).portions();
+            for (int part = 0; part < portions.size(); part++) {
+                var d = portions.get(part).comparison().orElseThrow().decision().orElseThrow();
+                assertEquals(row + 1, d.originalRow());
+                assertEquals(part + 1, d.originalPart());
+            }
+        }
+    }
+
+    @Test void recordedFiniteRoadProofIsAttachedOnlyToProvenMatchedEdges() {
+        Scene scene = new Scene(50, .5);
+        paintShortTrace(scene, -25, 25);
+        scene.road(23, -31, .3, 31, .3);
+        var edges = new ArrayList<ReviewScanEvidence.RidgeEdge>();
+        scene.scan(new ReviewScanOptions(10, 7), new HighwayGapDetector(), edges::add);
+        var proven = edges.stream().filter(e -> e.detail().observedOverlapMetres().isPresent()).toList();
+        assertFalse(proven.isEmpty());
+        assertTrue(proven.stream().allMatch(e -> e.decision().equals("MATCHED")
+                && e.detail().originalEdge() > 0 && e.detail().observedOverlapMetres().orElseThrow() > 0
+                && e.detail().explainingWay().orElseThrow() == 23));
+        assertTrue(proven.stream().allMatch(e -> e.detail().rule() == ReviewArea.DecisionRule.FINITE_ROAD_OVERLAP
+                || e.detail().rule() == ReviewArea.DecisionRule.FINITE_FULL_COVERAGE));
     }
 
     @Test void shallowCrossingWithinToleranceIsNotAMissingWay() {

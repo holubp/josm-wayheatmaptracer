@@ -78,6 +78,8 @@ public final class ReviewDebugSession {
                     .map(d -> d.originalRow() + ":" + d.originalPart()).distinct()
                     .forEach(references::add);
             a.add("originalPortions", references);
+            String identity = scans.get(published - 1).identity;
+            if (identity != null) a.add("scanIdentity", identity);
             if (existingWayId != null) a.add("mapperSelectedWayId", existingWayId);
             annotations.add(a.build());
             var b = row.footprint().area().getBounds2D();
@@ -91,6 +93,7 @@ public final class ReviewDebugSession {
         private final JsonObject clicked;
         private ReviewScanEvidence.Outcome outcome;
         private ReviewScanEvidence.Outcome ownerDecision;
+        private String identity;
         private String lastPhase = "requested";
         private Instant changed = Instant.now();
         private int progress = -1;
@@ -102,6 +105,9 @@ public final class ReviewDebugSession {
                     .add("traceSensitivity", options.traceSensitivity().name())
                     .add("traceSensitivityPolicy", options.traceSensitivity().policyId())
                     .add("requestedViewportLonLatRings", rings(viewport)).build();
+        }
+        @Override public void scanIdentity(String value) {
+            synchronized (ReviewDebugSession.this) { identity = value; }
         }
         @Override public Path directory() { return root.resolve("scans/" + id); }
         @Override public void phase(String stage) {
@@ -138,6 +144,7 @@ public final class ReviewDebugSession {
         private JsonObject details() {
             var result = Json.createObjectBuilder(clicked).add("scan", id).add("lastPhase", lastPhase)
                     .add("lastChange", changed.toString()).add("state", outcome == null ? "in-progress" : outcome.state().name());
+            if (identity != null) result.add("scanIdentity", identity);
             if (progress >= 0) result.add("progressPercent", progress);
             if (ownerDecision != null) result.add("ownerState", ownerDecision.state().name())
                     .add("ownerFailure", ownerDecision.failure().name()).add("awaitingWriter", outcome == null);

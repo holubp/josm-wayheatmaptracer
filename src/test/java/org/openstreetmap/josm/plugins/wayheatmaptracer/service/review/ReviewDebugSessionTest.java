@@ -22,6 +22,7 @@ class ReviewDebugSessionTest {
         var first = session.scan(firstArea, opts);
         var committed = new ReviewScanEvidence.Outcome(HighwayReviewController.ScanState.COMPLETE,
                 HighwayReviewController.Failure.NONE, true, false);
+        first.scanIdentity("test-scan-id");
         first.finished(committed);
         var scope = new ReviewScanInput.FeatureScope("managed", "heatmap", "all");
         var row = new HighwayReviewController.Row(new HighwayReviewController.AreaKey("row-1"), scope,
@@ -48,6 +49,7 @@ class ReviewDebugSessionTest {
             var manifest = reader.readObject();
             var scans = manifest.getJsonArray("scans");
             assertEquals(2, scans.size());
+            assertEquals("test-scan-id", scans.getJsonObject(0).getString("scanIdentity"));
             assertNotEquals(scans.getJsonObject(0).get("requestedViewportLonLatRings"),
                     scans.getJsonObject(1).get("requestedViewportLonLatRings"));
             var annotations = manifest.getJsonArray("annotations");
@@ -55,6 +57,8 @@ class ReviewDebugSessionTest {
             assertEquals(java.util.List.of(1, 1, 2), annotations.stream().map(v -> v.asJsonObject().getInt("scan")).toList());
             assertEquals(1, annotations.getJsonObject(0).getInt("scan"));
             assertEquals(37, annotations.getJsonObject(0).getInt("mapperSelectedWayId"));
+            assertEquals("test-scan-id", annotations.getJsonObject(0).getString("scanIdentity"));
+            assertFalse(annotations.getJsonObject(2).containsKey("scanIdentity"));
             assertFalse(manifest.getBoolean("groundTruthExhaustive"));
         }
     }

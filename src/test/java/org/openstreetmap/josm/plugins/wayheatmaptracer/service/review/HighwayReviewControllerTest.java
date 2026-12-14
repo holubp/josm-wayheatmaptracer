@@ -290,6 +290,44 @@ class HighwayReviewControllerTest {
         assertFalse(report.contains("\\"));
     }
 
+    @Test void mixedAndClippedReportsKeepSourceIndices() throws Exception {
+        var area = finding();
+        var numbered = new java.util.ArrayList<SupportedPortion>();
+        for (int i = 0; i < area.portions().size(); i++) {
+            var p = area.portions().get(i);
+            var d = new ReviewArea.DecisionSummary(3, i + 1, "UNAVAILABLE", java.util.OptionalLong.empty(),
+                    java.util.OptionalDouble.empty(), java.util.OptionalDouble.empty(),
+                    java.util.OptionalDouble.empty(), java.util.OptionalDouble.empty());
+            var c = new ReviewArea.RoadComparison(100, 1, 0, 0, Optional.empty(), Optional.of(d));
+            numbered.add(new SupportedPortion(p.reason(), p.supportedLengthMetres(), p.points(), p.footprint(), Optional.of(c)));
+        }
+        var nativeResult = new ReviewScanResult(List.of(new ReviewArea(area.footprint(), numbered)), Map.of());
+        var mapResult = new ReviewRasterRegistration("EPSG:3857", 0, 0).toMap(nativeResult);
+        var mapped = mapResult.areas().get(0);
+        var method = HighwayReviewController.class.getDeclaredMethod("clippedRow", FeatureScope.class,
+                ReviewStatus.class, Footprint.class, List.class);
+        method.setAccessible(true);
+        var b = mapped.footprint().area().getBounds2D();
+        var half = new Footprint(new Area(new Rectangle2D.Double(b.getMinX(), b.getMinY(), b.getWidth() / 2, b.getHeight())));
+        var row = (HighwayReviewController.Row) method.invoke(null, SOURCE.scope(), ReviewStatus.TO_REVIEW, half, mapped.portions());
+        assertEquals(2, row.portions().size());
+        assertEquals(List.of(1, 2), row.portions().stream().map(p -> p.comparison().orElseThrow().decision().orElseThrow().originalPart()).toList());
+        assertTrue(row.portions().stream().allMatch(p -> p.comparison().orElseThrow().decision().orElseThrow().originalRow() == 3));
+    }
+
+    @Test void reportIdentifiesItsPublishedScanAcrossReplacement() throws Exception {
+        open(ALLOWED);
+        controller.requestScan(); runWorker();
+        var key = controller.view().rows().get(0).key();
+        controller.select(key);
+        String first = controller.findingReport(key).orElseThrow();
+        assertTrue(first.contains("Original scan ID: "), first);
+        controller.requestScan(); runWorker();
+        controller.select(controller.view().rows().get(0).key());
+        String second = controller.findingReport(key).orElseThrow();
+        assertNotEquals(first, second);
+    }
+
     @Test void copyAllPartsBeyondTwelve() throws Exception {
         open(ALLOWED);
         controller.requestScan();
