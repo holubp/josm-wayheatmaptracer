@@ -53,6 +53,7 @@ public final class ReviewScanEvidence implements AutoCloseable {
     private final long startNanos = System.nanoTime();
     private final Map<TileIdentity, TileCopy> copies = new HashMap<>();
     private final Map<String, String> statuses = new LinkedHashMap<>();
+    private final ArrayList<String> baseOnlyArtifacts = new ArrayList<>();
     private final ArrayList<Progress> progress = new ArrayList<>();
     private final ArrayList<DetailRow> ridgeDetails = new ArrayList<>();
     private boolean detailsTruncated;
@@ -254,13 +255,13 @@ public final class ReviewScanEvidence implements AutoCloseable {
                     "boundaryMargin", input.boundaryMargin(), "unknownSupport", input.unknownSupport()));
             json.writeEnd();
         });
-        write("comparison-highways.json", json -> {
+        writeWithOptionalDetails("comparison-highways.json", (json, includeDetails) -> {
             json.writeStartArray();
             for (var segment : input.highways()) {
                 json.writeStartObject().write("wayId", segment.wayId()).write("segmentIndex", segment.index());
                 point(json, "from", new GeographicPoint(segment.lon1(), segment.lat1()));
                 point(json, "to", new GeographicPoint(segment.lon2(), segment.lat2()));
-                segment.endpoints().ifPresent(endpoints -> json.write("fromNodeId", endpoints.from())
+                if (includeDetails) segment.endpoints().ifPresent(endpoints -> json.write("fromNodeId", endpoints.from())
                         .write("toNodeId", endpoints.to()));
                 json.writeEnd();
             }
@@ -275,7 +276,7 @@ public final class ReviewScanEvidence implements AutoCloseable {
     }
 
     private void result(String name, ReviewScanResult result, FeatureScope mapScope) {
-        write(name, json -> {
+        writeWithOptionalDetails(name, (json, includeDetails) -> {
             json.writeStartObject();
             Map<String, Footprint> coverage = new LinkedHashMap<>();
             for (var category : ReviewScanResult.Coverage.values()) {
@@ -295,8 +296,8 @@ public final class ReviewScanEvidence implements AutoCloseable {
                             .write("supportedLengthMetres", portion.supportedLengthMetres()).writeStartArray("points");
                     for (var point : portion.points()) json.writeStartArray().write(point.lon()).write(point.lat()).writeEnd();
                     json.writeEnd();
-                    portion.comparison().flatMap(ReviewArea.RoadComparison::decision).ifPresent(decision ->
-                            writeDecision(json, decision));
+                    if (includeDetails) portion.comparison().flatMap(ReviewArea.RoadComparison::decision)
+                            .ifPresent(decision -> writeDecision(json, decision));
                     footprint(json, "footprint", portion.footprint());
                     json.writeEnd();
                 }
@@ -415,6 +416,14 @@ public final class ReviewScanEvidence implements AutoCloseable {
 
     private static String csv(GeographicPoint point) {
         return point.lon() + "," + point.lat();
+    }
+
+    private void writeWithOptionalDetails(String name, BiConsumer<JsonGenerator, Boolean> content) {
+        write(name, json -> content.accept(json, true));
+        if (!"omitted-byte-limit".equals(statuses.get(name))) return;
+        // The entire legacy artifact must fit the original cap. Keep its catalog status readable by older tools.
+        write(name, json -> content.accept(json, false));
+        if ("complete".equals(statuses.get(name))) baseOnlyArtifacts.add(name);
     }
 
     private void write(String name, java.util.function.Consumer<JsonGenerator> content) {
@@ -592,7 +601,13 @@ public final class ReviewScanEvidence implements AutoCloseable {
                         .writeStartObject("artifacts");
                 FILE_LIMITS.keySet().stream().filter(name -> !CATALOG.equals(name)).sorted()
                         .forEach(name -> json.write(name, statuses.getOrDefault(name, "not-produced")));
-                json.writeEnd().writeEnd();
+                json.writeEnd();
+                if (!baseOnlyArtifacts.isEmpty()) {
+                    json.writeStartObject("additiveDetails");
+                    baseOnlyArtifacts.stream().sorted().forEach(name -> json.write(name, "omitted-byte-limit"));
+                    json.writeEnd();
+                }
+                json.writeEnd();
             });
             if ("complete".equals(statuses.get(CATALOG))) {
                 // Refuse to attach files if an omitted manifest left images that cannot be described.
@@ -603,6 +618,7 @@ public final class ReviewScanEvidence implements AutoCloseable {
         } catch (IOException | RuntimeException error) {
             noteFailure(error);
         } finally {
+            ridgeDetails.clear();
             clearScratch();
         }
     }

@@ -52,6 +52,96 @@ class ReviewScanEvidenceTest {
         }
     }
 
+    @Test void cappedAdditiveFieldsLeaveLegacyFindingAndHighwayArtifactsReadable() throws Exception {
+        Path legacy = directory.resolve("legacy");
+        Path enriched = directory.resolve("enriched");
+        writeDecisionArtifacts(legacy, Map.of(), false);
+        writeDecisionArtifacts(enriched, Map.of(), true);
+
+        var names = List.of("comparison-highways.json", "detector-result.json", "map-result.json");
+        var caps = new java.util.HashMap<String, Long>();
+        for (String name : names) {
+            long legacyBytes = Files.size(legacy.resolve(name));
+            assertTrue(Files.size(enriched.resolve(name)) > legacyBytes, name);
+            caps.put(name, legacyBytes);
+        }
+        try (var reader = Json.createReader(Files.newInputStream(enriched.resolve("map-result.json")))) {
+            var second = reader.readObject().getJsonArray("findings").getJsonObject(0)
+                    .getJsonArray("portions").getJsonObject(1);
+            var original = second.getJsonObject("originalReference");
+            assertEquals(1, original.getInt("row"));
+            assertEquals(2, original.getInt("part"));
+            assertEquals("NO_COMPATIBLE_ROAD", second.getJsonObject("roadDecision").getString("rule"));
+        }
+
+        Path capped = directory.resolve("legacy-fits");
+        writeDecisionArtifacts(capped, caps, true);
+        for (String name : names) assertEquals(-1, Files.mismatch(legacy.resolve(name), capped.resolve(name)), name);
+        try (var reader = Json.createReader(Files.newInputStream(capped.resolve("comparison-highways.json")))) {
+            var highways = reader.readArray();
+            assertEquals(2, highways.size());
+            var second = highways.getJsonObject(1);
+            assertEquals(431, second.getInt("wayId"));
+            assertEquals(5, second.getInt("segmentIndex"));
+            assertEquals(.003, second.getJsonArray("from").getJsonNumber(0).doubleValue());
+            assertFalse(second.containsKey("fromNodeId"));
+        }
+        try (var reader = Json.createReader(Files.newInputStream(capped.resolve("artifact-status.json")))) {
+            var catalog = reader.readObject();
+            assertEquals("detector-result.json", catalog.getString("nativeFindingAuthority"));
+            assertEquals("map-result.json", catalog.getString("mapFindingAuthority"));
+            for (String name : names) {
+                assertEquals("complete", catalog.getJsonObject("artifacts").getString(name));
+                assertEquals("omitted-byte-limit", catalog.getJsonObject("additiveDetails").getString(name));
+            }
+        }
+
+        caps.replaceAll((name, size) -> size - 1);
+        Path oversized = directory.resolve("neither-fits");
+        writeDecisionArtifacts(oversized, caps, true);
+        try (var reader = Json.createReader(Files.newInputStream(oversized.resolve("artifact-status.json")))) {
+            var catalog = reader.readObject();
+            assertFalse(catalog.containsKey("additiveDetails"));
+            for (String name : names) {
+                assertFalse(Files.exists(oversized.resolve(name)));
+                assertEquals("omitted-byte-limit", catalog.getJsonObject("artifacts").getString(name));
+            }
+        }
+    }
+
+    private static void writeDecisionArtifacts(Path published, Map<String, Long> caps, boolean enriched) throws Exception {
+        var source = new ScanSource(new FeatureScope("fixture", "heatmap", "ride"),
+                new ManagedTileGeneration(1), "hot", 15);
+        var footprint = new Footprint(new Area(new Rectangle2D.Double(0, -.01, .01, .01)));
+        var empty = new Footprint(new Area());
+        var first = new GeographicPoint(.001, -.003);
+        var last = new GeographicPoint(.003, -.003);
+        var secondEnd = new GeographicPoint(.004, -.003);
+        Optional<ReviewScanInput.EndpointIds> firstEndpoints = enriched
+                ? Optional.of(new ReviewScanInput.EndpointIds(-11, 12)) : Optional.empty();
+        Optional<ReviewScanInput.EndpointIds> lastEndpoints = enriched
+                ? Optional.of(new ReviewScanInput.EndpointIds(12, 13)) : Optional.empty();
+        var input = new ReviewScanInput(source, new ReviewScanOptions(20, 6), footprint, footprint, empty, empty,
+                empty, empty, Optional.empty(), List.of(
+                        new HighwaySegment(431, 4, first.lon(), first.lat(), last.lon(), last.lat(), firstEndpoints),
+                        new HighwaySegment(431, 5, last.lon(), last.lat(), secondEnd.lon(), secondEnd.lat(), lastEndpoints)),
+                Set.of(), Map.of(), "synthetic");
+        var decision = new ReviewArea.DecisionSummary(1, 2, "NO_COMPATIBLE_ROAD", java.util.OptionalLong.empty(),
+                java.util.OptionalDouble.empty(), java.util.OptionalDouble.empty(), java.util.OptionalDouble.empty(),
+                java.util.OptionalDouble.empty());
+        var comparison = new ReviewArea.RoadComparison(30, 2, 0, 0, Optional.empty(), Optional.of(decision));
+        var portions = List.of(
+                new ReviewArea.SupportedPortion(ReviewArea.Reason.MISSING_WAY, 30, List.of(first, last), footprint),
+                new ReviewArea.SupportedPortion(ReviewArea.Reason.MISSING_WAY, 30, List.of(last, secondEnd), footprint,
+                        enriched ? Optional.of(comparison) : Optional.empty()));
+        var result = new ReviewScanResult(List.of(new ReviewArea(footprint, portions)), Map.of(Coverage.ASSESSED, footprint));
+        try (var evidence = new ReviewScanEvidence(published, new CancellationToken(), caps)) {
+            evidence.input(input);
+            evidence.nativeResult(result);
+            evidence.mapResult(result, source.scope());
+        }
+    }
+
     @Test void additiveDetailsAreBoundedAndLeaveLegacyCsvReadable() throws Exception {
         Path published = directory.resolve("detail-scan");
         var p = new GeographicPoint(.001, -.003);
@@ -106,10 +196,16 @@ class ReviewScanEvidenceTest {
 
         long csvBytes = Files.size(full.resolve("ridges.csv"));
         Path capped = directory.resolve("capped-ridge-budget");
-        try (var evidence = new ReviewScanEvidence(capped, new CancellationToken(), Map.of("ridges.csv", csvBytes))) {
-            evidence.ridge(row);
-            evidence.nativeResult(result);
+        var cappedEvidence = new ReviewScanEvidence(capped, new CancellationToken(), Map.of("ridges.csv", csvBytes));
+        var bufferField = ReviewScanEvidence.class.getDeclaredField("ridgeDetails");
+        bufferField.setAccessible(true);
+        var buffer = (List<?>) bufferField.get(cappedEvidence);
+        try (cappedEvidence) {
+            cappedEvidence.ridge(row);
+            cappedEvidence.nativeResult(result);
+            assertEquals(1, buffer.size());
         }
+        assertTrue(buffer.isEmpty());
         assertEquals(-1, Files.mismatch(full.resolve("ridges.csv"), capped.resolve("ridges.csv")));
         assertEquals(-1, Files.mismatch(full.resolve("detector-result.json"), capped.resolve("detector-result.json")));
         assertFalse(Files.exists(capped.resolve("ridge-details.json")));
