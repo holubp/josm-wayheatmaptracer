@@ -133,7 +133,8 @@ public final class MissingHighwayGuiSmokeMain {
         LIVE_COVERAGE_HOLE_AND_MISSING_TILE, LIVE_NAVIGATION_MARKS_AND_RESCAN,
         LIVE_SCAN_WITHOUT_REQUESTS, LIVE_EDIT_LAYER_AND_HISTORY_UNCHANGED, LIVE_VERIFY_PREEXISTING_DOWNLOAD,
         LIVE_TRACE_SENSITIVITY_MANUAL_RESCAN, LIVE_OSM_EDIT_AND_UNDO_REQUIRE_RESCAN,
-        LIVE_FILTER_VISIBLE_FINDINGS_AND_FIT, LIVE_REVIEW_SURVIVES_EDITS_AND_HIDING
+        LIVE_FILTER_VISIBLE_FINDINGS_AND_FIT, LIVE_REVIEW_SURVIVES_EDITS_AND_HIDING,
+        LIVE_ASSESSMENT_HISTORY_AND_REPEATED_SAVE, RESTARTED_REVIEW_WINDOW_AND_CLIPBOARD
     }
 
     private MissingHighwayGuiSmokeMain() { }
@@ -504,6 +505,11 @@ public final class MissingHighwayGuiSmokeMain {
                                 && marked.stream().anyMatch(row -> normalize(row).contains("missing way")
                                         && status(row, "Done"));
                     });
+                    edt(() -> { rows(panel).setSelectedIndex(0); return null; });
+                    await("fresh selection can be labelled", () -> button(panel, "Copy debug info").isEnabled());
+                    click(panel, "Settings & details");
+                    labelFinding(panel, 3, false, JOptionPane.OK_OPTION);
+                    click(panel, "Back to findings");
                     var afterRescan = liveQueries(api);
                     require(afterRescan.equals(beforeRescan), "Rescan made a request");
                     writeLiveRequests(run, "live", beforeFirstScan, afterFirstScan, beforeVerifiedScan, afterVerifiedScan,
@@ -635,10 +641,14 @@ public final class MissingHighwayGuiSmokeMain {
                 () -> rowTexts(panel).equals(initial) && !hasLabel(panel, "Show a managed Strava heatmap"));
         clickRow(new Robot(), panel, row -> normalize(row).contains("missing way"));
         await("single selected finding", () -> selected(panel, "Missing way") && button(panel, "Done").isEnabled());
+        String originalReport = copyFinding(panel);
         edt(() -> { undo.add(new ChangePropertyCommand(node, "note", "Intentional mapper edit")); return null; });
         await("edit flags the retained scan", () -> hasLabel(panel, "OSM data changed")
                 && rowTexts(panel).equals(initial) && selected(panel, "Missing way")
                 && overlayColor(map, LiveScene.MISSING, Color.MAGENTA, 6) && button(panel, "Done").isEnabled());
+        String staleReport = copyFinding(panel);
+        require(staleReport.contains("result is stale") && scanIdentity(staleReport).equals(scanIdentity(originalReport)),
+                "Editing changed the copied scan identity");
         click(panel, "Next");
         await("navigation after edit", () -> selected(panel, SUSPICIOUS_DEVIATIONS));
         click(panel, "Previous");
@@ -672,6 +682,9 @@ public final class MissingHighwayGuiSmokeMain {
         edt(() -> { rows(panel).setSelectedIndex(0); return null; });
         await("cancelled rescan retains inspection and marking", () -> button(panel, "Copy debug info").isEnabled()
                 && button(panel, "Ignore").isEnabled());
+        String hiddenReport = copyFinding(panel);
+        require(hiddenReport.contains("result is stale") && scanIdentity(hiddenReport).equals(scanIdentity(originalReport)),
+                "Hiding imagery during rescan changed the copied scan identity");
         edt(() -> { imagery.setVisible(true); return null; });
         settleLiveDisplay(imagery, map);
         click(panel, "Scan this view");
@@ -970,15 +983,24 @@ public final class MissingHighwayGuiSmokeMain {
         clickRow(robot, panel, row -> normalize(row).contains("missing way"));
         await("selected Missing way highlighted the separate ridge", () -> selected(panel, "Missing way")
                 && overlayColor(map, LiveScene.MISSING, Color.MAGENTA, 6));
+        var dataset = edt(() -> MainApplication.getLayerManager().getEditDataSet());
+        var previousSelection = edt(() -> List.copyOf(dataset.getSelected()));
+        edt(() -> { dataset.setSelected(dataset.getWays().iterator().next()); return null; });
         click(panel, "Settings & details");
-        SwingUtilities.invokeLater(() -> button(panel, "Label selected finding…").doClick(0));
-        await("field label dialog", () -> showingDialog("Label finding for debug ZIP").isPresent());
+        labelFinding(panel, 0, true, JOptionPane.OK_OPTION);
+        labelFinding(panel, 1, false, JOptionPane.OK_OPTION);
+        labelFinding(panel, 3, false, JOptionPane.CANCEL_OPTION);
+        click(panel, "Back to findings");
         edt(() -> {
-            var labeling = showingDialog("Label finding for debug ZIP").orElseThrow();
-            descendants(labeling, JOptionPane.class).get(0).setValue(JOptionPane.OK_OPTION);
+            dataset.setSelected(previousSelection);
+            rows(panel).setSelectionInterval(0, 1);
             return null;
         });
+        await("both findings selected for one verdict", () -> rows(panel).getSelectedIndices().length == 2);
+        click(panel, "Settings & details");
+        labelFinding(panel, 2, false, JOptionPane.OK_OPTION);
         click(panel, "Back to findings");
+        clickRow(robot, panel, row -> normalize(row).contains("missing way"));
         click(panel, "Next");
         await("Next selected and highlighted the displaced ridge", () -> selected(panel, SUSPICIOUS_DEVIATIONS)
                 && overlayColor(map, LiveScene.DEVIATION, Color.CYAN, 6));
@@ -992,6 +1014,42 @@ public final class MissingHighwayGuiSmokeMain {
                 normalize(row).contains("missing way") && status(row, "Done")));
     }
 
+    private static void labelFinding(HighwayReviewDialog panel, int verdict, boolean linkWay, int answer) throws Exception {
+        await("label action enabled", () -> button(panel, "Label selected finding…").isEnabled());
+        SwingUtilities.invokeLater(() -> button(panel, "Label selected finding…").doClick(0));
+        await("field label dialog", () -> showingDialog("Label finding for debug ZIP").isPresent());
+        edt(() -> {
+            var dialog = showingDialog("Label finding for debug ZIP").orElseThrow();
+            descendants(dialog, JComboBox.class).get(0).setSelectedIndex(verdict);
+            if (linkWay) {
+                var link = descendants(dialog, JCheckBox.class).get(0);
+                require(link.isEnabled() && link.getText().startsWith("Link selected OSM way"), "OSM link unavailable");
+                link.setSelected(true);
+            }
+            descendants(dialog, JOptionPane.class).get(0).setValue(answer);
+            return null;
+        });
+        await("label dialog closed", () -> showingDialog("Label finding for debug ZIP").isEmpty());
+    }
+
+    private static String copyFinding(HighwayReviewDialog panel) throws Exception {
+        click(panel, "Copy debug info");
+        return edt(() -> copiedFinding(panel));
+    }
+
+    private static String copiedFinding(HighwayReviewDialog panel) throws Exception {
+        var clipboard = panel.getToolkit().getSystemClipboard();
+        String report = (String) clipboard.getData(java.awt.datatransfer.DataFlavor.stringFlavor);
+        require(report.startsWith("WayHeatmapTracer ") && report.contains("Original scan row ")
+                && report.equals(report.stripTrailing()) && !report.contains("\\"), "Invalid copied report");
+        scanIdentity(report);
+        return report;
+    }
+
+    private static String scanIdentity(String report) {
+        return report.lines().filter(line -> line.startsWith("Original scan ID: ")).findFirst().orElseThrow();
+    }
+
     private static Optional<JDialog> showingDialog(String title) {
         return Arrays.stream(Window.getWindows()).filter(JDialog.class::isInstance).map(JDialog.class::cast)
                 .filter(d -> d.isShowing() && title.equals(d.getTitle())).findFirst();
@@ -1001,24 +1059,32 @@ public final class MissingHighwayGuiSmokeMain {
         Path directory = Files.createDirectory(run.resolve("review-export")).toAbsolutePath();
         Path target = directory.resolve("generated-review-session.zip");
         click(panel, "Settings & details");
-        SwingUtilities.invokeLater(() -> button(panel, "Save review ZIP…").doClick(0));
-        String title = "Save private missing-highway review ZIP";
-        await("private review ZIP chooser", () -> showingDialog(title).isPresent());
-        edt(() -> {
-            var chooser = descendants(showingDialog(title).orElseThrow(), javax.swing.JFileChooser.class).get(0);
-            chooser.setSelectedFile(target.toFile());
-            chooser.approveSelection();
-            return null;
-        });
-        await("private review ZIP saved", () -> Files.isRegularFile(target));
+        String directoryPref = "wayheatmaptracer.missingHighway.exportDirectory";
+        edt(() -> { Config.getPref().put(directoryPref, directory.resolve("missing-directory").toString()); return null; });
+        exportReviewZip(panel, target, JOptionPane.OK_OPTION, null);
+        await("private review ZIP saved", () -> Files.isRegularFile(target)
+                && button(panel, "Save review ZIP…").isEnabled() && hasLabel(panel, "Saved " + target.getFileName()));
+        jakarta.json.JsonArray firstAnnotations;
         try (var zip = new java.util.zip.ZipFile(target.toFile())) {
             for (String required : List.of("session.json", "baseline/before.osm", "edited/after.osm",
                     "edited/changes.json", "tile-activity.json"))
                 require(zip.getEntry(required) != null, "Recording missing " + required);
             var session = jakarta.json.Json.createReader(zip.getInputStream(zip.getEntry("session.json"))).readObject();
             require(session.getJsonArray("scans").size() >= 3, "Missing individual scans");
-            require(session.getJsonArray("annotations").getJsonObject(0).getString("label")
-                    .equals("EXISTING_HIGHWAY_CLOSE_ENOUGH"), "No no-edit annotation");
+            firstAnnotations = session.getJsonArray("annotations");
+            require(firstAnnotations.stream().map(a -> a.asJsonObject().getString("label")).toList().equals(List.of(
+                    "EXISTING_HIGHWAY_CLOSE_ENOUGH", "EXISTING_HIGHWAY_DISPLACED", "MISSING_WAY", "MISSING_WAY",
+                    "OTHER_FALSE_DETECTION")), "Assessment choices, cancelled label or progress marks were recorded incorrectly");
+            require(firstAnnotations.getJsonObject(0).containsKey("mapperSelectedWayId"), "Missing OSM link");
+            for (var entry : firstAnnotations) {
+                var annotation = entry.asJsonObject();
+                var scan = session.getJsonArray("scans").getJsonObject(annotation.getInt("scan") - 1);
+                require(!annotation.getJsonArray("originalPortions").isEmpty()
+                        && annotation.getString("scanIdentity").equals(scan.getString("scanIdentity")),
+                        "Assessment lost its original scan references");
+            }
+            require(firstAnnotations.getJsonObject(4).getInt("scan") > firstAnnotations.getJsonObject(3).getInt("scan"),
+                    "Assessment after rescan was linked to the earlier scan");
             require(zip.stream().anyMatch(e -> e.getName().endsWith("/map-result.json")), "No registered findings");
             boolean standardRecorded = false, faintRecorded = false;
             for (var entry : zip.stream().filter(e -> e.getName().endsWith("/input.json")).toList()) {
@@ -1036,16 +1102,44 @@ public final class MissingHighwayGuiSmokeMain {
                     java.nio.charset.StandardCharsets.UTF_8);
             require(delta.contains("local_addition"), "Missing mapper edit");
         }
-        await("recording can export again", () -> button(panel, "Save review ZIP…").isEnabled());
+        Path cancelled = directory.resolve("cancelled.zip");
+        exportReviewZip(panel, cancelled, JOptionPane.CANCEL_OPTION, directory);
+        require(!Files.exists(cancelled), "Cancelling export produced a ZIP");
+
+        Path failed = directory.resolve("missing-parent").resolve("failed.zip");
+        exportReviewZip(panel, failed, JOptionPane.OK_OPTION, directory);
+        await("failed export reported without ending the recording", () -> hasLabel(panel, "ZIP could not be saved")
+                && button(panel, "Save review ZIP…").isEnabled());
+        require(!Files.exists(failed), "Failed export produced a ZIP");
+
+        Path second = directory.resolve("second-review-session.zip");
+        exportReviewZip(panel, second, JOptionPane.OK_OPTION, directory);
+        await("second review ZIP saved", () -> Files.isRegularFile(second) && hasLabel(panel, "Saved " + second.getFileName()));
+        try (var zip = new java.util.zip.ZipFile(second.toFile());
+             var reader = jakarta.json.Json.createReader(zip.getInputStream(zip.getEntry("session.json")))) {
+            require(firstAnnotations.equals(reader.readObject().getJsonArray("annotations")),
+                    "Repeated ZIP save lost or reordered assessments");
+        }
+        passed(run, Check.LIVE_ASSESSMENT_HISTORY_AND_REPEATED_SAVE);
+    }
+
+    private static void exportReviewZip(HighwayReviewDialog panel, Path target, int answer, Path expectedDirectory)
+            throws Exception {
+        String title = "Save private missing-highway review ZIP";
         SwingUtilities.invokeLater(() -> button(panel, "Save review ZIP…").doClick(0));
-        await("second review ZIP chooser", () -> showingDialog(title).isPresent());
+        await("private review ZIP chooser", () -> showingDialog(title).isPresent());
         edt(() -> {
             var chooser = descendants(showingDialog(title).orElseThrow(), javax.swing.JFileChooser.class).get(0);
-            require(directory.equals(chooser.getCurrentDirectory().toPath()), "ZIP directory did not persist");
-            require(directory.equals(chooser.getSelectedFile().toPath().getParent()), "Filename is outside saved directory");
-            chooser.cancelSelection();
+            if (expectedDirectory != null)
+                require(expectedDirectory.equals(chooser.getCurrentDirectory().toPath()), "ZIP directory did not persist");
+            else
+                require(Files.isDirectory(chooser.getCurrentDirectory().toPath()), "Invalid previous ZIP directory was restored");
+            chooser.setSelectedFile(target.toFile());
+            if (answer == JOptionPane.OK_OPTION) chooser.approveSelection();
+            else chooser.cancelSelection();
             return null;
         });
+        await("private review ZIP chooser closed", () -> showingDialog(title).isEmpty());
     }
 
     private static void verifyReviewWindowPreferences() throws Exception {
@@ -1058,6 +1152,10 @@ public final class MissingHighwayGuiSmokeMain {
             nativeDetach.invoke(review);
             var window = javax.swing.SwingUtilities.getWindowAncestor(review);
             require(window instanceof JDialog && window.isShowing(), "Review did not detach");
+            if (button(review, "Copy debug info").isEnabled()) {
+                button(review, "Copy debug info").doClick(0);
+                copiedFinding(review);
+            }
             window.dispatchEvent(new java.awt.event.WindowEvent(window, java.awt.event.WindowEvent.WINDOW_CLOSING));
             require(!review.isDialogShowing(), "Closing floating review should hide it");
             review.unfurlDialog();
@@ -1247,6 +1345,10 @@ public final class MissingHighwayGuiSmokeMain {
         press(new Robot(), reviewStroke("next", KeyEvent.VK_RIGHT));
         await("map Next selected a saved review area in the conflict-free session",
                 () -> rows(panel).getSelectedIndex() >= 0);
+        await("restarted scan has a copiable finding", () -> button(panel, "Copy debug info").isEnabled());
+        copyFinding(panel);
+        verifyReviewWindowPreferences();
+        passed(run, Check.RESTARTED_REVIEW_WINDOW_AND_CLIPBOARD);
 
         edt(() -> {
             MainApplication.getLayerManager().setActiveLayer(fixture.limited());

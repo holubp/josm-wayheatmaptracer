@@ -116,6 +116,11 @@ Paste the report into a private note to check the measurements and the way ID. A
 the trace briefly. A second parallel strip may also exist. If a single
 strip closely follows the mapped road throughout, treat it as a possible
 false alarm. The report includes coordinates and can include OSM identifiers.
+Use its original scan ID and row and part numbers to find the corresponding
+evidence in a private recording. Edits and filters can change the displayed
+finding while its original comparison stays the same. The closest comparison
+candidate may differ from the way that explained a stretch. The report marks
+unavailable measurements explicitly.
 
 ## Report a problem
 
