@@ -92,8 +92,23 @@ public final class ReviewScanEvidence implements AutoCloseable {
     public record Outcome(ScanState state, Failure failure, boolean committed, boolean evidenceWritten) { }
 
     record RoadMatch(long wayId, int segmentIndex, GeographicPoint point, double distanceMetres) { }
+    record BandProfile(double minimumCoreIntensity, double maximumCoreIntensity, double maximumFlankIntensity) { }
+    record ValleyProfile(double minimumIntensity, double lowThreshold, Double sampledLowSpanSourcePixels) { }
+    enum JunctionOutcome {
+        PAIR_REJECTED, TWO_COORDINATE_ARMS, UNKNOWN_ENDPOINT_IDENTITY, TWO_CONNECTED_ARMS,
+        PAIR_OUTSIDE_DIRECTION_GATE, AMBIGUOUS, UNIQUE
+    }
+    record JunctionCheck(JunctionOutcome outcome, int coordinateArms, Integer connectedArms,
+                         Integer alignedApproaches, Integer alignedDepartures, Integer alternativesTested,
+                         Integer matchingAlternativesAtLeast) { }
     record RidgeDetail(int originalEdge, ReviewArea.DecisionRule rule, OptionalDouble observedOverlapMetres,
-                       OptionalLong explainingWay, RoadMatch candidate) { }
+                       OptionalLong explainingWay, RoadMatch candidate, BandProfile band, ValleyProfile valley,
+                       JunctionCheck junction) {
+        RidgeDetail(int originalEdge, ReviewArea.DecisionRule rule, OptionalDouble observedOverlapMetres,
+                OptionalLong explainingWay, RoadMatch candidate) {
+            this(originalEdge, rule, observedOverlapMetres, explainingWay, candidate, null, null, null);
+        }
+    }
     private record DetailRow(long csvRow, RidgeDetail detail) { }
     record RidgeEdge(GeographicPoint from, GeographicPoint to, boolean direct, double edgeSupportedMetres,
                      String decision, double supportedMetres, RoadMatch road, RidgeDetail detail) {
@@ -403,9 +418,13 @@ public final class ReviewScanEvidence implements AutoCloseable {
     }
 
     private void write(String name, java.util.function.Consumer<JsonGenerator> content) {
+        write(name, limits.get(name), content);
+    }
+
+    private void write(String name, long byteLimit, java.util.function.Consumer<JsonGenerator> content) {
         Path staged = scratch.resolve(name);
         try {
-            try (var stream = new CappedOutput(Files.newOutputStream(staged), limits.get(name));
+            try (var stream = new CappedOutput(Files.newOutputStream(staged), byteLimit);
                     var json = Json.createGenerator(stream)) {
                 content.accept(json);
             }
@@ -420,6 +439,35 @@ public final class ReviewScanEvidence implements AutoCloseable {
             }
             clearTree(staged);
         }
+    }
+
+    private static void writeProfiles(JsonGenerator json, RidgeDetail detail) {
+        if (detail.band() != null) {
+            BandProfile band = detail.band();
+            json.writeStartObject("bandProfile").write("minimumCoreIntensity", band.minimumCoreIntensity())
+                    .write("maximumCoreIntensity", band.maximumCoreIntensity())
+                    .write("maximumFlankIntensity", band.maximumFlankIntensity()).writeEnd();
+        }
+        if (detail.valley() != null) {
+            ValleyProfile valley = detail.valley();
+            json.writeStartObject("valleyProfile").write("minimumIntensity", valley.minimumIntensity())
+                    .write("lowThreshold", valley.lowThreshold());
+            if (valley.sampledLowSpanSourcePixels() != null)
+                json.write("sampledLowSpanSourcePixels", valley.sampledLowSpanSourcePixels());
+            json.writeEnd();
+        }
+    }
+
+    private static void writeJunction(JsonGenerator json, JunctionCheck check) {
+        json.writeStartObject("junctionCheck").write("outcome", check.outcome().name())
+                .write("coordinateArms", check.coordinateArms());
+        if (check.connectedArms() != null) json.write("connectedArms", check.connectedArms());
+        if (check.alignedApproaches() != null) json.write("alignedApproaches", check.alignedApproaches());
+        if (check.alignedDepartures() != null) json.write("alignedDepartures", check.alignedDepartures());
+        if (check.alternativesTested() != null) json.write("alternativesTested", check.alternativesTested());
+        if (check.matchingAlternativesAtLeast() != null)
+            json.write("matchingAlternativesAtLeast", check.matchingAlternativesAtLeast());
+        json.writeEnd();
     }
 
     private static boolean exceededLimit(Throwable error) {
@@ -508,7 +556,7 @@ public final class ReviewScanEvidence implements AutoCloseable {
             if (nativeResult != null) result("detector-result.json", nativeResult, null);
             finishRidges();
             if (!ridgeDetails.isEmpty() || detailsTruncated) {
-                write(RIDGE_DETAILS, json -> {
+                write(RIDGE_DETAILS, Math.min(remainingRidgeBytes, limits.get(RIDGE_DETAILS)), json -> {
                     json.writeStartObject().write("schema", 1)
                             .write("scope", "recorded-classification-checks")
                             .write("truncated", detailsTruncated || ridgeTruncated || ridgeWriteFailed).writeStartArray("edges");
@@ -524,6 +572,8 @@ public final class ReviewScanEvidence implements AutoCloseable {
                                     .write("segment", candidate.segmentIndex()).write("offsetMetres", candidate.distanceMetres())
                                     .writeEnd();
                         }
+                        writeProfiles(json, detail);
+                        if (detail.junction() != null) writeJunction(json, detail.junction());
                         json.writeEnd();
                     }
                     json.writeEnd().writeEnd();

@@ -79,6 +79,47 @@ class ReviewScanEvidenceTest {
         }
     }
 
+    @Test void optionalRidgeDetailsShareTheLegacyCsvBudget() throws Exception {
+        var p = new GeographicPoint(.001, -.003);
+        var q = new GeographicPoint(.004, -.003);
+        var footprint = new Footprint(new Area(new Rectangle2D.Double(0, -.01, .01, .01)));
+        var area = new ReviewArea(footprint, List.of(new ReviewArea.SupportedPortion(
+                ReviewArea.Reason.MISSING_WAY, 30, List.of(p, q), footprint)));
+        var result = new ReviewScanResult(List.of(area), Map.of(Coverage.ASSESSED, footprint));
+        var detail = new ReviewScanEvidence.RidgeDetail(1, ReviewArea.DecisionRule.BROAD_ROAD_CORE,
+                java.util.OptionalDouble.of(9), java.util.OptionalLong.of(42), null,
+                new ReviewScanEvidence.BandProfile(.92, 1, .2), new ReviewScanEvidence.ValleyProfile(.1, .15, .75),
+                new ReviewScanEvidence.JunctionCheck(ReviewScanEvidence.JunctionOutcome.AMBIGUOUS, 3,
+                        3, 1, 2, 1, 1));
+        var row = new ReviewScanEvidence.RidgeEdge(p, q, true, 30, "SHADOWED", 30, null, detail);
+        Path full = directory.resolve("full-ridge-budget");
+        try (var evidence = new ReviewScanEvidence(full, new CancellationToken())) {
+            evidence.ridge(row);
+            evidence.nativeResult(result);
+        }
+        try (var reader = Json.createReader(Files.newInputStream(full.resolve("ridge-details.json")))) {
+            var edge = reader.readObject().getJsonArray("edges").getJsonObject(0);
+            assertEquals(.92, edge.getJsonObject("bandProfile").getJsonNumber("minimumCoreIntensity").doubleValue());
+            assertEquals(.75, edge.getJsonObject("valleyProfile").getJsonNumber("sampledLowSpanSourcePixels").doubleValue());
+            assertEquals(1, edge.getJsonObject("junctionCheck").getInt("matchingAlternativesAtLeast"));
+        }
+
+        long csvBytes = Files.size(full.resolve("ridges.csv"));
+        Path capped = directory.resolve("capped-ridge-budget");
+        try (var evidence = new ReviewScanEvidence(capped, new CancellationToken(), Map.of("ridges.csv", csvBytes))) {
+            evidence.ridge(row);
+            evidence.nativeResult(result);
+        }
+        assertEquals(-1, Files.mismatch(full.resolve("ridges.csv"), capped.resolve("ridges.csv")));
+        assertEquals(-1, Files.mismatch(full.resolve("detector-result.json"), capped.resolve("detector-result.json")));
+        assertFalse(Files.exists(capped.resolve("ridge-details.json")));
+        try (var reader = Json.createReader(Files.newInputStream(capped.resolve("artifact-status.json")))) {
+            var artifacts = reader.readObject().getJsonObject("artifacts");
+            assertEquals("complete", artifacts.getString("ridges.csv"));
+            assertEquals("omitted-byte-limit", artifacts.getString("ridge-details.json"));
+        }
+    }
+
     @Test void detailLimitsLeaveCompleteUnfilteredResultAndImageryManifest() throws Exception {
         Path published = directory.resolve("scan");
         var tile = new ManagedTileAddress("ride", "hot", 15, 16384, 16384);

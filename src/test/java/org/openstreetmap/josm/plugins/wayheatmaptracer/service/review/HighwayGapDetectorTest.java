@@ -778,6 +778,12 @@ class HighwayGapDetectorTest {
         var result = scene.scan(SIDE_BAND_OPTIONS);
         assertTrue(portions(result).isEmpty(), portions(result).toString());
         assertEquals(Optional.of(RidgeDecision.SHADOWED), scene.decision(result, 0, 12));
+        var recorded = new ArrayList<ReviewScanEvidence.RidgeEdge>();
+        scene.scan(SIDE_BAND_OPTIONS, new HighwayGapDetector(), recorded::add);
+        var proof = recorded.stream().filter(edge -> edge.decision().equals("SHADOWED"))
+                .map(ReviewScanEvidence.RidgeEdge::detail).filter(detail -> detail.band() != null).findFirst().orElseThrow();
+        assertTrue(proof.band().minimumCoreIntensity() > proof.band().maximumFlankIntensity());
+        assertTrue(proof.valley().sampledLowSpanSourcePixels() < 1);
     }
 
     @Test void weakSecondaryTraceWithAClearValleyIsStillMissingBesideABroadMappedTrace() {
@@ -989,6 +995,15 @@ class HighwayGapDetectorTest {
         assertMatchedShortTrace(fork, 7.287449);
         fork.roads.add(firstDeparture);
         assertUnmatchedStaircase(fork, CASE_OPTIONS);
+        var recorded = new ArrayList<ReviewScanEvidence.RidgeEdge>();
+        fork.scan(CASE_OPTIONS, new HighwayGapDetector(), recorded::add);
+        var ambiguity = recorded.stream().map(edge -> edge.detail().junction()).filter(java.util.Objects::nonNull)
+                .filter(check -> check.outcome() == ReviewScanEvidence.JunctionOutcome.AMBIGUOUS)
+                .findFirst().orElseThrow();
+        assertEquals(3, ambiguity.coordinateArms());
+        assertEquals(3, ambiguity.connectedArms());
+        assertTrue(ambiguity.alternativesTested() >= 1);
+        assertEquals(1, ambiguity.matchingAlternativesAtLeast());
 
         Scene bend = staircaseAtJoin(1);
         bend.road(10, -15, .5, .5, .5, 1, 2);
@@ -1144,7 +1159,11 @@ class HighwayGapDetectorTest {
             var band = HighwayGapDetector.class.getDeclaredMethod("sharedBandEdge", nestedType("RidgeEdge"),
                     roadType, nestedType("Raster"), Area.class, nestedType("ComparisonWork"));
             band.setAccessible(true);
-            assertTrue((boolean) band.invoke(null, edges.get(0), road, raster, area, work), "flat band evidence");
+            var profile = (ReviewScanEvidence.BandProfile) band.invoke(null, edges.get(0), road, raster, area, work);
+            assertNotNull(profile, "flat band evidence");
+            assertEquals(1, profile.minimumCoreIntensity(), 1e-12);
+            assertEquals(1, profile.maximumCoreIntensity(), 1e-12);
+            assertEquals(0, profile.maximumFlankIntensity(), 1e-12);
         }
         Class<?> evidence = nestedType("Evidence");
         Object labels = java.lang.reflect.Array.newInstance(evidence, total);
@@ -1391,6 +1410,39 @@ class HighwayGapDetectorTest {
             assertTrue(edges.stream().anyMatch(edge -> "MATCHED".equals(edge.decision()) && edge.road() != null
                     && edge.road().wayId() == 10));
         }
+    }
+
+    @Test void reportedCountsAndOffsetsUseTheSameCandidateObservations() throws Exception {
+        Class<?> point = nestedType("RidgePoint"), roadType = nestedType("Road"), hit = nestedType("RoadHit");
+        Object a = construct("RidgePoint", new Class<?>[] {nestedType("Pixel"), double.class, double.class,
+                double.class, double.class, double.class}, null, 0., 0., 1., 0., 1.);
+        Object b = construct("RidgePoint", new Class<?>[] {nestedType("Pixel"), double.class, double.class,
+                double.class, double.class, double.class}, null, 1., 0., 1., 0., 1.);
+        Object frame = construct("Frame", new Class<?>[] {int.class}, 0);
+        Object road = construct("Road", new Class<?>[] {HighwaySegment.class, nestedType("Frame")},
+                new HighwaySegment(21, 0, 0, 0, 1, 0), frame);
+        Class<?>[] hitTypes = {roadType, double.class, double.class, double.class, double.class, double.class};
+        Object explanatoryHit = construct("RoadHit", hitTypes, road, .5, 0., 1., 0., 1.);
+        Object offsetCandidate = construct("RoadHit", hitTypes, road, .5, 0., 1., 0., 9.);
+        Class<?>[] edgeTypes = {point, point, double.class, double.class, double.class, double.class,
+                double.class, double.class, boolean.class, hit, double.class, int.class, hit, nestedType("RoadProof")};
+        Object withCandidate = construct("RidgeEdge", edgeTypes,
+                a, b, .5, 0., 1., 0., 1., 1., true, explanatoryHit, .5, 1, offsetCandidate, null);
+        Object withoutCandidate = construct("RidgeEdge", edgeTypes,
+                a, b, .5, 0., 1., 0., 1., 1., true, explanatoryHit, .5, 2, null, null);
+        Object portion = construct("PendingPortion", new Class<?>[] {List.class, int.class, int.class, Reason.class,
+                double.class}, List.of(withCandidate, withoutCandidate), 0, 2, Reason.MISSING_WAY, 2.);
+        var method = nestedType("PendingPortion").getDeclaredMethod("comparison",
+                ReviewScanOptions.class, CancellationToken.class, int.class, int.class);
+        method.setAccessible(true);
+        var comparison = (ReviewArea.RoadComparison) method.invoke(portion,
+                new ReviewScanOptions(5, 7), new CancellationToken(), 1, 1);
+        assertEquals(2, comparison.direct());
+        assertEquals(1, comparison.compared());
+        assertEquals(0, comparison.withinTolerance());
+        assertEquals(9, comparison.closest().orElseThrow().distanceMetres());
+        assertEquals(9, comparison.decision().orElseThrow().maxOffsetMetres().orElseThrow());
+        assertTrue(comparison.decision().orElseThrow().outsideMetres().isEmpty());
     }
 
     @Test void groupedFindingsReceiveStableOneBasedSourceOrdinals() {
