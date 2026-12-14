@@ -1354,8 +1354,6 @@ public final class MissingHighwayGuiSmokeMain {
                 () -> rows(panel).getSelectedIndex() >= 0);
         await("restarted scan has a copiable finding", () -> button(panel, "Copy debug info").isEnabled());
         copyFinding(panel);
-        verifyReviewWindowPreferences();
-        passed(run, Check.RESTARTED_REVIEW_WINDOW_AND_CLIPBOARD);
 
         edt(() -> {
             MainApplication.getLayerManager().setActiveLayer(fixture.limited());
@@ -1392,6 +1390,8 @@ public final class MissingHighwayGuiSmokeMain {
         require(calls.get() == 0, "Cached prepare or local scan triggered transport after restart");
         require(edt(fixture::snapshot).equals(before), "Review changed OSM or Undo/Redo after restart");
         passed(run, Check.OSM_UNCHANGED_AFTER_RESTART);
+        verifyReviewWindowPreferences();
+        passed(run, Check.RESTARTED_REVIEW_WINDOW_AND_CLIPBOARD);
     }
 
     private static void answerImageryPrompt(String choice, boolean expected) throws Exception {
