@@ -13,6 +13,7 @@ import java.awt.geom.AffineTransform;
 import java.awt.geom.Area;
 import java.awt.geom.Line2D;
 import java.awt.geom.Path2D;
+import java.awt.geom.Point2D;
 import java.awt.geom.Rectangle2D;
 import java.awt.image.BufferedImage;
 import java.util.ArrayList;
@@ -21,6 +22,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.EnumMap;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -68,6 +70,9 @@ public final class HighwayGapDetector {
     private static final double MAX_VERTEX_GAP_METRES = 2;
     private static final double MIN_COMPARISON_OVERLAP_METRES = 6;
     private static final double MIN_GROUP_OVERLAP_METRES = 8;
+    private static final double FINDING_DIRECTION = Math.cos(Math.toRadians(30));
+    private static final double MAX_DIRECTIONAL_FINDING_METRES = 20;
+    private static final double MAX_DIRECTIONAL_OFFSET_METRES = 3.5;
     private static final double GROUP_DIRECTION = Math.cos(Math.toRadians(18));
     private static final double BROAD_CORE_HALF_WIDTH_METRES = 1.5;
     private static final double BROAD_CORE_FLAT_FRACTION = .90;
@@ -185,7 +190,6 @@ public final class HighwayGapDetector {
             List<ReviewArea> results = compare(paths, roads, raster, coverage, input.options(), token, progress,
                     maximumPortions, work, view);
             progress.update(95, 95, 0, 1);
-            results = groupAreas(results, frame, coverage.assessed, work);
             if (coverage.notes.capacityExcluded != null) {
                 coverage.exclude(CAPACITY, coverage.notes.capacityExcluded);
             }
@@ -1049,6 +1053,30 @@ public final class HighwayGapDetector {
             }
         }
 
+        List<Road> nearbyRoads(double x, double y, double radius) {
+            var matches = new ArrayList<Road>();
+            nearbyRoads(root, x, y, radius, matches);
+            return matches;
+        }
+
+        private void nearbyRoads(RoadNode node, double x, double y, double radius, List<Road> matches) {
+            if (node == null) return;
+            work.visit();
+            if (x + radius < node.left || x - radius > node.right
+                    || y + radius < node.top || y - radius > node.bottom) return;
+            if (node.first != null) {
+                nearbyRoads(node.first, x, y, radius, matches);
+                nearbyRoads(node.second, x, y, radius, matches);
+                return;
+            }
+            for (int i = node.start; i < node.end; i++) {
+                work.visit();
+                Road road = roads[i];
+                RoadHit hit = road.hit(x, y, road.dx / road.length, road.dy / road.length, 0);
+                if (hit != null && hit.distance <= radius) matches.add(road);
+            }
+        }
+
         // Include oblique and endpoint-only alternatives: a directional match alone
         // cannot establish that the broad band contains no branch.
         boolean hasNearbyAlternative(RidgeEdge edge, Road witness, double radius) {
@@ -1438,9 +1466,8 @@ public final class HighwayGapDetector {
             retain = budget.retained();
             coverage.notes.capacityExcluded = budget.excluded();
         }
-        recordRuns(shortRuns, coverage.notes, token);
-        recordRuns(runs, coverage.notes, token);
         List<ReviewArea> areas = new ArrayList<>();
+        Map<SupportedPortion, PendingPortion> unclipped = new IdentityHashMap<>();
         for (int i = 0; i < pending.size(); i++) {
             check(token);
             if (retain != null && !retain[i]) continue;
@@ -1448,13 +1475,151 @@ public final class HighwayGapDetector {
             for (PendingPortion portion : pending.get(i).portions) {
                 GeographicShape geometry = shape(portion.edges, portion.start, portion.end,
                         raster.frame, BasicStroke.CAP_ROUND);
-                geometry.footprint.intersect(coverage.assessed);
-                portions.add(new SupportedPortion(portion.reason, portion.length, geometry.points,
-                        new Footprint(geometry.footprint), java.util.Optional.of(portion.comparison(options, token))));
+                Area clipped = new Area(geometry.footprint);
+                clipped.intersect(coverage.assessed);
+                var supported = new SupportedPortion(portion.reason, portion.length, geometry.points,
+                        new Footprint(clipped), Optional.of(portion.comparison(options, token)));
+                portions.add(supported);
+                if (pending.get(i).portions.size() == 1 && portion.reason == Reason.MISSING_WAY
+                        && (coverage.assessed.contains(geometry.footprint.getBounds2D())
+                            || clipped.equals(geometry.footprint))) {
+                    unclipped.put(supported, portion);
+                }
             }
             areas.add(area(portions));
         }
-        return areas;
+        List<ReviewArea> grouped = groupAreas(areas, raster.frame, coverage.assessed, work);
+        Map<List<RidgeEdge>, Map<Integer, Integer>> recovered = new IdentityHashMap<>();
+        List<ReviewArea> findings = new ArrayList<>();
+        for (ReviewArea row : grouped) {
+            check(token);
+            SupportedPortion supported = row.portions().get(0);
+            PendingPortion part = row.portions().size() == 1 ? unclipped.get(supported) : null;
+            Optional<Road> road = part == null ? Optional.empty()
+                    : findingAxes(supported, part, raster.frame, work)
+                            .flatMap(axes -> directionalMatch(part, axes, roads, raster, coverage.assessed, options));
+            if (road.isEmpty()) {
+                findings.add(row);
+                continue;
+            }
+            Road witness = road.get();
+            for (int i = part.start; i < part.end; i++) {
+                work.visit();
+                RidgeEdge edge = part.edges.get(i);
+                part.edges.set(i, edge.withRoad(witness.hit(edge.x, edge.y, witness.dx / witness.length,
+                        witness.dy / witness.length, 0)));
+            }
+            recovered.computeIfAbsent(part.edges, key -> new HashMap<>()).put(part.start, part.end);
+        }
+        runs.replaceAll(run -> {
+            check(token);
+            var ranges = recovered.get(run.edges);
+            return ranges != null && Objects.equals(ranges.get(run.start), run.end)
+                    ? new MeasuredRun(run.edges, run.start, run.end, RidgeDecision.MATCHED, run.length) : run;
+        });
+        recordRuns(shortRuns, coverage.notes, token);
+        recordRuns(runs, coverage.notes, token);
+        return findings;
+    }
+
+    private static Optional<FindingGeometry.Axes> findingAxes(SupportedPortion supported, PendingPortion part,
+            Frame frame, ComparisonWork work) {
+        RidgePoint first = part.edges.get(part.start).a;
+        if (part.edges.get(part.end - 1).b == first || part.edges.get(0).a == part.edges.get(part.edges.size() - 1).b) {
+            return Optional.empty();
+        }
+        double length = 0;
+        for (int i = part.start; i < part.end; i++) {
+            work.visit();
+            length += part.edges.get(i).length();
+            if (!(length <= MAX_DIRECTIONAL_FINDING_METRES)) return Optional.empty();
+        }
+        GeographicPoint origin = supported.points().get(0);
+        double x = frame.size() / 360 * frame.pitch(first.y);
+        double y = x / Math.cos(Math.toRadians(origin.lat()));
+        // Use the physical source pitch and raster axis directions near the finding.
+        AffineTransform metric = new AffineTransform(x, 0, 0, -y, -x * origin.lon(), y * origin.lat());
+        var points = new ArrayList<Point2D.Double>(supported.points().size());
+        for (GeographicPoint point : supported.points()) {
+            var local = new Point2D.Double();
+            metric.transform(new Point2D.Double(point.lon(), point.lat()), local);
+            points.add(local);
+        }
+        return FindingGeometry.measure(supported.footprint().area().createTransformedArea(metric), points);
+    }
+
+    private static Optional<Road> directionalMatch(PendingPortion part, FindingGeometry.Axes axes, RoadIndex roads,
+            Raster raster, Area assessed, ReviewScanOptions options) {
+        if (axes.length() / axes.width() < 2.5 || axes.chordFraction() < .80) return Optional.empty();
+        RidgeEdge first = part.edges.get(part.start);
+        RidgePoint last = part.edges.get(part.end - 1).b;
+        double limit = Math.min(options.highwayToleranceMetres() / 2, MAX_DIRECTIONAL_OFFSET_METRES);
+        Road best = null;
+        double bestOffset = Double.POSITIVE_INFINITY;
+        boolean tied = false;
+        for (Road road : roads.nearbyRoads(first.a.x, first.a.y, limit / first.pitch)) {
+            if (Math.abs(axes.ux() * road.dx + axes.uy() * road.dy) < FINDING_DIRECTION * road.length) continue;
+            double offset = directionalOffset(part, road, last, limit, roads.work);
+            if (!Double.isFinite(offset)) continue;
+            if (Math.abs(offset - bestOffset) <= 1e-8) tied = true;
+            else if (offset < bestOffset) {
+                best = road;
+                bestOffset = offset;
+                tied = false;
+            }
+        }
+        if (best == null || tied) return Optional.empty();
+        for (int i = part.start; i < part.end; i++) {
+            roads.work.visit();
+            RidgeEdge edge = part.edges.get(i);
+            if (edge.road != null && edge.road.road != best
+                    || roads.hasNearbyAlternative(edge, best, options.highwayToleranceMetres() / edge.pitch)
+                    || !directionalStripAssessed(edge, best, raster, assessed)
+                    || edge.direct && !sharedBandEdge(edge, best, raster, assessed, roads.work)) {
+                return Optional.empty();
+            }
+        }
+        return Optional.of(best);
+    }
+
+    private static double directionalOffset(PendingPortion part, Road road, RidgePoint last, double limit,
+            ComparisonWork work) {
+        RidgeEdge first = part.edges.get(part.start);
+        double progress = (road.position(last.x, last.y) - road.position(first.a.x, first.a.y)) * road.length;
+        if (!(Math.abs(progress) * first.pitch >= MIN_COMPARISON_OVERLAP_METRES)) return Double.NaN;
+        double direction = Math.signum(progress);
+        double low = 0, high = 0, maxOffset = 0;
+        boolean observedContact = false;
+        for (int i = part.start; i < part.end; i++) {
+            work.visit();
+            RidgeEdge edge = part.edges.get(i);
+            double a = road.position(edge.a.x, edge.a.y), b = road.position(edge.b.x, edge.b.y);
+            if (!(a >= 0 && a <= 1 && b >= 0 && b <= 1) || direction * (b - a) * road.length < -1e-8) {
+                return Double.NaN;
+            }
+            double from = road.lateralDistance(edge.a.x, edge.a.y);
+            double to = road.lateralDistance(edge.b.x, edge.b.y);
+            low = Math.min(low, Math.min(from, to));
+            high = Math.max(high, Math.max(from, to));
+            maxOffset = Math.max(maxOffset, Math.max(Math.abs(from), Math.abs(to)) * edge.pitch);
+            observedContact |= edge.direct && (Math.min(from, to) <= 0 && Math.max(from, to) >= 0);
+        }
+        return observedContact && Math.min(-low, high) <= .5 && maxOffset <= limit ? maxOffset : Double.NaN;
+    }
+
+    private static boolean directionalStripAssessed(RidgeEdge edge, Road road, Raster raster, Area assessed) {
+        double a = road.position(edge.a.x, edge.a.y), b = road.position(edge.b.x, edge.b.y);
+        double ax = road.ax + a * road.dx, ay = road.ay + a * road.dy;
+        double bx = road.ax + b * road.dx, by = road.ay + b * road.dy;
+        double margin = PROFILE_METRES / edge.pitch;
+        double marginX = Math.abs(road.dy) / road.length * margin;
+        double marginY = Math.abs(road.dx) / road.length * margin;
+        double west = Math.min(Math.min(ax, bx), Math.min(edge.a.x, edge.b.x)) - marginX;
+        double east = Math.max(Math.max(ax, bx), Math.max(edge.a.x, edge.b.x)) + marginX;
+        double north = Math.min(Math.min(ay, by), Math.min(edge.a.y, edge.b.y)) - marginY;
+        double south = Math.max(Math.max(ay, by), Math.max(edge.a.y, edge.b.y)) + marginY;
+        return raster.frame.containsSegment(raster.available, west, north, east, south)
+                && raster.frame.containsSegment(assessed, west, north, east, south);
     }
 
     // The overlap test runs before reporting. A short mapped arc straddling
