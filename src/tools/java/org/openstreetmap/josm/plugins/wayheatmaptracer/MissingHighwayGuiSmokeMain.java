@@ -516,7 +516,7 @@ public final class MissingHighwayGuiSmokeMain {
                             Optional.of(beforeRescan), Optional.of(afterRescan));
                     passed(run, Check.LIVE_NAVIGATION_MARKS_AND_RESCAN);
                     passed(run, Check.LIVE_SCAN_WITHOUT_REQUESTS);
-                    assertLiveSensitivity(run, api, panel);
+                    assertLiveSensitivity(run, api, panel, imagery, map);
                     assertNarrowLiveCoverage(imagery, map, panel);
                     assertRevokedLiveCoverage(api, imagery, map, panel);
                 }
@@ -552,7 +552,8 @@ public final class MissingHighwayGuiSmokeMain {
         }
     }
 
-    private static void assertLiveSensitivity(Path run, LiveMapApi api, HighwayReviewDialog panel) throws Exception {
+    private static void assertLiveSensitivity(Path run, LiveMapApi api, HighwayReviewDialog panel,
+            ManagedHeatmapLayer imagery, MapView map) throws Exception {
         var before = liveQueries(api);
         edt(() -> {
             button(panel, "Settings & details").doClick(0);
@@ -575,8 +576,10 @@ public final class MissingHighwayGuiSmokeMain {
         });
         await("sensitivity update requests a new manual scan",
                 () -> hasLabel(panel, "Scan settings changed") && !button(panel, "Cancel scan").isEnabled());
+        click(panel, "Back to findings");
+        // Labelling the retained finding can centre its row. Return to the verified fixture viewport.
+        settleLiveDisplay(imagery, map);
         edt(() -> {
-            button(panel, "Back to findings").doClick(0);
             button(panel, "Scan this view").doClick(0);
             require(button(panel, "Cancel scan").isEnabled(), "Faint sensitivity manual scan did not start");
             return null;
