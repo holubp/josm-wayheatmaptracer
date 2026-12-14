@@ -162,7 +162,8 @@ final class ReviewFieldRecorder {
         var choices = new JComboBox<>(new String[]{"Existing highway is close enough", "Existing highway needs moving",
                 "A way is missing", "Other false detection"});
         var ways = active.dataset.getSelectedWays();
-        Long id = ways.size() == 1 ? ways.iterator().next().getUniqueId() : null;
+        var selectedWay = ways.size() == 1 ? ways.iterator().next() : null;
+        Long id = selectedWay == null ? null : selectedWay.getUniqueId();
         var link = new JCheckBox(id == null ? "Select one OSM way to link it (optional)" : "Link selected OSM way " + id);
         link.setEnabled(id != null);
         var r = active;
@@ -172,6 +173,15 @@ final class ReviewFieldRecorder {
                 "Label finding for debug ZIP", JOptionPane.OK_CANCEL_OPTION) != JOptionPane.OK_OPTION) return;
         if (r != active || !sameLayer() || view != state.get() || r.session.publishedScanId() != scanId
                 || state.get().stale() || !selected.equals(state.get().selectedRows())) return;
+        if (link.isSelected()) {
+            var currentWays = r.dataset.getSelectedWays();
+            if (selectedWay == null || currentWays.size() != 1 || currentWays.iterator().next() != selectedWay
+                    || selectedWay.isDeleted() || selectedWay.getDataSet() != r.dataset || selectedWay.getUniqueId() != id) {
+                notice = "The selected OSM way changed. Select it again before labelling.";
+                refresh();
+                return;
+            }
+        }
         try {
             r.session.label(selected, ReviewDebugSession.Label.values()[choices.getSelectedIndex()], link.isSelected() ? id : null);
             notice = "Assessment recorded for " + selected.size() + " selected finding(s).";

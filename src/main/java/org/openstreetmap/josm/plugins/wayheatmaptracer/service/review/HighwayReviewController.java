@@ -306,10 +306,16 @@ public final class HighwayReviewController implements AutoCloseable {
     }
 
     public Optional<String> findingReport(AreaKey key) {
+        return findingReport(key, false);
+    }
+
+    /** The host can keep a completed scan interactive while its current source differs. */
+    public Optional<String> findingReport(AreaKey key, boolean retainedSourceChanged) {
         if (closed || current != null || published == null || view.selectedRows().size() != 1) return Optional.empty();
         Row selected = view.selectedRows().get(0);
         if (!selected.key().equals(key) || selected.portions().isEmpty()) return Optional.empty();
-        return Optional.of(ReviewFindingReport.format(selected, published.context(), published.state(), stale, published.attempt().identity()));
+        return Optional.of(ReviewFindingReport.format(selected, published.context(), published.state(),
+                stale || retainedSourceChanged, published.attempt().identity()));
     }
 
     public String explainAt(double lon, double lat) {

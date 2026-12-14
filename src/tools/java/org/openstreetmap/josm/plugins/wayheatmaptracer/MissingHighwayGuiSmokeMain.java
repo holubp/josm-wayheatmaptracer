@@ -988,6 +988,7 @@ public final class MissingHighwayGuiSmokeMain {
         edt(() -> { dataset.setSelected(dataset.getWays().iterator().next()); return null; });
         click(panel, "Settings & details");
         labelFinding(panel, 0, true, JOptionPane.OK_OPTION);
+        labelFinding(panel, 0, true, JOptionPane.OK_OPTION, () -> dataset.setSelected(List.of()));
         labelFinding(panel, 1, false, JOptionPane.OK_OPTION);
         labelFinding(panel, 3, false, JOptionPane.CANCEL_OPTION);
         click(panel, "Back to findings");
@@ -1015,6 +1016,11 @@ public final class MissingHighwayGuiSmokeMain {
     }
 
     private static void labelFinding(HighwayReviewDialog panel, int verdict, boolean linkWay, int answer) throws Exception {
+        labelFinding(panel, verdict, linkWay, answer, () -> { });
+    }
+
+    private static void labelFinding(HighwayReviewDialog panel, int verdict, boolean linkWay, int answer,
+            Runnable beforeAnswer) throws Exception {
         await("label action enabled", () -> button(panel, "Label selected finding…").isEnabled());
         SwingUtilities.invokeLater(() -> button(panel, "Label selected finding…").doClick(0));
         await("field label dialog", () -> showingDialog("Label finding for debug ZIP").isPresent());
@@ -1026,6 +1032,7 @@ public final class MissingHighwayGuiSmokeMain {
                 require(link.isEnabled() && link.getText().startsWith("Link selected OSM way"), "OSM link unavailable");
                 link.setSelected(true);
             }
+            beforeAnswer.run();
             descendants(dialog, JOptionPane.class).get(0).setValue(answer);
             return null;
         });

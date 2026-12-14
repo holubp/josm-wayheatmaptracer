@@ -349,13 +349,17 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
         return !imagery.isVisible() || imagery.getOpacity() <= 0;
     }
 
+    private boolean retainedReviewOsmChanged() {
+        return scanBinding != null
+                && controller.retainedLiveReview().filter(previous -> previous.osmRevision() != revision).isPresent();
+    }
+
     private void updateLiveControls() {
         String notice = liveNotice;
         if (notice.isEmpty() && reviewLayerHidden()) {
             notice = tr("Show a managed Strava heatmap layer before scanning.");
         }
-        if (scanBinding != null && verification == null && !controller.view().actions().canCancelScan()
-                && controller.retainedLiveReview().filter(previous -> previous.osmRevision() != revision).isPresent()) {
+        if (verification == null && !controller.view().actions().canCancelScan() && retainedReviewOsmChanged()) {
             notice = tr("OSM data changed. Showing previous findings. Scan this view to update.")
                     + (notice.isEmpty() ? "" : " " + notice);
         }
@@ -800,7 +804,8 @@ final class HighwayReviewHost implements AutoCloseable, HighwayReviewDialog.Oper
     }
     @Override public void debugFinding(AreaKey key) {
         if (closed || !currentSelectionUnchanged()) return;
-        controller.findingReport(key).ifPresent(report ->
+        boolean retainedSourceChanged = liveMode && (retainedReviewOsmChanged() || reviewLayerHidden());
+        controller.findingReport(key, retainedSourceChanged).ifPresent(report ->
                 dialog.copyFindingReport("WayHeatmapTracer " + pluginVersion + "\n" + report));
     }
     @Override public void refreshHighlightRows(List<Row> rows) { highlight.refreshRows(rows); }

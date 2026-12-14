@@ -2615,12 +2615,10 @@ public final class HighwayGapDetector {
                 if (!java.util.Objects.equals(proof, edge.proof)) proof = null;
                 if (!edge.direct) continue;
                 direct++;
-                if (edge.road != null) {
-                    compared++;
-                    if (edge.withinTolerance(options)) within++;
-                }
                 if (edge.candidate == null) continue;
+                compared++;
                 double offset = edge.candidate.distance * edge.pitch;
+                if (offset <= options.highwayToleranceMetres()) within++;
                 if (offset < minOffset) closest = edge;
                 minOffset = Math.min(minOffset, offset);
                 maxOffset = Math.max(maxOffset, offset);

@@ -284,9 +284,14 @@ class HighwayReviewControllerTest {
         controller.requestScan();
         runWorker();
         var row = controller.view().rows().get(0);
-        String report = ReviewFindingReport.format(row, context(layer, SOURCE, DOWNLOAD, 1), ScanState.COMPLETE, true);
-        assertTrue(report.contains("Original scan"));
+        controller.select(row.key());
+        String original = controller.findingReport(row.key()).orElseThrow();
+        String report = controller.findingReport(row.key(), true).orElseThrow();
+        assertTrue(report.contains("Original scan: result is stale"));
         assertTrue(report.contains("tolerance=8.0 m"));
+        assertEquals(original.lines().filter(line -> line.startsWith("Original scan ID:")).findFirst(),
+                report.lines().filter(line -> line.startsWith("Original scan ID:")).findFirst());
+        assertFalse(controller.view().stale());
         assertFalse(report.contains("\\"));
     }
 
