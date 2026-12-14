@@ -2,13 +2,13 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Reduce false missing-way and deviation reports in ordinary scans, preserve genuine paths and prepare a verified 0.23.4 candidate while retaining the published 0.23.3 release.
+**Goal:** Reduce false missing-way and deviation reports in ordinary scans, preserve genuine paths and publish a verified stable 0.23.4 release while retaining the published 0.23.3 release.
 
 **Architecture:** Keep the existing ridge extractor and frozen comparison input. Test road continuity and junctions on observed edges, then check directionality only on eligible, provisionally grouped rows. Publish one set of decisions to the map, list, point explanation and recording. Compare each change with the frozen baseline before combining it.
 
 **Tech Stack:** Java 17, JOSM 19555, Gradle 9.4.1, JUnit 5, Java2D, Python 3 and the existing private offline replay tools.
 
-**Spec:** [Approved design at 844b6d6](../specs/2026-12-13-missing-highway-review-matching-and-tuning-design.md). Read both documents. The maintainer subsequently chose **0.23.4**. The approved design is unchanged. Publication remains on hold.
+**Spec:** [Approved design at 844b6d6](../specs/2026-12-13-missing-highway-review-matching-and-tuning-design.md). Read both documents. The maintainer subsequently chose **0.23.4**. The approved design is unchanged. The maintainer subsequently authorised extending this plan through publication.
 
 ## Global Constraints
 
@@ -18,7 +18,7 @@
 - Ground distances in metres, native source pixels for resolution, unsigned direction modulo 180°. Gaps add no support. Preserve unknown, partial, capacity and cancellation semantics. Keep 1,000 portions, 120,000 centres, 200,000 roads, 12 million road visits and recording limits. Charge new spatial work to the existing budget.
 - Never commit captures, field IDs, hashes of private data, coordinates, labels, credentials, replay outputs or host-specific paths. Read private inputs in place. Put all scratch writes on internal storage. Only generated or approved public cases go to CI.
 - Preserve all 117 accepted rows including 120 portions. Clear all 39 confirmed errors as the overall target. Nine already clear locally. Account separately for three alignment cases and retain the one unconfirmed comparison unchanged. Never use a location, label, identifier or list order to make a detector decision. Do not equate fewer rows with success.
-- One source writer at a time. Parallelise read-only scoring of frozen builds and independent generated controls. Run a single Gradle test process at a time locally. Keep a single private ledger of revision, JAR hash, commands, results, unresolved cases and next step. Do not publish from this plan.
+- One source writer at a time. Parallelise read-only scoring of frozen builds and independent generated controls. Run a single Gradle test process at a time locally. Keep a single private ledger of revision, JAR hash, commands, results, unresolved cases and next step.
 
 ## Review Focus
 
@@ -244,7 +244,7 @@ review_commit "Keep scan decisions and assessment history traceable from copied 
 
 **Files:** Prepare `gradle.properties`, `release-notes/0.23.4.md`, `USER-GUIDE.md`, `SETTINGS.md`, `TROUBLESHOOTING.md` and `README.md` where applicable. Use existing `.github/workflows/build.yml`, `scripts/ci/rc-qualification.py` and `scripts/run-validation.py` unchanged.
 
-**Interfaces:** Task 1 comparison command, Task 5 trial table, Task 6 headed smoke. Produce a private qualification receipt tied to one commit and one JAR digest. No public release operation in this plan.
+**Interfaces:** Task 1 comparison command, Task 5 trial table, Task 6 headed smoke. Produce a private qualification receipt tied to one commit and one JAR digest.
 
 - [ ] **7.1 Audit the combined result.** Run `git diff --check v0.23.3 HEAD`, inspect every change from the tag and verify all controls in the spec. Record any unqualified rules separately. Compare the original and final list by cause, including row splits, mergers, new alerts and reclassifications. Do not extrapolate whole-map true negatives or missed ways from a review of returned results. Any lost genuine finding, unexplained coverage change, broken workflow or silently dropped evidence blocks qualification. Leave partial successes on the development branch. Do not claim all false alarms resolved until all 39 are accounted for as resolved.
 - [ ] **7.2 Check release identity before changing metadata.** `test "$(git rev-parse 'v0.23.3^{}')" = eb53522a440ac6a852f23cd9315f7d31087ffbd7` must succeed. Verify the untouched 0.23.3 JAR SHA-256 from the private receipt. `grep -Fx 'version=0.23.4' gradle.properties` should fail before preparation. Check for an existing 0.23.4 tag or release before reserving that name.
@@ -263,4 +263,6 @@ git status --short --branch
 ```
 
 - [ ] **7.5 Replay the candidate** with Task 1.5 `current`, `bridge` and `all` and the frozen held-out assessment when available. Run one independent completion review on the combined delta. A failed trial must not erase the nine existing fixes. Report how many false alerts remain by cause, what happened to the three alignment rows and whether all positives remain. Record any field evidence still needed.
-- [ ] **7.6 Stop at the release decision.** No pushes, tags, replacement assets or GitHub releases without the maintainer lifting the hold. Once authorised separately, use the existing `codex/rc-qualification-0.23.4` candidate route and full public checks. Repeat private qualification locally on the exact downloaded candidate. Verify the qualification receipt with `GITHUB_REF_NAME=v0.23.4 python3 scripts/ci/rc-qualification.py verify-tag "$qualified" "$run" "$attempt"` from the exact clean commit. Only that qualified artifact can be proposed for `v0.23.4`. Preserve the existing stable-tag rebuild, download, clean install and update checks. Never upload private evidence.
+- [ ] **7.6 Qualify the exact candidate on GitHub.** Confirm the remote version is unused, audit the full source delta and push the frozen commit to `codex/rc-qualification-0.23.4`. Start the existing parallel public Build qualification while local private verification continues. Require all candidate checks, including the full sharded JUnit suite, the headed checks and the existing Legacy timing gates. The successful exact-commit JUnit shards satisfy the broad Java test gate. Download the qualified JAR and evidence, and run `GITHUB_SHA="$sha" GITHUB_REF_NAME=v0.23.4 python3 scripts/ci/rc-qualification.py verify-tag "$qualified" "$run" "$attempt"` from the exact clean commit. Repeat private qualification locally on the exact downloaded JAR. Keep private captures, labels and replay outputs local.
+- [ ] **7.7 Publish the stable release.** After all public and private qualification passes, create and push the annotated `v0.23.4` tag on the qualified commit. Verify the remote tag's peeled commit and keep the previous stable release intact. Publish a non-draft, non-prerelease GitHub release with the qualified `wayheatmaptracer.jar` and committed release notes. The stable-tag rebuild can run alongside public asset verification, following the approved stable release order. Never move a conflicting tag or replace an existing release asset.
+- [ ] **7.8 Verify distribution.** Download the published JAR into a fresh directory, compare its bytes to the qualified artifact and verify version and JOSM compatibility metadata. Verify the stable-tag rebuild and its JAR digest. Fast-forward the public default branch only after checking ancestry, and verify clean JOSM installation and the update from 0.23.3 through the published plugin source. Record the exact commit, candidate and tag runs, digests, public download URL, install/update results and known residuals in the release receipt.
