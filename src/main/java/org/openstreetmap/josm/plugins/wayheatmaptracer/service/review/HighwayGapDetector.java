@@ -1564,8 +1564,8 @@ public final class HighwayGapDetector {
             } else if (overlap < MIN_COMPARISON_OVERLAP_METRES) {
                 boolean shadowed = i == 0 && end == edges.size() && shortRoadShadow(edges, raster, options, token);
                 Arrays.fill(labels, i, end, shadowed ? Evidence.SHADOWED : Evidence.MISSING);
-                setProof(edges, i, end, shadowed ? new RoadProof(SHORT_ROAD_SHADOW, wayId(first.road), OptionalDouble.empty())
-                        : new RoadProof(INSUFFICIENT_ROAD_OVERLAP, OptionalLong.empty(), overlap), token);
+                if (!shadowed) setProof(edges, i, end,
+                        new RoadProof(INSUFFICIENT_ROAD_OVERLAP, OptionalLong.empty(), overlap), token);
             } else {
                 classifyAlongRoad(edges, labels, i, end, raster, options, token);
             }
@@ -1590,11 +1590,14 @@ public final class HighwayGapDetector {
 
         double direction = Math.signum(end - start);
         double minimumCore = MIN_PEAK;
+        var observations = new ArrayList<OnRoad>(edges.size());
         for (RidgeEdge edge : edges) {
             check(token);
             if (!edge.direct || edge.road.road != road
-                    || direction * (edge.dx * road.dx + edge.dy * road.dy) < ROAD_DIRECTION * road.length
-                    || onRoad(edge, raster, options).evidence != Evidence.SHADOWED) return false;
+                    || direction * (edge.dx * road.dx + edge.dy * road.dy) < ROAD_DIRECTION * road.length) return false;
+            OnRoad observation = onRoad(edge, raster, options);
+            if (observation.evidence != Evidence.SHADOWED) return false;
+            observations.add(observation);
             minimumCore = Math.max(minimumCore, BROAD_CORE_DOMINANCE * Math.max(edge.a.strength, edge.b.strength));
         }
 
@@ -1606,6 +1609,13 @@ public final class HighwayGapDetector {
         for (int i = 0; i <= steps; i++) {
             double value = raster.sample(x + dx * i / steps, y + dy * i / steps);
             if (!Double.isFinite(value) || value < minimumCore) return false;
+        }
+        OptionalLong explainingWay = wayId(first.road);
+        for (int i = 0; i < edges.size(); i++) {
+            if ((i & 255) == 0) check(token);
+            OnRoad observation = observations.get(i);
+            edges.set(i, edges.get(i).withProof(new RoadProof(SHORT_ROAD_SHADOW, explainingWay, OptionalDouble.empty(),
+                    observation.band, observation.valley, null)));
         }
         return true;
     }

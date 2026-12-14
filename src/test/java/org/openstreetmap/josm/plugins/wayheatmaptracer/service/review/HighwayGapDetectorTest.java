@@ -720,9 +720,22 @@ class HighwayGapDetectorTest {
             scene.broadRidge(-35, 35, 3.8, 11.6);
             assertEquals(Optional.of(RidgeDecision.MISSING), scene.decision(scene.scan(CASE_OPTIONS), 0, 12));
             scene.road(1, -40 * direction, 0, 40 * direction, 0);
-            var result = scene.scan(CASE_OPTIONS);
+            var recorded = new ArrayList<ReviewScanEvidence.RidgeEdge>();
+            var result = scene.scan(CASE_OPTIONS, new HighwayGapDetector(), recorded::add);
             assertEquals(Optional.of(RidgeDecision.SHADOWED), scene.decision(result, 0, 12));
             assertTrue(portions(result).isEmpty());
+            var shadows = recorded.stream().filter(edge -> edge.detail().rule() == ReviewArea.DecisionRule.SHORT_ROAD_SHADOW)
+                    .toList();
+            assertFalse(shadows.isEmpty());
+            for (var edge : shadows) {
+                assertEquals("SHADOWED", edge.decision());
+                var detail = edge.detail();
+                assertEquals(1, detail.explainingWay().orElseThrow());
+                assertNotNull(detail.band());
+                assertNotNull(detail.valley());
+                assertTrue(detail.band().minimumCoreIntensity() > detail.band().maximumFlankIntensity());
+                assertTrue(detail.valley().sampledLowSpanSourcePixels() < 1);
+            }
         }
     }
 
