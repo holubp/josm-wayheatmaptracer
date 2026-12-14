@@ -19,10 +19,10 @@ Use **JOSM 19555 or newer** with **Java 17 or newer**.
 3. Confirm the changes, restart JOSM and check the version in **Plugins**.
 
 If WayHeatmapTracer is absent from the list, close JOSM and put
-[wayheatmaptracer.jar](https://github.com/holubp/josm-wayheatmaptracer/releases/download/v0.23.3/wayheatmaptracer.jar)
+[wayheatmaptracer.jar](https://github.com/holubp/josm-wayheatmaptracer/releases/download/v0.23.4/wayheatmaptracer.jar)
 in the `plugins` folder of your [JOSM user data directory](https://josm.openstreetmap.de/wiki/Help/Preferences#JOSMpreferencedatacachedirectories).
 Keep the file name unchanged. Start JOSM, enable the plugin in **Preferences → Plugins**
-and restart if prompted. See the [0.23.3 release notes](release-notes/0.23.3.md).
+and restart if prompted. See the [0.23.4 release notes](release-notes/0.23.4.md).
 
 ## Try it
 

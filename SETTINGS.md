@@ -179,7 +179,9 @@ Length follows bends. For example, two supported stretches of 6 m and
 5 m on the same linked line contribute 11 m, even if they curve. A small
 gap may be bridged but adds no length. Separate traces do not add together.
 On a loop, one stretch can continue past the scanner’s starting point.
-A crossing, a weak patch or incomplete coverage may split it.
+A crossing, a weak patch or incomplete coverage may split it. The 5 m setting
+can reveal short connections, but also produces more alerts to inspect; test
+it in a familiar area before relying on it.
 
 A single trace 3 m beside a track and following its direction should
 usually count as mapped at 7 m tolerance. A path crossing the track can

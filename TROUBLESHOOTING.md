@@ -120,7 +120,8 @@ Use its original scan ID and row and part numbers to find the corresponding
 evidence in a private recording. Edits and filters can change the displayed
 finding while its original comparison stays the same. The closest comparison
 candidate may differ from the way that explained a stretch. The report marks
-unavailable measurements explicitly.
+unavailable measurements explicitly. Recordings retain scan references, available
+measurements and review labels within the existing recording size limit.
 
 ## Report a problem
 

@@ -204,8 +204,9 @@ yourself in JOSM.
 
 **Watch for** a faint edge of a busy road, temporary activity or a line
 with no public access. A small sideways offset can also produce a false
-alarm. The scan compares against `highway=*` ways. A ski piste with only
-piste tags can therefore show up.
+alarm, including near road joins. Short traces at mapped joins are handled
+more carefully, but review each remaining alert. The scan compares against
+`highway=*` ways. A ski piste with only piste tags can therefore show up.
 
 ## 8. A possible deviation
 
