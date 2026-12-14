@@ -46,8 +46,10 @@ class DirectTerminalSpanTest {
             Object match = make("RoadHit", new Class<?>[] {roadType, double.class, double.class,
                     double.class, double.class, double.class}, road, x, 0., 1., 0., 1.);
             edges.add(make("RidgeEdge", new Class<?>[] {point, point, double.class, double.class, double.class,
-                    double.class, double.class, double.class, boolean.class, hit, double.class},
-                    points.get(i), points.get(i + 1), x, 1., reverse ? -1. : 1., 0., 1.55, 1., direct, match, .5));
+                    double.class, double.class, double.class, boolean.class, hit, double.class,
+                    int.class, hit, nested("RoadProof")},
+                    points.get(i), points.get(i + 1), x, 1., reverse ? -1. : 1., 0., 1.55, 1.,
+                    direct, match, .5, i + 1, match, null));
         }
         Class<?> evidence = nested("Evidence");
         Object labels = Array.newInstance(evidence, 5);
